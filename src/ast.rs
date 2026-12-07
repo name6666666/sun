@@ -14,21 +14,29 @@ pub struct Node<T> {
     pub span: (usize, usize)
 }
 
+type ExprNode = Node<Expr>;
+#[derive(Debug, Clone)]
 pub enum Expr {
     
 }
 
+type ArgNode = Node<Arg>;
+#[derive(Debug, Clone)]
 pub struct Arg {
     name: String,
     optional: bool,
-    default: Option<Expr>
+    default: Option<ExprNode>
 }
 
 type TopNode = Node<Top>;
+#[derive(Debug, Clone)]
 pub enum Top {
     Function {
         name: String,
-        args: Vec<Arg>,
-        body: Vec<Top>
+        args: Vec<ArgNode>,
+        body: BlockNode
     }
 }
+
+pub type Block = Vec<TopNode>;
+type BlockNode = Node<Block>;

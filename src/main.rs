@@ -1,5 +1,10 @@
 mod ast;
 
 fn main() {
-    println!("Hello, world!");
+    println!("{:?}", ast::parse("
+function b() {
+    function a() {}
+}
+function c() {}
+".into()));
 }

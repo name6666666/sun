@@ -7,17 +7,18 @@ grammar;
 match {
     r"\s" => {},
     "function", "return", "let", "global", "break", "continue", "in",
-    ">=", "<=", "<<", ">>", "~", "^",
+    ">=", "<=", "<<", ">>", "~", "^", "?",
     ":", ",", ";", "=", ">", "<",
     "(", ")",
     "[", "]",
     "{", "}",
-    r"[0-9]+\.[0-9]+_f[0-9]+" => S_FLOAT,
     r"[0-9]+\.[0-9]+" => FLOAT,
-    r"[0-9]+_i[0-9]+" => S_INT,
-    r"[0-9]+_u[0-9]+" => U_INT,
     r"[0-9]+" => INT,
-    r"[a-zA-Z_][a-zA-Z0-9_]*" => IDENT,
+    r"\p{XID_Start}\p{XID_Continue}*" => IDENT,
+    r#""(\"|[^"])+""# => DOUBLE_STR,
+    r#"'(\'|[^'])+'"# => SINGLE_STR,
+    r#"r"(\"|[^"])+""# => R_DOUBLE_STR,
+    r#"r'(\'|[^'])+'"# => R_SINGLE_STR,
 }
 
 Node<T>: Node<T> = {
@@ -33,11 +34,30 @@ ParenSeq<T>: Vec<T> = {
     "(" ")"=> vec![],
 }
 
-_Top: Top = {
+_Block: Block = {
+    "{" <nodes:Top*> "}" => nodes
+}
+Block = Node<_Block>;
 
+_Expr: Expr = {
+
+}
+Expr = Node<_Expr>;
+
+_Arg: Arg = {
+    <name:IDENT> <optional:"?"?> <default:("=" <Expr>)?> => Arg{
+        name: name.into(),
+        optional: if let None = optional {false} else {true},
+        default
+    }
+}
+Arg = Node<_Arg>;
+
+_Top: Top = {
+    "function" <name:IDENT> <args:ParenSeq<Arg>> <body:Block> => Top::Function{name: name.into(), args, body}
 }
 Top = Node<_Top>;
 
-pub Start: Vec<Node<Top>> = {
+pub Start: Block = {
     <nodes:Top*> => nodes
 }
