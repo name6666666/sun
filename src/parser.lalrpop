@@ -1,0 +1,106 @@
+use crate::ast::*;
+
+
+grammar;
+
+
+match {
+    r"\s" => {},
+    "fn", "return", "let", "mut",
+    ":", ",", ";", "->", ".&", ".*", "=",
+    "(", ")",
+    "[", "]",
+    "{", "}",
+    r"[0-9]+\.[0-9]+_f[0-9]+" => S_FLOAT,
+    r"[0-9]+\.[0-9]+" => FLOAT,
+    r"[0-9]+_i[0-9]+" => S_INT,
+    r"[0-9]+_u[0-9]+" => U_INT,
+    r"[0-9]+" => INT,
+    r"[a-zA-Z_][a-zA-Z0-9_]*" => IDENT,
+}
+
+Node<T>: Node<T> = {
+    <l:@L> <inner:T> <r:@R> => Node{node: inner, span: (l, r)}
+}
+
+ParenSeq<T>: Vec<T> = {
+    "(" <first:T> <rest:("," <T>)*> ","? ")" => {
+        let mut vec = vec![first];
+        vec.extend(rest);
+        vec
+    },
+    "(" ")"=> vec![],
+}
+
+_Expr: Expr = {
+    <n:FLOAT> => Expr::Float(n.into()),
+    <n:S_FLOAT> => Expr::Float(n.into()),
+    <n:INT> => Expr::Int(n.into()),
+    <n:S_INT> => Expr::Int(n.into()),
+    <n:U_INT> => Expr::Int(n.into()),
+}
+Expr = Node<_Expr>;
+
+_TypeWrapped: Type = {
+    <ident:IDENT> => Type::IdentType(ident.into()),
+    "[" <inner_t:Type> ";" <size:Expr> "]" => Type::Array{inner_t: inner_t.into(), size: size},
+    "(" <type_:Type> ")" => type_.node,
+    "(" ")" => Type::Tuple(vec![]),
+    "(" <type_:Type> "," ")" => Type::Tuple(vec![type_]),
+    "(" <first:Type> <rest:("," <Type>)+> ","?  ")" => {
+        let mut vec = vec![first];
+        vec.extend(rest);
+        Type::Tuple(vec)
+    }
+}
+TypeWrapped = Node<_TypeWrapped>;
+
+_TypePointer: Type = {
+    <inner_t:TypeWrapped> ".&" => Type::Pointer(inner_t.into()),
+}
+TypePointer = Node<_TypePointer>;
+
+_TypeFunc: Type = {
+    "fn" <args:ParenSeq<Type>> "->" <ret:Type> => Type::Func{args: args, ret: ret.into()}
+}
+TypeFunc = Node<_TypeFunc>;
+
+Type: Node<Type> = {
+    TypeWrapped => <>,
+    TypePointer => <>,
+    TypeFunc => <>,
+}
+
+_Arg: Arg = {
+    <ident:IDENT> ":" <type_:Type> => Arg{name: ident.into(), type_: type_}
+}
+Arg = Node<_Arg>;
+
+_Stmt: Stmt = {
+    "return" <value:Expr?> => Stmt::Return(if let Some(x) = value {x} else {Node{node: Expr::Tuple(vec![]), span: (0, 0)}}),
+    "let" <mut_:"mut"?> <name:IDENT> <anno:(":" <Type>)?> "=" <value:Expr> => {
+        Stmt::Let{mut_: if let None = mut_ {false} else {true}, name: name.into(), type_: anno, value: value}
+    }
+}
+Stmt = Node<_Stmt>;
+
+Stmts: Vec<Node<Stmt>> = {
+    "{" <beginning:(<Stmt> ";")*> <last:(<@L> <Expr> <@R>)?> "}" => {
+        let mut stmts = beginning;
+        if let Some((l, x, r)) = last {
+            stmts.push(Node{node: Stmt::Return(x), span: (l, r)});
+        }
+        stmts
+    }
+}
+
+_Top: Top = {
+    "fn" <ident:IDENT> <args:ParenSeq<Arg>> <ret_t:("->" <Type>)?> <body:Stmts> => {
+        Top::Func{name: ident.into(), args: args, ret: ret_t, body: body}
+    }
+}
+Top = Node<_Top>;
+
+pub Start: Vec<Node<Top>> = {
+    <nodes:Top*> => nodes
+}
