@@ -2,7 +2,8 @@ mod ast;
 
 fn main() {
     println!("{:?}", ast::parse("
-function b(foo: 0): 67 {
+function b(foo: 0, ...): 67 {
+    a, b = ...;
     function a() {
         let fuck = true;
         fuck = 1 + 2;
@@ -15,7 +16,7 @@ let test = {
     fuck = function() {}
 };
 let test: 67, k: 67 = [0, 1, 2], lenof -6;
-test[0] = 67;
+test[0] = tetst(1, 2);
 function c() {}
 ".into()));
 }

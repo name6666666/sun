@@ -43,7 +43,8 @@ pub enum Expr {
     TwoUnitOp{lhs: ExprBox, op: TwoUnitOp, rhs: ExprBox},
     Index{target: ExprBox, index: ExprBox},
     Call{target: ExprBox, args: Vec<ExprNode>},
-    Var(String)
+    Var(String),
+    Vararg
 }
 
 impl Expr {
@@ -63,11 +64,16 @@ impl Expr {
 
 type ArgNode = Node<Arg>;
 #[derive(Debug, Clone)]
-pub struct Arg {
-    name: StringNode,
-    optional: bool,
-    r#type: Option<ExprNode>,
-    default: Option<ExprNode>
+pub enum Arg {
+    Normal {
+        name: StringNode,
+        optional: bool,
+        r#type: Option<ExprNode>,
+        default: Option<ExprNode>
+    },
+    Vararg {
+        r#type: Option<ExprNode>
+    }
 }
 
 type AssignTargetNode = Node<AssignTarget>;

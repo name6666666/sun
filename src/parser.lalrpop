@@ -10,7 +10,7 @@ match {
     "function", "return", "let", "break", "continue", "in",
     "true", "false", "nil", "lenof",
     "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", ">>=", "<<=", "//",
-    "..", ":", ",", ";", "==", "=", ".", "!=",
+    "...", "..", ":", ",", ";", "==", "=", ".", "!=",
     "!", "~", "+", "-", "**", "*", "/", "%", ">=", "<=", "||", "&&", "|", "&",
     "^", ">>", "<<", "<", ">", "?",
     "(", ")",
@@ -143,7 +143,9 @@ _Atom: Expr = {
         span: index.span
     }.into()},
     "(" <Expr> ")" => <>.node,
-    IDENT => Expr::Var(<>.into())
+    IDENT => Expr::Var(<>.into()),
+    "..." => Expr::Vararg,
+    <target:Atom> <args:ParenSeq<Expr>> => Expr::Call{target: target.into(), args}
 }
 Atom = Node<_Atom>;
 
@@ -165,12 +167,13 @@ Expr: Node<Expr> = {
 }
 
 _Arg: Arg = {
-    <name:Ident> <optional:"?"?> <r#type:(":" <Expr>)?> <default:("=" <Expr>)?> => Arg{
+    <name:Ident> <optional:"?"?> <r#type:(":" <Expr>)?> <default:("=" <Expr>)?> => Arg::Normal{
         name,
         optional: if let None = optional {false} else {true},
         r#type,
         default
-    }
+    },
+    "..." <r#type:(":" <Expr>)?> => Arg::Vararg{r#type}
 }
 Arg = Node<_Arg>;
 
