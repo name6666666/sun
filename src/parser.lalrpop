@@ -167,8 +167,16 @@ _Block: Block = {
 }
 Block = Node<_Block>;
 
+_IfExpr: Expr = {
+    <then:OpExpr5> "if" <cond:OpExpr5> "else" <otherwise:OpExpr5> => Expr::IfExpr{
+        cond: cond.into(), then: then.into(), otherwise: otherwise.into()
+    }
+}
+IfExpr = Node<_IfExpr>;
+
 Expr: Node<Expr> = {
-    OpExpr5
+    OpExpr5,
+    IfExpr
 }
 
 _Arg: Arg = {
