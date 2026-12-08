@@ -145,7 +145,8 @@ pub enum Top {
         step: Option<ExprNode>,
         body: BlockNode
     },
-    Expr(ExprNode),
+    Call{target: ExprNode, args: Vec<ExprNode>},
+    MethodCall{target: ExprNode, name: StringNode, args: Vec<ExprNode>}
 }
 
 pub type Block = Vec<TopNode>;

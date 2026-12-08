@@ -18,10 +18,10 @@ match {
     "{", "}",
     r"[0-9]+(\.[0-9]+)?" => NUMBER,
     r"\p{XID_Start}\p{XID_Continue}*" => IDENT,
-    r#""(\"|[^"])+""# => DOUBLE_STR,
-    r#"'(\'|[^'])+'"# => SINGLE_STR,
-    r#"r"(\"|[^"])+""# => R_DOUBLE_STR,
-    r#"r'(\'|[^'])+'"# => R_SINGLE_STR,
+    r#""(\"|[^"])*""# => DOUBLE_STR,
+    r#"'(\'|[^'])*'"# => SINGLE_STR,
+    r#"r"(\"|[^"])*""# => R_DOUBLE_STR,
+    r#"r'(\'|[^'])*'"# => R_SINGLE_STR,
     r"\s" => {},
     r"#[^\n]*" => {},
     r"/\*[^*]*\*/" => {}
@@ -250,7 +250,8 @@ _Top: Top = {
     "for" <var:Ident> "=" <start:Expr> "->" <end:Expr> <step:("," <Expr>)?> <body:Block> => Top::For{
         var, start, end, step, body
     },
-    <Expr> ";" => Top::Expr(<>)
+    <target:Atom> <args:ParenSeq<Expr>> ";" => Top::Call{target, args},
+    <target:Atom> ":" <name:Ident> <args:ParenSeq<Expr>> ";" => Top::MethodCall{target, name, args}
 }
 Top = Node<_Top>;
 
