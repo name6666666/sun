@@ -37,6 +37,7 @@ pub enum Expr {
         ret: Option<ExprBox>,
         body: BlockNode
     },
+    BNot(ExprBox),
     Not(ExprBox),
     Len(ExprBox),
     Neg(ExprBox),
@@ -83,6 +84,12 @@ pub enum AssignTarget {
     Index{target: ExprNode, index: ExprNode}
 }
 
+type AttrNode = Node<Attr>;
+#[derive(Debug, Clone)]
+enum Attr {
+    Const, Defer
+}
+
 type TopNode = Node<Top>;
 #[derive(Debug, Clone)]
 pub enum Top {
@@ -93,7 +100,7 @@ pub enum Top {
         body: BlockNode
     },
     Let {
-        vars: Vec<(StringNode, Option<ExprNode>)>,
+        vars: Vec<(Option<AttrNode>, StringNode, Option<ExprNode>)>,
         values: Vec<ExprNode>
     },
     Assign {

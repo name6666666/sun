@@ -9,7 +9,7 @@ function b(foo: 0, ...) -> 67 {
         fuck = 1 + 2;
     }
 }
-let test = {
+const test = {
     a = 0,
     [666] = 2,
     function fuck() {},
@@ -25,7 +25,7 @@ do {}
 for i, j in pair() {
     fuck();
 }
-for i = 0 -> 10; 2 {
+for i = 0 -> 10, 2 {
     fuck();
 }
 ".into()));

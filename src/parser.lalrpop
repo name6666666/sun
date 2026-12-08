@@ -7,7 +7,7 @@ grammar;
 match {
     "function", "return", "let", "break", "continue", "in", "do",
     "true", "false", "nil", "lenof", "for", "while", "if", "else",
-    "until",
+    "until", "const", "defer",
     "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", ">>=", "<<=", "//",
     "...", "..", ":", ",", ";", "==", "=", ".", "!=", "->",
     "!", "~", "+", "-", "**", "*", "/", "%", ">=", "<=", "||", "&&", "|", "&",
@@ -155,6 +155,7 @@ _PrefixOrAtom: Expr = {
     "!" <PrefixOrAtom> => Expr::Not(<>.into()),
     "lenof" <PrefixOrAtom> => Expr::Len(<>.into()),
     "-" <PrefixOrAtom> => Expr::Neg(<>.into()),
+    "~" <PrefixOrAtom> => Expr::BNot(<>.into()),
     _Atom
 }
 PrefixOrAtom = Node<_PrefixOrAtom>;
@@ -189,9 +190,23 @@ _AssignTarget: AssignTarget = {
 }
 AssignTarget = Node<_AssignTarget>;
 
+_Attr: Attr = {
+    "const" => Attr::Const,
+    "defer" => Attr::Defer
+}
+Attr = Node<_Attr>;
+
 _Top: Top = {
     "function" <name:Ident> <args:ParenSeq<Arg>> <ret:("->" <Expr>)?> <body:Block> => Top::Function{name, args, ret, body},
-    "let" <vars:Seq<(Ident (":" <Expr>)?)>> "=" <values:Seq<Expr>> ";" => Top::Let{vars, values},
+    "let" <vars:Seq<(Attr? Ident (":" <Expr>)?)>> "=" <values:Seq<Expr>> ";" => Top::Let{vars, values},
+    <first:(Attr Ident (":" <Expr>)?)> <vars:Seq<(Attr? Ident (":" <Expr>)?)>?> "=" <values:Seq<Expr>> ";" => Top::Let{
+        vars: {
+            let (a, b, c) = first;
+            let mut vec = vec![(Some(a), b, c)];
+            vec.extend(if let Some(s) = vars {s} else {vec![]});
+            vec
+        }, values
+    },
     <targets:Seq<AssignTarget>> "=" <values:Seq<Expr>> ";" => Top::Assign{targets, values},
     "return" <Seq<Expr>> ";" => Top::Return{values: <>},
     "break" ";" => Top::Break,
@@ -210,7 +225,7 @@ _Top: Top = {
     },
     "while" <cond:Expr> <body:Block> => Top::While{cond, body},
     "for" <vars:Seq<(Ident (":" <Expr>)?)>> "in" <values:Seq<Expr>> <body:Block> => Top::ForIn{vars, values, body},
-    "for" <var:Ident> "=" <start:Expr> "->" <end:Expr> <step:(";" <Expr>)?> <body:Block> => Top::For{
+    "for" <var:Ident> "=" <start:Expr> "->" <end:Expr> <step:("," <Expr>)?> <body:Block> => Top::For{
         var, start, end, step, body
     },
     <Expr> ";" => Top::Expr(<>)
