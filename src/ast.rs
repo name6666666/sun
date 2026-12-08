@@ -104,7 +104,8 @@ pub enum Top {
         values: Vec<ExprNode>
     },
     Break,
-    Continue
+    Continue,
+    Block(Block)
 }
 
 pub type Block = Vec<TopNode>;

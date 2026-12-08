@@ -8,7 +8,8 @@ match {
     r"\s" => {},
     r"#[^\n]*" => {},
     "function", "return", "let", "break", "continue", "in",
-    "true", "false", "nil", "lenof",
+    "true", "false", "nil", "lenof", "for", "while", "if", "else",
+    "repeat", "until",
     "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", ">>=", "<<=", "//",
     "...", "..", ":", ",", ";", "==", "=", ".", "!=",
     "!", "~", "+", "-", "**", "*", "/", "%", ">=", "<=", "||", "&&", "|", "&",
@@ -193,7 +194,8 @@ _Top: Top = {
     <targets:Seq<AssignTarget>> "=" <values:Seq<Expr>> ";" => Top::Assign{targets, values},
     "return" <Seq<Expr>> ";" => Top::Return{values: <>},
     "break" ";" => Top::Break,
-    "continue" ";" => Top::Continue
+    "continue" ";" => Top::Continue,
+    _Block => Top::Block(<>)
 }
 Top = Node<_Top>;
 
