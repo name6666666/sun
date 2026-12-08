@@ -42,7 +42,8 @@ pub enum Expr {
     Neg(ExprBox),
     TwoUnitOp{lhs: ExprBox, op: TwoUnitOp, rhs: ExprBox},
     Index{target: ExprBox, index: ExprBox},
-    Call{target: ExprBox, args: Vec<ExprNode>}
+    Call{target: ExprBox, args: Vec<ExprNode>},
+    Var(String)
 }
 
 impl Expr {

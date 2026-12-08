@@ -14,7 +14,8 @@ let test = {
     function fuck() {},
     fuck = function() {}
 };
-let test, k[0] = [0, 1, 2], 6;
+let test: 67, k: 67 = [0, 1, 2], lenof -6;
+test[0] = 67;
 function c() {}
 ".into()));
 }

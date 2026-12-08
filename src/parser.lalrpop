@@ -6,11 +6,11 @@ grammar;
 
 match {
     r"\s" => {},
-    r"--[^\n]*" => {},
+    r"#[^\n]*" => {},
     "function", "return", "let", "break", "continue", "in",
-    "true", "false", "nil",
+    "true", "false", "nil", "lenof",
     "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", ">>=", "<<=", "//",
-    "..", ":", ",", ";", "==", "=", "#", ".", "!=",
+    "..", ":", ",", ";", "==", "=", ".", "!=",
     "!", "~", "+", "-", "**", "*", "/", "%", ">=", "<=", "||", "&&", "|", "&",
     "^", ">>", "<<", "<", ">", "?",
     "(", ")",
@@ -137,26 +137,23 @@ _Atom: Expr = {
     "function" <args:ParenSeq<Arg>> <ret:(":" <Expr>)?> <body:Block> => Expr::Function{args, ret: ret.map(Into::into), body},
     SquareSeq<Expr> => Expr::Array(<>),
     BraceSeq<_Pair> => Expr::Table(<>),
-    <target:Expr> "[" <index:Expr> "]" => Expr::Index{target, index},
-    <target:Expr> "." <index:Ident> => Expr::Index{target, index: Node{
-        node: Expr::String(index.into()),
+    <target:Atom> "[" <index:Expr> "]" => Expr::Index{target: target.into(), index: index.into()},
+    <target:Atom> "." <index:Ident> => Expr::Index{target: target.into(), index: Node{
+        node: Expr::String(index.node),
         span: index.span
-    }},
-    "(" <Expr> ")" => <>.node
+    }.into()},
+    "(" <Expr> ")" => <>.node,
+    IDENT => Expr::Var(<>.into())
 }
 Atom = Node<_Atom>;
 
-_Prefix: Expr = {
-    "!" <Atom> => Expr::Not(<>.into()),
-    "#" <Atom> => Expr::Len(<>.into()),
-    "-" <Atom> => Expr::Neg(<>.into()),
-}
-
 _PrefixOrAtom: Expr = {
-    _Prefix, _Atom
+    "!" <PrefixOrAtom> => Expr::Not(<>.into()),
+    "lenof" <PrefixOrAtom> => Expr::Len(<>.into()),
+    "-" <PrefixOrAtom> => Expr::Neg(<>.into()),
+    _Atom
 }
 PrefixOrAtom = Node<_PrefixOrAtom>;
-
 
 _Block: Block = {
     "{" <nodes:Top*> "}" => nodes
@@ -178,12 +175,12 @@ _Arg: Arg = {
 Arg = Node<_Arg>;
 
 _AssignTarget: AssignTarget = {
-    IDENT => AssignTarget::Var(<>.into()),
-    <target:Expr> "[" <index:Expr> "]" => AssignTarget::Index{target, index},
-    <target:Expr> "." <index:Ident> => AssignTarget::Index{target, index: Node{
-        node: Expr::String(index.into()),
+    <target:Atom> "[" <index:Expr> "]" => AssignTarget::Index{target, index},
+    <target:Atom> "." <index:Ident> => AssignTarget::Index{target, index: Node{
+        node: Expr::String(index.node),
         span: index.span
-    }}
+    }},
+    IDENT => AssignTarget::Var(<>.into())
 }
 AssignTarget = Node<_AssignTarget>;
 
