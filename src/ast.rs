@@ -14,6 +14,14 @@ pub struct Node<T> {
     pub span: (usize, usize)
 }
 
+type IdentNode = Node<String>;
+
+type TypeNode = Node<Type>;
+#[derive(Debug, Clone)]
+pub struct Type {
+
+}
+
 type ExprNode = Node<Expr>;
 #[derive(Debug, Clone)]
 pub enum Expr {
@@ -23,8 +31,9 @@ pub enum Expr {
 type ArgNode = Node<Arg>;
 #[derive(Debug, Clone)]
 pub struct Arg {
-    name: String,
+    name: IdentNode,
     optional: bool,
+    r#type: Option<TypeNode>,
     default: Option<ExprNode>
 }
 
@@ -32,9 +41,20 @@ type TopNode = Node<Top>;
 #[derive(Debug, Clone)]
 pub enum Top {
     Function {
-        name: String,
+        name: IdentNode,
         args: Vec<ArgNode>,
         body: BlockNode
+    },
+    Let {
+        vars: Vec<(IdentNode, Option<TypeNode>)>,
+        values: Vec<ExprNode>
+    },
+    VarAssign {
+        vars: Vec<IdentNode>,
+        values: Vec<ExprNode>
+    },
+    Return {
+        values: Vec<ExprNode>
     }
 }
 

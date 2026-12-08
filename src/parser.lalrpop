@@ -25,6 +25,14 @@ Node<T>: Node<T> = {
     <l:@L> <inner:T> <r:@R> => Node{node: inner, span: (l, r)}
 }
 
+Seq<T>: Vec<T> = {
+    <first:T> <rest:("," <T>)*> ","? => {
+        let mut vec = vec![first];
+        vec.extend(rest);
+        vec
+    }
+}
+
 ParenSeq<T>: Vec<T> = {
     "(" <first:T> <rest:("," <T>)*> ","? ")" => {
         let mut vec = vec![first];
@@ -33,6 +41,14 @@ ParenSeq<T>: Vec<T> = {
     },
     "(" ")"=> vec![],
 }
+
+_Ident: String = {IDENT => <>.to_string()}
+Ident = Node<_Ident>;
+
+_Type: Type = {
+
+}
+Type = Node<_Type>;
 
 _Block: Block = {
     "{" <nodes:Top*> "}" => nodes
@@ -45,16 +61,20 @@ _Expr: Expr = {
 Expr = Node<_Expr>;
 
 _Arg: Arg = {
-    <name:IDENT> <optional:"?"?> <default:("=" <Expr>)?> => Arg{
-        name: name.into(),
+    <name:Ident> <optional:"?"?> <r#type:(":" <Type>)?> <default:("=" <Expr>)?> => Arg{
+        name,
         optional: if let None = optional {false} else {true},
+        r#type,
         default
     }
 }
 Arg = Node<_Arg>;
 
 _Top: Top = {
-    "function" <name:IDENT> <args:ParenSeq<Arg>> <body:Block> => Top::Function{name: name.into(), args, body}
+    "function" <name:Ident> <args:ParenSeq<Arg>> <body:Block> => Top::Function{name, args, body},
+    "let" <vars:Seq<(Ident (":" <Type>)?)>> "=" <values:Seq<Expr>> => Top::Let{vars, values},
+    <vars:Seq<Ident>> "=" <values:Seq<Expr>> => Top::VarAssign{vars, values},
+    "return" <Seq<Expr>> => Top::Return{values: <>}
 }
 Top = Node<_Top>;
 
