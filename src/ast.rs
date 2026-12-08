@@ -1,11 +1,11 @@
-use lalrpop_util::lalrpop_mod;
+use lalrpop_util::{lalrpop_mod, lexer::Token, ParseError};
 
 
 lalrpop_mod!(parser, "parser.rs");
 
-pub fn parse(src: String) -> Vec<TopNode> {
+pub fn parse<'input>(src: &'input str) -> Result<Vec<TopNode>, ParseError<usize, Token<'input>, &'static str>> {
     let parser = parser::StartParser::new();
-    parser.parse(&src).unwrap()
+    parser.parse(src)
 }
 
 #[derive(Debug, Clone)]

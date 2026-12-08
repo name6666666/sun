@@ -1,8 +1,9 @@
 mod ast;
+mod semantics;
 
 fn main() {
     println!("{:?}", ast::parse("
-function b(foo: 0, ...) -> 67 {
+function b(foo: 0, ...: 0) -> 67 {
     a, b = ...;
     function a() {
         let fuck = true;
@@ -28,5 +29,5 @@ for i, j in pair() {
 for i = 0 -> 10, 2 {
     fuck:foo(67);
 }
-".into()));
+".into()).unwrap());
 }
