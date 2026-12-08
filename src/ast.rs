@@ -105,7 +105,23 @@ pub enum Top {
     },
     Break,
     Continue,
-    Block(Block)
+    Block(Block),
+    If {
+        chain: Vec<(ExprNode, BlockNode)>,
+        r#else: Option<BlockNode>
+    },
+    While {
+        cond: ExprNode,
+        body: BlockNode
+    },
+    DoWhile {
+        body: BlockNode,
+        cond: ExprNode
+    },
+    ForIn {
+        vars: Vec<(StringNode, Option<ExprNode>)>,
+        values: Vec<ExprNode>
+    }
 }
 
 pub type Block = Vec<TopNode>;

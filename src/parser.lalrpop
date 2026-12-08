@@ -9,7 +9,6 @@ match {
     r"#[^\n]*" => {},
     "function", "return", "let", "break", "continue", "in", "do",
     "true", "false", "nil", "lenof", "for", "while", "if", "else",
-    "repeat", "until",
     "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", ">>=", "<<=", "//",
     "...", "..", ":", ",", ";", "==", "=", ".", "!=",
     "!", "~", "+", "-", "**", "*", "/", "%", ">=", "<=", "||", "&&", "|", "&",
@@ -195,7 +194,17 @@ _Top: Top = {
     "return" <Seq<Expr>> ";" => Top::Return{values: <>},
     "break" ";" => Top::Break,
     "continue" ";" => Top::Continue,
-    "do" <_Block> => Top::Block(<>)
+    "do" <_Block> => Top::Block(<>),
+    "if" <cond:Expr> <body:Block> <rest:("else" "if" <Expr> <Block>)*> <r#else:("else" <Block>)?> => Top::If{
+        chain: {
+            let mut vec = vec![(cond, body)];
+            vec.extend(rest);
+            vec
+        },
+        r#else
+    },
+    "while" <cond:Expr> <body:Block> => Top::While{cond, body},
+    "do" <body:Block> "while" <cond:Expr> ";" => Top::DoWhile{body, cond}
 }
 Top = Node<_Top>;
 
