@@ -17,9 +17,19 @@ pub struct Node<T> {
 type IdentNode = Node<String>;
 
 type TypeNode = Node<Type>;
+type TypeBox = Box<Node<Type>>;
 #[derive(Debug, Clone)]
-pub struct Type {
-
+pub enum Type {
+    Number,
+    String,
+    Boolean,
+    Nil,
+    Function{},
+    Table{
+        
+    },
+    Thread,
+    Userdata
 }
 
 type ExprNode = Node<Expr>;
