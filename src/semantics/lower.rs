@@ -80,9 +80,12 @@ impl Lowerer {
         let span = sp(top.span);
 
         let stmt = match &top.node {
+            // 函数声明一律是**局部函数**（等价 Lua 的 `local function`）：
+            // 不污染 `_G`，且 `local function f` 在 Lua 里先绑定名字再执行函数体，
+            // 所以 `function f() { f(); }` 这样的递归天然可用。
             ast::Top::Function { name, args, body, .. } => ir::Stmt::new(
-                ir::StmtKind::FunctionDecl {
-                    name: ir::FuncName::simple(name_of(name)),
+                ir::StmtKind::LocalFunction {
+                    name: name_of(name),
                     body: self.func_body(args, body)?,
                 },
                 span,

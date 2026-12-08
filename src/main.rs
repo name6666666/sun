@@ -37,8 +37,6 @@ fn main() {
         Ok(out) => {
             println!("========== Lua ==========");
             print!("{}", out.code);
-            println!("\n========== 映射表（{} 段）==========", out.map.len());
-            println!("{}", out.map_json(SAMPLE));
         }
         Err(e) => eprintln!("{}", e.render(SAMPLE)),
     }

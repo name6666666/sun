@@ -116,35 +116,41 @@ fn break_and_continue_outside_loop() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn functions() {
-    assert_eq!(lua("function f(a, b) {}"), "function f(a, b)\nend\n");
-    assert_eq!(lua("function f(...) {}"), "function f(...)\nend\n");
+fn functions_are_always_local() {
+    // 函数声明一律降成 `local function`，不再污染 `_G`
+    assert_eq!(lua("function f(a, b) {}"), "local function f(a, b)\nend\n");
+    assert_eq!(lua("function f(...) {}"), "local function f(...)\nend\n");
     assert_eq!(lua("let f = function(a) {};"), "local f = function(a)\nend\n");
     // 返回类型 / 形参类型都丢掉
-    assert_eq!(lua("function f(a: 1) -> 2 {}"), "function f(a)\nend\n");
+    assert_eq!(lua("function f(a: 1) -> 2 {}"), "local function f(a)\nend\n");
+    // 嵌套声明也是局部的
+    assert_eq!(
+        lua("function outer() { function inner() {} }"),
+        "local function outer()\n    local function inner()\n    end\nend\n"
+    );
 }
 
 #[test]
 fn default_params_become_guards() {
     assert_eq!(
         lua("function f(a = 1) {}"),
-        "function f(a)\n    if a == nil then\n        a = 1\n    end\nend\n"
+        "local function f(a)\n    if a == nil then\n        a = 1\n    end\nend\n"
     );
 }
 
 #[test]
 fn optional_and_default_are_exclusive() {
     // 可选参数本身没问题（Lua 里不传就是 nil），带类型标注也行
-    assert_eq!(lua("function f(a?) {}"), "function f(a)\nend\n");
-    assert_eq!(lua("function f(a?: 1) {}"), "function f(a)\nend\n");
+    assert_eq!(lua("function f(a?) {}"), "local function f(a)\nend\n");
+    assert_eq!(lua("function f(a?: 1) {}"), "local function f(a)\nend\n");
     assert_eq!(
         lua("function f(a?, b?) {}"),
-        "function f(a, b)\nend\n"
+        "local function f(a, b)\nend\n"
     );
     // 只有默认值也没问题
     assert_eq!(
         lua("function f(a = 1) {}"),
-        "function f(a)\n    if a == nil then\n        a = 1\n    end\nend\n"
+        "local function f(a)\n    if a == nil then\n        a = 1\n    end\nend\n"
     );
 
     // 两者同写（带不带类型标注）都要报错
@@ -168,6 +174,32 @@ fn optional_and_default_are_exclusive() {
 #[test]
 fn vararg_must_be_last() {
     assert!(err("function f(..., a) {}").contains("..."));
+}
+
+/// `local function` 在 Lua 里是"先绑定名字再执行函数体"，所以自递归直接可用。
+/// 互递归则要先把两个名字声明出来（这就是 `local function` 和全局函数的差别）。
+#[test]
+fn local_functions_can_recurse() {
+    let src = r#"
+function fact(n) {
+    if n < 2 { return 1; }
+    return n * fact(n - 1);
+}
+print(fact(5));
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "120");
+    }
+
+    let mutual = r#"
+let even, odd = nil, nil;
+even = function(n) { if n == 0 { return true; } return odd(n - 1); };
+odd = function(n) { if n == 0 { return false; } return even(n - 1); };
+print(even(10), odd(10));
+"#;
+    if let Some(stdout) = run(mutual) {
+        assert_eq!(stdout, "true\tfalse");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -250,7 +282,7 @@ print(hits, x, y);
 fn ternary_with_vararg() {
     assert_eq!(
         lua("function f(...) { let x = ... if true else 0; print(x); }"),
-        "function f(...)\n    local x = (function(...)\n        if true then\n            return ...\n        else\n            return 0\n        end\n    end)(...)\n    print(x)\nend\n"
+        "local function f(...)\n    local x = (function(...)\n        if true then\n            return ...\n        else\n            return 0\n        end\n    end)(...)\n    print(x)\nend\n"
     );
 
     let src = r#"
