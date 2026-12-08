@@ -74,14 +74,17 @@ OpExpr<Op, T, U>: Expr = {
     U => <>.node,
 }
 
-Op0: TwoUnitOp = {
+Op_1: TwoUnitOp = {
     "**" => TwoUnitOp::Pow,
+}
+OpExpr_1 = Node<OpExpr<Op_1, OpExpr_1, PrefixOrAtom>>;
+Op0: TwoUnitOp = {
     "*" => TwoUnitOp::Mul,
     "/" => TwoUnitOp::Div,
     "%" => TwoUnitOp::Rem,
     "//" => TwoUnitOp::FloorDiv
 }
-OpExpr0 = Node<OpExpr<Op0, OpExpr0, PrefixOrAtom>>;
+OpExpr0 = Node<OpExpr<Op0, OpExpr0, OpExpr_1>>;
 Op1: TwoUnitOp = {
     "+" => TwoUnitOp::Add,
     "-" => TwoUnitOp::Sub,
