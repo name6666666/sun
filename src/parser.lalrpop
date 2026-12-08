@@ -199,7 +199,7 @@ Attr = Node<_Attr>;
 _Top: Top = {
     "function" <name:Ident> <args:ParenSeq<Arg>> <ret:("->" <Expr>)?> <body:Block> => Top::Function{name, args, ret, body},
     "let" <vars:Seq<(Attr? Ident (":" <Expr>)?)>> "=" <values:Seq<Expr>> ";" => Top::Let{vars, values},
-    <first:(Attr Ident (":" <Expr>)?)> <vars:Seq<(Attr? Ident (":" <Expr>)?)>?> "=" <values:Seq<Expr>> ";" => Top::Let{
+    <first:(Attr Ident (":" <Expr>)?)> <vars:("," <Seq<(Attr? Ident (":" <Expr>)?)>>)?> "=" <values:Seq<Expr>> ";" => Top::Let{
         vars: {
             let (a, b, c) = first;
             let mut vec = vec![(Some(a), b, c)];
