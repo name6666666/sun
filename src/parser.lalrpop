@@ -7,7 +7,7 @@ grammar;
 match {
     "function", "return", "let", "break", "continue", "in", "do",
     "true", "false", "nil", "lenof", "for", "while", "if", "else",
-    "repeat", "until",
+    "until",
     "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", ">>=", "<<=", "//",
     "...", "..", ":", ",", ";", "==", "=", ".", "!=",
     "!", "~", "+", "-", "**", "*", "/", "%", ">=", "<=", "||", "&&", "|", "&",
@@ -196,7 +196,10 @@ _Top: Top = {
     "return" <Seq<Expr>> ";" => Top::Return{values: <>},
     "break" ";" => Top::Break,
     "continue" ";" => Top::Continue,
-    "do" <_Block> => Top::Block(<>),
+    "do" <body:Block> <until:("until" <Expr> ";")?> => match until {
+        None => Top::Block(body.node),
+        Some(expr) => Top::RepeatUntil{body, cond: expr}
+    },
     "if" <cond:Expr> <body:Block> <rest:("else" "if" <Expr> <Block>)*> <r#else:("else" <Block>)?> => Top::If{
         chain: {
             let mut vec = vec![(cond, body)];
@@ -206,7 +209,6 @@ _Top: Top = {
         r#else
     },
     "while" <cond:Expr> <body:Block> => Top::While{cond, body},
-    "repeat" <body:Block> "until" <cond:Expr> ";" => Top::RepeatUntil{body, cond},
     "for" <vars:Seq<(Ident (":" <Expr>)?)>> "in" <values:Seq<Expr>> <body:Block> => Top::ForIn{vars, values, body},
     <Expr> ";" => Top::Expr(<>)
 }
