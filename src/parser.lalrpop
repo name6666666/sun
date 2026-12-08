@@ -6,9 +6,12 @@ grammar;
 
 match {
     r"\s" => {},
+    r"--[^\n]*" => {},
     "function", "return", "let", "global", "break", "continue", "in",
-    ">=", "<=", "<<", ">>", "~", "^", "?",
-    ":", ",", ";", "=", ">", "<",
+    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", ">>=", "<<=", "//",
+    ":", ",", ";", "==", "=", "#", ".", "!=",
+    "!", "~", "+", "-", "**", "*", "/", "%", ">=", "<=", "||", "&&", "|", "&",
+    "^", ">>", "<<", "<", ">", "?",
     "(", ")",
     "[", "]",
     "{", "}",
@@ -45,15 +48,67 @@ ParenSeq<T>: Vec<T> = {
 _Ident: String = {IDENT => <>.to_string()}
 Ident = Node<_Ident>;
 
+_String: String = {SINGLE_STR => <>.to_string()}
+String = Node<_String>;
+
+OpExpr<Op, T, U>: Expr = {
+    <l:T> <op:Op> <r:U> => Expr::TwoUnitOp{lhs: l.into(), op: op, rhs: r.into()},
+    U => <>.node,
+}
+
+Op0: TwoUnitOp = {
+    "**" => TwoUnitOp::Pow,
+    "*" => TwoUnitOp::Mul,
+    "/" => TwoUnitOp::Div,
+    "%" => TwoUnitOp::Rem,
+    "//" => TwoUnitOp::FloorDiv
+}
+OpExpr0 = Node<OpExpr<Op0, OpExpr0, Atom>>;
+Op1: TwoUnitOp = {
+    "+" => TwoUnitOp::Add,
+    "-" => TwoUnitOp::Sub,
+}
+OpExpr1 = Node<OpExpr<Op1, OpExpr1, OpExpr0>>;
+Op2: TwoUnitOp = {
+    ">>" => TwoUnitOp::RShift,
+    "<<" => TwoUnitOp::LShift,
+}
+OpExpr2 = Node<OpExpr<Op2, OpExpr2, OpExpr1>>;
+Op3: TwoUnitOp = {
+    "&" => TwoUnitOp::BAnd,
+    "|" => TwoUnitOp::BOr,
+    "^" => TwoUnitOp::BXor,
+}
+OpExpr3 = Node<OpExpr<Op3, OpExpr3, OpExpr2>>;
+Op4: TwoUnitOp = {
+    "!=" => TwoUnitOp::NE,
+    "==" => TwoUnitOp::Eq,
+    ">" => TwoUnitOp::GT,
+    "<" => TwoUnitOp::LT,
+    ">=" => TwoUnitOp::GTE,
+    "<=" => TwoUnitOp::LTE,
+}
+OpExpr4 = Node<OpExpr<Op4, OpExpr4, OpExpr3>>;
+Op5: TwoUnitOp = {
+    "&&" => TwoUnitOp::And,
+    "||" => TwoUnitOp::Or,
+}
+_OpExpr5 = OpExpr<Op5, OpExpr5, OpExpr4>;
+OpExpr5 = Node<_OpExpr5>;
+
+_Atom: Expr = {
+    String => Expr::String(<>)
+}
+Atom = Node<_Atom>;
+
 _Block: Block = {
     "{" <nodes:Top*> "}" => nodes
 }
 Block = Node<_Block>;
 
-_Expr: Expr = {
-
+Expr: Node<Expr> = {
+    OpExpr5, Atom
 }
-Expr = Node<_Expr>;
 
 _Arg: Arg = {
     <name:Ident> <optional:"?"?> <r#type:(":" <Expr>)?> <default:("=" <Expr>)?> => Arg{
@@ -66,10 +121,10 @@ _Arg: Arg = {
 Arg = Node<_Arg>;
 
 _Top: Top = {
-    "function" <name:Ident> <args:ParenSeq<Arg>> <body:Block> => Top::Function{name, args, body},
-    "let" <vars:Seq<(Ident (":" <Expr>)?)>> "=" <values:Seq<Expr>> => Top::Let{vars, values},
-    <vars:Seq<Ident>> "=" <values:Seq<Expr>> => Top::VarAssign{vars, values},
-    "return" <Seq<Expr>> => Top::Return{values: <>}
+    "function" <name:Ident> <args:ParenSeq<Arg>> <ret:(":" <Expr>)?> <body:Block> => Top::Function{name, args, ret, body},
+    "let" <vars:Seq<(Ident (":" <Expr>)?)>> "=" <values:Seq<Expr>> ";" => Top::Let{vars, values},
+    <vars:Seq<Ident>> "=" <values:Seq<Expr>> ";" => Top::VarAssign{vars, values},
+    "return" <Seq<Expr>> ";" => Top::Return{values: <>}
 }
 Top = Node<_Top>;
 

@@ -19,7 +19,7 @@ type StringNode = Node<String>;
 
 #[derive(Debug, Clone)]
 pub enum Op {
-    Pow, Mul, Div, FloorDiv, Mod, Add, Sub, Concat, LShift, RShift, BAnd, BNor,
+    Pow, Mul, Div, FloorDiv, Rem, Add, Sub, Concat, LShift, RShift, BAnd, BNor,
     GT, LT, GTE, LTE, NE, Eq, And, Or
 }
 
@@ -34,12 +34,13 @@ pub enum Expr {
     Table(Vec<(ExprNode, ExprNode)>),
     Function {
         args: Vec<ArgNode>,
+        ret: Option<ExprBox>,
         body: BlockNode
     },
     Not(ExprBox),
     Len(ExprBox),
     Neg(ExprBox),
-    TwoUnitOp{op: Op, a: ExprBox, b: ExprBox}
+    TwoUnitOp{lhs: ExprBox, op: Op, rhs: ExprBox}
 }
 
 type ArgNode = Node<Arg>;
@@ -57,6 +58,7 @@ pub enum Top {
     Function {
         name: IdentNode,
         args: Vec<ArgNode>,
+        ret: Option<ExprNode>,
         body: BlockNode
     },
     Let {
