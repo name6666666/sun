@@ -390,7 +390,11 @@ fn mapping_json_has_source_lines() {
     let out = prog.to_lua();
     // "local x = 12345;" 里 x 在第 7 个字符，值是第 11 个
     let json = out.map_json("local x = 12345;");
-    assert!(json.starts_with("{\"version\":1,\"segments\":["), "{}", json);
+    assert!(
+        json.starts_with("{\"version\":2,\"file\":null,\"segments\":["),
+        "{}",
+        json
+    );
     assert!(json.contains("\"sl\":1,\"sc\":7"), "{}", json);
     assert!(json.contains("\"gc\":11"), "{}", json);
 }

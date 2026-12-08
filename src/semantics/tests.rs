@@ -3,14 +3,14 @@
 use super::*;
 
 fn lua(src: &str) -> String {
-    match emit(src) {
+    match emit(src, "") {
         Ok(out) => out.code,
         Err(e) => panic!("本该成功却报错：{} —— {}", e, src),
     }
 }
 
 fn err(src: &str) -> String {
-    match emit(src) {
+    match emit(src, "") {
         Ok(out) => panic!("本该报错却成功了：\n{}\n源码：{}", out.code, src),
         Err(e) => e.message().to_string(),
     }
@@ -164,7 +164,7 @@ fn optional_and_default_are_exclusive() {
 
     // 位置要指到那个形参上，而不是整个函数
     let src = "function f(a? = 1) {}";
-    let e = match emit(src) {
+    let e = match emit(src, "") {
         Err(e) => e,
         Ok(_) => panic!("本该报错却成功了：{}", src),
     };
@@ -326,13 +326,165 @@ fn precedence_is_preserved() {
 #[test]
 fn mapping_points_back_to_sun() {
     let src = "let x = 12345;";
-    let out = emit(src).unwrap();
+    let out = emit(src, "").unwrap();
     assert_eq!(out.code, "local x = 12345\n");
 
     // Lua 第 1 行第 11 列是数字 12345 的开头 → Sun 的 8..13
     assert_eq!(out.map.lookup(1, 11), Some(ir::Span::new(8, 13)));
     // 第 1 列是整条语句 → Sun 的 0..14
     assert_eq!(out.map.lookup(1, 1), Some(ir::Span::new(0, 14)));
+}
+
+// ---------------------------------------------------------------------------
+// 文件路径 / 注入的 _transformLineColumn
+// ---------------------------------------------------------------------------
+
+/// 某个子串在生成的 Lua 里的 `(行, 列)`，都 1 基。
+fn lua_pos(code: &str, needle: &str) -> (u32, u32) {
+    let idx = code.find(needle).unwrap_or_else(|| panic!("找不到 `{}`", needle));
+    let before = &code[..idx];
+    let line = before.matches('\n').count() as u32 + 1;
+    let col = before.rsplit('\n').next().unwrap().chars().count() as u32 + 1;
+    (line, col)
+}
+
+#[test]
+fn error_carries_file_path() {
+    let src = "let x = ;";
+    let e = match emit(src, "examples/a.sun") {
+        Err(e) => e,
+        Ok(_) => panic!("本该报错却成功了"),
+    };
+    assert_eq!(e.path(), Some("examples/a.sun"));
+    let rendered = e.render(src);
+    assert!(
+        rendered.starts_with("examples/a.sun:1:"),
+        "{}",
+        rendered
+    );
+    assert!(rendered.contains(e.message()), "{}", rendered);
+
+    // 不给路径时退回 `行:列: 消息`
+    let e2 = match emit(src, "") {
+        Err(e) => e,
+        Ok(_) => panic!("本该报错却成功了"),
+    };
+    assert_eq!(e2.path(), None);
+    assert!(e2.render(src).starts_with("1:"), "{}", e2.render(src));
+}
+
+#[test]
+fn injects_transform_line_column() {
+    let src = "let x = 12345;\n";
+    let out = emit(src, "a.sun").unwrap();
+
+    // 是模块级局部函数，且路径写死在里面
+    assert!(out.code.starts_with("-- sun:"), "{}", out.code);
+    assert!(out
+        .code
+        .contains("local function _transformLineColumn(line, column)"));
+    assert!(out.code.contains("local file = \"a.sun\""));
+
+    // 注入把代码顶下去了，映射表也同步下移：查到的是 Sun 里 12345 的区间
+    let (line, col) = lua_pos(&out.code, "12345");
+    assert_eq!(
+        out.map.lookup(line, col),
+        Some(ir::Span::new(8, 13)),
+        "Lua {}:{}",
+        line,
+        col
+    );
+
+    let prog = format!(
+        "{}\nprint(_transformLineColumn(1, 1))\nprint(_transformLineColumn({}, {}))",
+        out.code, line, col
+    );
+    if let Some(r) = luajit(&prog) {
+        assert!(
+            r.status.success(),
+            "--- stderr ---\n{}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&r.stdout).replace("\r\n", "\n");
+        // 第 1 行是注入的注释，不在映射范围里 → nil
+        assert_eq!(stdout.trim(), "nil\na.sun\t1\t9");
+    }
+}
+
+#[test]
+fn transform_line_column_on_multi_line_program() {
+    let src = r#"
+function add(a, b) {
+    return a + b;
+}
+let s = add(1, 2);
+"#;
+    let out = emit(src, "lib/sun/add.sun").unwrap();
+    let (line, col) = lua_pos(&out.code, "a + b");
+    let prog = format!("{}\nprint(_transformLineColumn({}, {}))", out.code, line, col);
+    if let Some(r) = luajit(&prog) {
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        let stdout = String::from_utf8_lossy(&r.stdout).replace("\r\n", "\n");
+        // `a + b` 在 Sun 第 3 行第 12 列
+        assert_eq!(stdout.trim(), "lib/sun/add.sun\t3\t12");
+    }
+}
+
+#[test]
+fn map_json_carries_file() {
+    let src = "let x = 1;\n";
+    let out = emit(src, "b.sun").unwrap();
+    let json = out.map_json(src);
+    assert!(json.starts_with("{\"version\":2,\"file\":\"b.sun\""), "{}", json);
+    // prelude 顶下去后，最小行号已经大于 1
+    assert!(!json.contains("\"gl\":1,"), "{}", json);
+}
+
+/// Windows 路径里的 `\` 要在两处都转义：JSON 里 `\\`，Lua 字符串里也是 `\\`。
+#[test]
+fn windows_path_is_escaped() {
+    let src = "let x = 1;\n";
+    let out = emit(src, r"src\main.sun").unwrap();
+    assert!(out.code.contains(r#"local file = "src\\main.sun""#), "{}", out.code);
+    assert!(
+        out.map_json(src).contains(r#""file":"src\\main.sun""#),
+        "{}",
+        out.map_json(src)
+    );
+
+    // 转义对了才跑得起来
+    let prog = format!("{}\nprint(_transformLineColumn(2, 1))", out.code);
+    if let Some(r) = luajit(&prog) {
+        assert!(
+            r.status.success(),
+            "--- stderr ---\n{}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+    }
+}
+
+/// 端到端：真跑挂了，把 Lua 报错行翻译回 Sun 的 `文件:行:列`。
+#[test]
+fn runtime_error_maps_back_to_sun() {
+    let src = "function boom(t) {\n    return t.x;\n}\n";
+    let out = emit(src, "a.sun").unwrap();
+    let (line, col) = lua_pos(&out.code, "t.x");
+
+    let prog = format!(
+        "{}\nlocal ok, msg = pcall(boom, nil)\nprint(msg)\nprint(_transformLineColumn({}, {}))",
+        out.code, line, col
+    );
+    if let Some(r) = luajit(&prog) {
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        let stdout = String::from_utf8_lossy(&r.stdout).replace("\r\n", "\n");
+        let lines: Vec<&str> = stdout.trim().lines().collect();
+        assert!(
+            lines[0].contains(&format!(":{}:", line)),
+            "报错行没落在预期位置：{}",
+            lines[0]
+        );
+        assert_eq!(lines[1], "a.sun\t2\t12");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -349,7 +501,7 @@ fn luajit(code: &str) -> Option<std::process::Output> {
 
 /// 生成 + 执行，返回标准输出；没装 luajit 时返回 None。
 fn run(src: &str) -> Option<String> {
-    let out = emit(src).unwrap();
+    let out = emit(src, "").unwrap();
     match luajit(&out.code) {
         Some(r) => {
             assert!(

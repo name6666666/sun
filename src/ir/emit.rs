@@ -22,6 +22,106 @@ impl Output {
     pub fn map_json(&self, src: &str) -> String {
         self.map.to_json_with_source(&super::SourceIndex::new(src))
     }
+
+    /// 在生成的 Lua **顶部**注入 `_transformLineColumn`，并登记 Sun 文件路径。
+    ///
+    /// 注入的辅助函数是模块级 `local`，接收本 Lua 文件里的一处 `(行, 列)`，
+    /// 返回 `Sun 文件路径, 行, 列`（查不到返回 `nil`）。这样运行时栈回溯
+    /// （`debug.traceback` / `xpcall`）里的位置可以就地翻译回 Sun 源码。
+    ///
+    /// `path` 为空表示不注入——内存里编译、只看代码时用。
+    pub fn inject_position_map(mut self, src: &str, path: &str) -> Self {
+        if path.is_empty() {
+            return self;
+        }
+        let index = super::SourceIndex::new(src);
+        let rows = self.map.to_rows(&index);
+
+        // 注入的内容插在最前面，后面所有行都会下移；先按 0 排一遍数出行数。
+        let delta = position_helper(path, &rows, 0).matches('\n').count() as u32;
+        let prelude = position_helper(path, &rows, delta);
+
+        self.map.shift_lines(delta);
+        self.map.set_file(path);
+        self.code.insert_str(0, &prelude);
+        self
+    }
+}
+
+/// 生成注入到 Lua 的 `_transformLineColumn`。
+///
+/// `delta`：这些源码本身会占掉多少行（表里记录的行号要加上它，才是最终文件的行号）。
+fn position_helper(path: &str, rows: &[[u32; 8]], delta: u32) -> String {
+    let mut s = String::new();
+    s.push_str("-- sun: 把本 Lua 文件的行列换算回 Sun 源文件（编译器自动注入）\n");
+    s.push_str("-- 用法：local file, line, col = _transformLineColumn(lua_line, lua_column)；查不到返回 nil\n");
+    s.push_str("local function _transformLineColumn(line, column)\n");
+    s.push_str(&format!("    local file = {}\n", lua_str(path)));
+    if rows.is_empty() {
+        s.push_str("    local segs = {}\n");
+    } else {
+        s.push_str("    local segs = {\n");
+        // 一行塞 4 条，输出不至于膨胀成几百行
+        for chunk in rows.chunks(4) {
+            s.push_str("        ");
+            for r in chunk {
+                s.push_str(&format!(
+                    "{{{},{},{},{},{},{},{},{}}},",
+                    r[0] + delta,
+                    r[1],
+                    r[2] + delta,
+                    r[3],
+                    r[4],
+                    r[5],
+                    r[6],
+                    r[7]
+                ));
+            }
+            s.push('\n');
+        }
+        s.push_str("    }\n");
+    }
+    s.push_str(
+        r#"    local best, best_size
+    for i = 1, #segs do
+        local s = segs[i]
+        local after = line > s[1] or (line == s[1] and column >= s[2])
+        local before = line < s[3] or (line == s[3] and column <= s[4])
+        if after and before then
+            local size = (s[7] - s[5]) * 100000 + (s[8] - s[6])
+            if best == nil or size <= best_size then
+                best, best_size = s, size
+            end
+        end
+    end
+    if best == nil then
+        return nil
+    end
+    local sl, sc = best[5], best[6]
+    if best[1] == best[3] and best[5] == best[7] then
+        sc = sc + (column - best[2])
+    end
+    return file, sl, sc
+end
+"#,
+    );
+    s
+}
+
+/// Lua 短字符串字面量（只转义 `\` 和 `"`，路径里这两种最常见）。
+fn lua_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// 一步到位：`Block` → Lua 源码 + 映射表。

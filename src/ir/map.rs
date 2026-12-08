@@ -31,15 +31,34 @@ impl Seg {
 #[derive(Clone, Debug, Default)]
 pub struct Mapping {
     segs: Vec<Seg>,
+    /// Sun 源文件路径（注入 `_transformLineColumn` 时登记，JSON 里也带上）
+    file: Option<String>,
 }
 
 impl Mapping {
     pub(crate) fn from_segs(segs: Vec<Seg>) -> Self {
-        Mapping { segs }
+        Mapping { segs, file: None }
     }
 
     pub fn segs(&self) -> &[Seg] {
         &self.segs
+    }
+
+    /// Sun 源文件路径（没登记就是 `None`）。
+    pub fn file(&self) -> Option<&str> {
+        self.file.as_deref()
+    }
+
+    pub(crate) fn set_file(&mut self, file: &str) {
+        self.file = Some(file.to_string());
+    }
+
+    /// 整体下移若干行：往代码前面插东西之后，Lua 侧的行号全变了。
+    pub(crate) fn shift_lines(&mut self, delta: u32) {
+        for seg in &mut self.segs {
+            seg.lua_start.0 += delta;
+            seg.lua_end.0 += delta;
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -79,7 +98,8 @@ impl Mapping {
     ///
     /// `sb/eb` = Sun 字节，`gl/gc` = Lua 起始行列，`gel/gec` = Lua 结束行列。
     pub fn to_json(&self) -> String {
-        let mut out = String::from("{\"version\":1,\"segments\":[");
+        let mut out = self.json_head();
+        out.push_str(",\"segments\":[");
         for (i, seg) in self.segs.iter().enumerate() {
             if i > 0 {
                 out.push(',');
@@ -100,7 +120,8 @@ impl Mapping {
 
     /// 带上 Sun 的 1 基行列（`sl/sc/el/ec`），编辑器和报错用这个。
     pub fn to_json_with_source(&self, src: &SourceIndex<'_>) -> String {
-        let mut out = String::from("{\"version\":1,\"segments\":[");
+        let mut out = self.json_head();
+        out.push_str(",\"segments\":[");
         for (i, seg) in self.segs.iter().enumerate() {
             if i > 0 {
                 out.push(',');
@@ -125,6 +146,57 @@ impl Mapping {
         out.push_str("]}");
         out
     }
+
+    fn json_head(&self) -> String {
+        match &self.file {
+            Some(file) => format!(
+                "{{\"version\":2,\"file\":\"{}\"",
+                json_escape(file)
+            ),
+            None => String::from("{\"version\":2,\"file\":null"),
+        }
+    }
+
+    /// 注入到 Lua 里的紧凑行：`[gl, gc, gel, gec, sl, sc, el, ec]`。
+    ///
+    /// 只服务于 [`super::Output::inject_position_map`]：那边要把这些数字塞进
+    /// 生成的 `_transformLineColumn`，所以不能带任何多余字段。
+    pub fn to_rows(&self, src: &SourceIndex<'_>) -> Vec<[u32; 8]> {
+        self.segs
+            .iter()
+            .map(|seg| {
+                let (sl, sc) = src.line_col(seg.sun.start);
+                let (el, ec) = src.line_col(seg.sun.end);
+                [
+                    seg.lua_start.0,
+                    seg.lua_start.1,
+                    seg.lua_end.0,
+                    seg.lua_end.1,
+                    sl,
+                    sc,
+                    el,
+                    ec,
+                ]
+            })
+            .collect()
+    }
+}
+
+/// JSON 字符串转义（路径里有 `\` 和 `"`，Windows 上很常见）。
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// 把字节偏移换成 1 基行列。IR 本身不需要源码，只有导出 JSON 时才用得上。

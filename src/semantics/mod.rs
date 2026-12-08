@@ -13,6 +13,12 @@
 //!
 //! 降级过程中每个 Sun 节点都把自己的 span 传给对应的 IR 节点，所以映射表是
 //! 顺带产出的：Lua 里报错的行列能直接查回 Sun 的位置。
+//!
+//! [`emit`] 还做两件和"文件"有关的事（都只认 `path` 参数）：
+//!
+//! * 编译期错误带上 `path:行:列`；
+//! * 在生成的 Lua 顶部注入模块级 `local function _transformLineColumn`，
+//!   运行时栈回溯里的行列可以就地翻译回 Sun 源码位置。
 
 use std::fmt;
 
@@ -26,8 +32,13 @@ mod tests;
 pub use lower::Lowerer;
 
 /// 一步到位：Sun 源码 → Lua 源码 + 映射表。
-pub fn emit(source: &str) -> Result<ir::Output, Error> {
-    Ok(lower(source)?.to_lua())
+///
+/// `path` 是 Sun 源文件路径：编译期报错会带上它（`path:行:列: 消息`），
+/// 生成的 Lua 顶部也会注入模块级 `_transformLineColumn`，供运行时回溯使用。
+/// 传空串表示"没有文件"——不注入辅助函数、报错也不带路径（测试/内存编译用）。
+pub fn emit(source: &str, path: &str) -> Result<ir::Output, Error> {
+    let block = lower(source).map_err(|e| e.with_path(path))?;
+    Ok(block.to_lua().inject_position_map(source, path))
 }
 
 /// 只降级、不生成代码（想自己检查 IR 或再遍历一遍时用）。
@@ -49,6 +60,8 @@ pub fn lower(source: &str) -> Result<ir::Block, Error> {
 pub struct Error {
     message: String,
     span: Span,
+    /// Sun 源文件路径；由 [`emit`] 补上，`Error::new` 时不带。
+    path: Option<String>,
 }
 
 impl Error {
@@ -56,7 +69,21 @@ impl Error {
         Error {
             message: message.into(),
             span: span.into(),
+            path: None,
         }
+    }
+
+    /// 补上源文件路径，之后 [`Error::render`] 会输出 `path:行:列: 消息`。
+    pub fn with_path(mut self, path: &str) -> Self {
+        if !path.is_empty() {
+            self.path = Some(path.to_string());
+        }
+        self
+    }
+
+    /// Sun 源文件路径（没有就是 `None`）。
+    pub fn path(&self) -> Option<&str> {
+        self.path.as_deref()
     }
 
     /// 错误文本（不含位置）。
@@ -72,10 +99,13 @@ impl Error {
         self.span
     }
 
-    /// `12:5: 消息`（行列 1 基，列按字符算）。
+    /// `path:行:列: 消息`（没带路径时是 `行:列: 消息`，行列 1 基，列按字符算）。
     pub fn render(&self, source: &str) -> String {
         let (line, col) = line_col(source, self.span.start as usize);
-        format!("{}:{}: {}", line, col, self.message)
+        match &self.path {
+            Some(path) => format!("{}:{}:{}: {}", path, line, col, self.message),
+            None => format!("{}:{}: {}", line, col, self.message),
+        }
     }
 }
 
@@ -115,7 +145,11 @@ impl<'input> From<lalrpop_util::ParseError<usize, lalrpop_util::lexer::Token<'in
             ParseError::User { error } => (Span::DUMMY, error.to_string()),
         };
 
-        Error { message, span }
+        Error {
+            message,
+            span,
+            path: None,
+        }
     }
 }
 

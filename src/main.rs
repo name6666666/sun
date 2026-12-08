@@ -33,10 +33,13 @@ for i = 0 -> 10, 2 {
 ";
 
 fn main() {
-    match semantics::emit(SAMPLE) {
+    let path = "sample.sun";
+    match semantics::emit(SAMPLE, path) {
         Ok(out) => {
             println!("========== Lua ==========");
             print!("{}", out.code);
+            println!("\n========== 映射表（{} 段）==========", out.map.len());
+            println!("{}", out.map_json(SAMPLE));
         }
         Err(e) => eprintln!("{}", e.render(SAMPLE)),
     }
