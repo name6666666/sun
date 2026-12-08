@@ -31,7 +31,7 @@ Node<T>: Node<T> = {
 }
 
 Seq<T>: Vec<T> = {
-    <first:T> <rest:("," <T>)*> ","? => {
+    <first:T> <rest:("," <T>)*> => {
         let mut vec = vec![first];
         vec.extend(rest);
         vec
@@ -207,7 +207,8 @@ _Top: Top = {
     },
     "while" <cond:Expr> <body:Block> => Top::While{cond, body},
     "repeat" <body:Block> "until" <cond:Expr> ";" => Top::RepeatUntil{body, cond},
-    //"for" <vars:Seq<(Ident (":" <Expr>)?)>> "in" <values:Seq<Expr>> <body:Block> => Top::ForIn{vars, values, body}
+    "for" <vars:Seq<(Ident (":" <Expr>)?)>> "in" <values:Seq<Expr>> <body:Block> => Top::ForIn{vars, values, body},
+    <Expr> ";" => Top::Expr(<>)
 }
 Top = Node<_Top>;
 

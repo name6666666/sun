@@ -22,10 +22,8 @@ if 6767 {} else if true {} else {}
 while 67 {}
 repeat {} until 67;
 do {}
-/*
 for i, j in pair() {
     fuck();
 }
-*/
 ".into()));
 }

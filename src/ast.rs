@@ -122,7 +122,8 @@ pub enum Top {
         vars: Vec<(StringNode, Option<ExprNode>)>,
         values: Vec<ExprNode>,
         body: BlockNode
-    }
+    },
+    Expr(ExprNode),
 }
 
 pub type Block = Vec<TopNode>;
