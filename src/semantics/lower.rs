@@ -1,0 +1,546 @@
+//! 真正的降级逻辑：逐个节点把 Sun AST 翻译成 Lua IR。
+//!
+//! 几条贯穿全局的约定：
+//!
+//! * **类型标注一律丢掉**（`let x: T`、`-> T`、`a: T`）——Lua 没有类型。
+//! * **语法糖就地展开**：`[...]` → `{...}`、`!` → `not`、`lenof` → `#`、
+//!   `**` → `^`、`//` → `//`、`&&` → `and`、`+=` → `x = x + ...`。
+//! * **括号不在这里加**：IR 里没有 `Paren` 节点，printer 按 Lua 优先级表补。
+//!   Sun 的优先级和 Lua 不完全一样（`..` 在 Sun 里和 `+` 同级、`&&`/`||` 同级），
+//!   但因为 IR 保住了**树形**，printer 该加括号的地方自己会加，语义不会跑偏。
+//! * **`continue` 用 `goto` 展开**：循环体里出现过 `continue` 才在末尾补
+//!   `::__continueN::`，标签名带序号，不会和用户标识符撞。
+
+use super::Error;
+use crate::ast;
+use crate::ir;
+
+fn sp(s: (usize, usize)) -> ir::Span {
+    ir::Span::new(s.0, s.1)
+}
+
+fn name_of(n: &ast::StringNode) -> ir::Name {
+    ir::Name::new(n.node.clone(), sp(n.span))
+}
+
+/// 覆盖两个 span 的最小边界（复合赋值、表字段这类合成节点用）。
+fn union(a: ir::Span, b: ir::Span) -> ir::Span {
+    ir::Span::new(
+        a.start.min(b.start) as usize,
+        a.end.max(b.end) as usize,
+    )
+}
+
+/// Sun AST → Lua IR。
+#[derive(Default)]
+pub struct Lowerer {
+    /// 循环嵌套深度（`break` 必须在循环里）
+    loop_depth: usize,
+    /// 每层循环的 `continue` 落点
+    continue_stack: Vec<ir::Name>,
+    /// 每层循环是否真的用到了 `continue`（没用到就不插标签）
+    continue_used: Vec<bool>,
+    /// `__continueN` 的计数器
+    label_counter: usize,
+}
+
+impl Lowerer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn lower(&mut self, block: &ast::BlockNode) -> Result<ir::Block, Error> {
+        self.block(block)
+    }
+
+    // -----------------------------------------------------------------
+    // 块
+    // -----------------------------------------------------------------
+
+    fn block(&mut self, block: &ast::BlockNode) -> Result<ir::Block, Error> {
+        let stmts = self.stmts(&block.node)?;
+        Ok(ir::Block::new(stmts, sp(block.span)))
+    }
+
+    fn stmts(&mut self, tops: &[ast::TopNode]) -> Result<Vec<ir::Stmt>, Error> {
+        let mut out = Vec::with_capacity(tops.len());
+        for top in tops {
+            out.push(self.top(top)?);
+        }
+        Ok(out)
+    }
+
+    // -----------------------------------------------------------------
+    // 语句
+    // -----------------------------------------------------------------
+
+    fn top(&mut self, top: &ast::TopNode) -> Result<ir::Stmt, Error> {
+        let span = sp(top.span);
+
+        let stmt = match &top.node {
+            ast::Top::Function { name, args, body, .. } => ir::Stmt::new(
+                ir::StmtKind::FunctionDecl {
+                    name: ir::FuncName::simple(name_of(name)),
+                    body: self.func_body(args, body)?,
+                },
+                span,
+            ),
+
+            ast::Top::Let { vars, values } => {
+                let mut names = Vec::with_capacity(vars.len());
+                for (attr, name, _ty) in vars {
+                    names.push(ir::LocalName {
+                        span: sp(name.span),
+                        name: name_of(name),
+                        attr: attr.as_ref().and_then(|a| match a.node {
+                            ast::Attr::Const => Some(ir::Attrib::Const),
+                            ast::Attr::Defer => Some(ir::Attrib::Close),
+                        }),
+                    });
+                }
+                let values = self.exprs(values)?;
+                ir::Stmt::local(names, values, span)
+            }
+
+            ast::Top::Assign { targets, op, values } => {
+                self.assign(targets, &op.node, values, span)?
+            }
+
+            ast::Top::Return { values } => ir::Stmt::ret(self.exprs(values)?, span),
+
+            ast::Top::Break => {
+                if self.loop_depth == 0 {
+                    return Err(Error::new("`break` 只能出现在循环里", span));
+                }
+                ir::Stmt::brk(span)
+            }
+
+            ast::Top::Continue => {
+                let label = self.continue_label(span)?;
+                ir::Stmt::new(ir::StmtKind::Goto(label), span)
+            }
+
+            ast::Top::Block(body) => {
+                let stmts = self.stmts(body)?;
+                ir::Stmt::new(ir::StmtKind::Do(ir::Block::new(stmts, span)), span)
+            }
+
+            ast::Top::If { chain, r#else } => {
+                let mut arms = Vec::with_capacity(chain.len());
+                for (cond, body) in chain {
+                    arms.push(ir::Arm {
+                        cond: self.expr(cond)?,
+                        body: self.block(body)?,
+                        span: sp(cond.span),
+                    });
+                }
+                let else_block = match r#else {
+                    Some(b) => Some(self.block(b)?),
+                    None => None,
+                };
+                ir::Stmt::new(ir::StmtKind::If { arms, else_block }, span)
+            }
+
+            ast::Top::While { cond, body } => {
+                let cond = self.expr(cond)?;
+                let body = self.loop_body(body)?;
+                ir::Stmt::new(ir::StmtKind::While { cond, body }, span)
+            }
+
+            ast::Top::RepeatUntil { body, cond } => {
+                let body = self.loop_body(body)?;
+                let cond = self.expr(cond)?;
+                ir::Stmt::new(ir::StmtKind::Repeat { body, cond }, span)
+            }
+
+            ast::Top::ForIn { vars, values, body } => {
+                let names = vars.iter().map(|(n, _ty)| name_of(n)).collect();
+                let exprs = self.exprs(values)?;
+                let body = self.loop_body(body)?;
+                ir::Stmt::new(ir::StmtKind::GenericFor { names, exprs, body }, span)
+            }
+
+            ast::Top::For {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } => {
+                let start = self.expr(start)?;
+                let limit = self.expr(end)?;
+                let step = match step {
+                    Some(s) => Some(self.expr(s)?),
+                    None => None,
+                };
+                let body = self.loop_body(body)?;
+                ir::Stmt::new(
+                    ir::StmtKind::NumericFor {
+                        var: name_of(var),
+                        start,
+                        limit,
+                        step,
+                        body,
+                    },
+                    span,
+                )
+            }
+
+            ast::Top::Call { target, args } => {
+                let func = self.expr(target)?;
+                let args = ir::Args::Paren(self.exprs(args)?);
+                ir::Stmt::call(ir::Expr::call(func, args, span), span)
+            }
+
+            ast::Top::MethodCall { target, name, args } => {
+                let obj = self.expr(target)?;
+                let args = ir::Args::Paren(self.exprs(args)?);
+                ir::Stmt::call(ir::Expr::method(obj, name_of(name), args, span), span)
+            }
+        };
+
+        Ok(stmt)
+    }
+
+    /// 赋值：`=` 直通，`+=` 之类展开成 `目标 = 目标 op 值`。
+    fn assign(
+        &mut self,
+        targets: &[ast::AssignTargetNode],
+        op: &ast::AssignOp,
+        values: &[ast::ExprNode],
+        span: ir::Span,
+    ) -> Result<ir::Stmt, Error> {
+        let Some(bin) = assign_binop(op) else {
+            // `=`
+            let lhs = self.targets(targets)?;
+            let rhs = self.exprs(values)?;
+            return Ok(ir::Stmt::assign(lhs, rhs, span));
+        };
+
+        // `a, b += 1, 2` 逐个展开成 `a, b = a + 1, b + 2`：
+        // Lua 先算完右边再赋值，所以语义和「各自就地加」一致。
+        // 唯一的差别是下标被求值两次（`t[f()] += 1` 会调两次 `f`），
+        // 真要修就得引入临时变量，先记着。
+        if targets.len() != values.len() {
+            return Err(Error::new(
+                format!(
+                    "复合赋值要求左右个数一致，现在是 {} 个目标和 {} 个值",
+                    targets.len(),
+                    values.len()
+                ),
+                span,
+            ));
+        }
+
+        let mut lhs = Vec::with_capacity(targets.len());
+        let mut rhs = Vec::with_capacity(values.len());
+
+        for (target, value) in targets.iter().zip(values) {
+            let target = self.target(target)?;
+            let value = self.expr(value)?;
+            let combined_span = union(target.span, value.span);
+            let combined = ir::Expr::bin(bin, target.clone(), value, combined_span);
+            lhs.push(target);
+            rhs.push(combined);
+        }
+
+        Ok(ir::Stmt::assign(lhs, rhs, span))
+    }
+
+    fn targets(&mut self, targets: &[ast::AssignTargetNode]) -> Result<Vec<ir::Expr>, Error> {
+        let mut out = Vec::with_capacity(targets.len());
+        for t in targets {
+            out.push(self.target(t)?);
+        }
+        Ok(out)
+    }
+
+    fn target(&mut self, target: &ast::AssignTargetNode) -> Result<ir::Expr, Error> {
+        let span = sp(target.span);
+        Ok(match &target.node {
+            ast::AssignTarget::Var(name) => ir::Expr::name(name.clone(), span),
+            ast::AssignTarget::Index { target, index } => {
+                ir::Expr::index(self.expr(target)?, self.expr(index)?, span)
+            }
+        })
+    }
+
+    /// 取当前循环的 `continue` 落点，并标记「这层循环用到了 continue」。
+    fn continue_label(&mut self, span: ir::Span) -> Result<ir::Name, Error> {
+        match (self.continue_stack.last(), self.continue_used.last_mut()) {
+            (Some(label), Some(used)) => {
+                *used = true;
+                Ok(label.clone())
+            }
+            _ => Err(Error::new("`continue` 只能出现在循环里", span)),
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // 函数
+    // -----------------------------------------------------------------
+
+    fn func_body(
+        &mut self,
+        args: &[ast::ArgNode],
+        body: &ast::BlockNode,
+    ) -> Result<ir::FuncBody, Error> {
+        let mut params = Vec::with_capacity(args.len());
+        let mut vararg = false;
+        // 有默认值的形参：降级后要在函数体开头补 `if name == nil then name = 默认值 end`
+        let mut defaults: Vec<(ir::Name, &ast::ExprNode, ir::Span)> = Vec::new();
+
+        for (i, arg) in args.iter().enumerate() {
+            match &arg.node {
+                ast::Arg::Normal { name, default, .. } => {
+                    let name = name_of(name);
+                    if let Some(default) = default {
+                        defaults.push((name.clone(), default, sp(arg.span)));
+                    }
+                    params.push(ir::Param::new(name));
+                }
+                ast::Arg::Vararg { .. } => {
+                    // `...` 必须是最后一个，也顺便把 `f(..., ...)` 挡掉
+                    if i + 1 != args.len() {
+                        return Err(Error::new(
+                            "`...` 只能出现一次，且必须是最后一个形参",
+                            sp(arg.span),
+                        ));
+                    }
+                    vararg = true;
+                }
+            }
+        }
+
+        let mut body = self.function_block(body)?;
+
+        if !defaults.is_empty() {
+            let mut prologue = Vec::with_capacity(defaults.len());
+            for (name, default, span) in defaults {
+                let value = self.expr(default)?;
+                prologue.push(default_guard(name, value, span));
+            }
+            prologue.append(&mut body.stmts);
+            body.stmts = prologue;
+        }
+
+        Ok(ir::FuncBody {
+            params,
+            vararg,
+            span: body.span,
+            body,
+        })
+    }
+
+    /// 函数体是 `break` / `continue` 的边界：里面的跳转不能落到外层循环上。
+    fn function_block(&mut self, body: &ast::BlockNode) -> Result<ir::Block, Error> {
+        let labels = std::mem::take(&mut self.continue_stack);
+        let used = std::mem::take(&mut self.continue_used);
+        let depth = std::mem::replace(&mut self.loop_depth, 0);
+
+        let result = self.block(body);
+
+        self.continue_stack = labels;
+        self.continue_used = used;
+        self.loop_depth = depth;
+
+        result
+    }
+
+    /// 循环体：登记 continue 落点，最后按需补标签。
+    fn loop_body(&mut self, body: &ast::BlockNode) -> Result<ir::Block, Error> {
+        let label = ir::Name::new(format!("__continue{}", self.label_counter), ir::Span::DUMMY);
+        self.label_counter += 1;
+
+        self.continue_stack.push(label.clone());
+        self.continue_used.push(false);
+        self.loop_depth += 1;
+
+        let result = self.block(body);
+
+        let used = self.continue_used.pop().unwrap_or(false);
+        self.continue_stack.pop();
+        self.loop_depth -= 1;
+
+        let mut block = result?;
+        if used {
+            // 标签必须是块里最后一条语句，才能「跳到循环末尾」而不进入局部变量作用域
+            block
+                .stmts
+                .push(ir::Stmt::new(ir::StmtKind::Label(label), ir::Span::DUMMY));
+        }
+        Ok(block)
+    }
+
+    // -----------------------------------------------------------------
+    // 表达式
+    // -----------------------------------------------------------------
+
+    fn exprs(&mut self, exprs: &[ast::ExprNode]) -> Result<Vec<ir::Expr>, Error> {
+        let mut out = Vec::with_capacity(exprs.len());
+        for e in exprs {
+            out.push(self.expr(e)?);
+        }
+        Ok(out)
+    }
+
+    fn expr(&mut self, expr: &ast::ExprNode) -> Result<ir::Expr, Error> {
+        let span = sp(expr.span);
+
+        let lowered = match &expr.node {
+            ast::Expr::Number(text) => ir::Expr::raw_number(text.clone(), span),
+            ast::Expr::String(text) => ir::Expr::string(text.clone(), span),
+            ast::Expr::Boolean(v) => ir::Expr::boolean(*v, span),
+            ast::Expr::Nil => ir::Expr::nil(span),
+            ast::Expr::Vararg => ir::Expr::vararg(span),
+            ast::Expr::Var(name) => ir::Expr::name(name.clone(), span),
+
+            // Sun 的 `[1, 2]` 就是 Lua 的位置字段表
+            ast::Expr::Array(items) => {
+                let mut fields = Vec::with_capacity(items.len());
+                for item in items {
+                    fields.push(ir::Field::pos(self.expr(item)?));
+                }
+                ir::Expr::table(fields, span)
+            }
+
+            ast::Expr::Table(pairs) => {
+                let mut fields = Vec::with_capacity(pairs.len());
+                for (key, value) in pairs {
+                    let field_span = union(sp(key.span), sp(value.span));
+                    let value = self.expr(value)?;
+                    let kind = match &key.node {
+                        // `{k = v}`：解析器把 k 存成了字符串，别当成变量求值
+                        ast::Expr::String(name) => ir::FieldKind::Named {
+                            name: ir::Name::new(name.clone(), sp(key.span)),
+                            value,
+                        },
+                        // `{[e] = v}`
+                        _ => ir::FieldKind::Computed {
+                            key: self.expr(key)?,
+                            value,
+                        },
+                    };
+                    fields.push(ir::Field {
+                        kind,
+                        span: field_span,
+                    });
+                }
+                ir::Expr::table(fields, span)
+            }
+
+            ast::Expr::Function { args, body, .. } => {
+                ir::Expr::function(self.func_body(args, body)?, span)
+            }
+
+            ast::Expr::Not(inner) => ir::Expr::un(ir::UnOp::Not, self.expr(inner)?, span),
+            ast::Expr::Len(inner) => ir::Expr::un(ir::UnOp::Len, self.expr(inner)?, span),
+            ast::Expr::Neg(inner) => ir::Expr::un(ir::UnOp::Neg, self.expr(inner)?, span),
+            ast::Expr::BNot(inner) => ir::Expr::un(ir::UnOp::BNot, self.expr(inner)?, span),
+
+            ast::Expr::TwoUnitOp { lhs, op, rhs } => {
+                ir::Expr::bin(binop(op), self.expr(lhs)?, self.expr(rhs)?, span)
+            }
+
+            ast::Expr::Index { target, index } => {
+                ir::Expr::index(self.expr(target)?, self.expr(index)?, span)
+            }
+
+            ast::Expr::Call { target, args } => {
+                let func = self.expr(target)?;
+                let args = ir::Args::Paren(self.exprs(args)?);
+                ir::Expr::call(func, args, span)
+            }
+
+            ast::Expr::MethodCall { target, name, args } => {
+                let obj = self.expr(target)?;
+                let args = ir::Args::Paren(self.exprs(args)?);
+                ir::Expr::method(obj, name_of(name), args, span)
+            }
+        };
+
+        Ok(lowered)
+    }
+}
+
+/// 默认值形参的前置守卫：`if x == nil then x = 默认值 end`。
+///
+/// 放在函数体最前面、按形参顺序生成，所以后面的默认值可以引用前面已经补好的参数。
+fn default_guard(name: ir::Name, value: ir::Expr, span: ir::Span) -> ir::Stmt {
+    let param = ir::Expr::name(name.text.clone(), name.span);
+    let cond = ir::Expr::bin(
+        ir::BinOp::Eq,
+        ir::Expr::name(name.text, name.span),
+        ir::Expr::nil(ir::Span::DUMMY),
+        span,
+    );
+
+    let body = ir::Block::new(
+        vec![ir::Stmt::assign(vec![param], vec![value], span)],
+        ir::Span::DUMMY,
+    );
+
+    ir::Stmt::new(
+        ir::StmtKind::If {
+            arms: vec![ir::Arm {
+                cond,
+                body,
+                span,
+            }],
+            else_block: None,
+        },
+        span,
+    )
+}
+
+fn binop(op: &ast::TwoUnitOp) -> ir::BinOp {
+    use ast::TwoUnitOp as S;
+    use ir::BinOp as L;
+
+    match op {
+        S::Pow => L::Pow,
+        S::Mul => L::Mul,
+        S::Div => L::Div,
+        S::FloorDiv => L::IDiv,
+        S::Rem => L::Mod,
+        S::Add => L::Add,
+        S::Sub => L::Sub,
+        S::Concat => L::Concat,
+        S::LShift => L::Shl,
+        S::RShift => L::Shr,
+        S::BAnd => L::BAnd,
+        S::BOr => L::BOr,
+        S::BXor => L::BXor,
+        S::GT => L::Gt,
+        S::LT => L::Lt,
+        S::GTE => L::Ge,
+        S::LTE => L::Le,
+        S::NE => L::Ne,
+        S::Eq => L::Eq,
+        S::And => L::And,
+        S::Or => L::Or,
+    }
+}
+
+fn assign_binop(op: &ast::AssignOp) -> Option<ir::BinOp> {
+    use ast::AssignOp as S;
+
+    Some(match op {
+        S::Common => return None,
+        S::Pow => ir::BinOp::Pow,
+        S::Mul => ir::BinOp::Mul,
+        S::Div => ir::BinOp::Div,
+        S::FloorDiv => ir::BinOp::IDiv,
+        S::Rem => ir::BinOp::Mod,
+        S::Add => ir::BinOp::Add,
+        S::Sub => ir::BinOp::Sub,
+        S::Concat => ir::BinOp::Concat,
+        S::LShift => ir::BinOp::Shl,
+        S::RShift => ir::BinOp::Shr,
+        S::BAnd => ir::BinOp::BAnd,
+        S::BOr => ir::BinOp::BOr,
+        S::BXor => ir::BinOp::BXor,
+        S::And => ir::BinOp::And,
+        S::Or => ir::BinOp::Or,
+    })
+}

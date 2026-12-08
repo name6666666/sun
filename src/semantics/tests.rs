@@ -1,0 +1,290 @@
+//! 降级的回归测试：每条都从 Sun 源码出发，断言生成出来的 Lua 长什么样。
+
+use super::*;
+
+fn lua(src: &str) -> String {
+    match emit(src) {
+        Ok(out) => out.code,
+        Err(e) => panic!("本该成功却报错：{} —— {}", e, src),
+    }
+}
+
+fn err(src: &str) -> String {
+    match emit(src) {
+        Ok(out) => panic!("本该报错却成功了：\n{}\n源码：{}", out.code, src),
+        Err(e) => e.message().to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 声明与赋值
+// ---------------------------------------------------------------------------
+
+#[test]
+fn let_becomes_local() {
+    assert_eq!(lua("let x = 1;"), "local x = 1\n");
+    assert_eq!(lua("let a, b = 1, 2;"), "local a, b = 1, 2\n");
+    // 类型标注直接丢掉
+    assert_eq!(lua("let x: 67 = 1;"), "local x = 1\n");
+}
+
+#[test]
+fn local_attributes() {
+    assert_eq!(lua("let const x = 1;"), "local x <const> = 1\n");
+    assert_eq!(lua("let defer f = open();"), "local f <close> = open()\n");
+}
+
+#[test]
+fn plain_assign() {
+    assert_eq!(lua("x = 1;"), "x = 1\n");
+    assert_eq!(lua("a, b = b, a;"), "a, b = b, a\n");
+    assert_eq!(lua("t.x = 1;"), "t.x = 1\n");
+}
+
+#[test]
+fn compound_assign_is_expanded() {
+    assert_eq!(lua("x += 1;"), "x = x + 1\n");
+    assert_eq!(lua("x -= 1;"), "x = x - 1\n");
+    assert_eq!(lua("x *= 2;"), "x = x * 2\n");
+    assert_eq!(lua("t[0] **= 2;"), "t[0] = t[0] ^ 2\n");
+    assert_eq!(lua("s ..= 1;"), "s = s .. 1\n");
+    assert_eq!(lua("x &&= y;"), "x = x and y\n");
+    assert_eq!(lua("x ||= y;"), "x = x or y\n");
+    // 多目标逐个展开
+    assert_eq!(lua("a, b += 1, 2;"), "a, b = a + 1, b + 2\n");
+}
+
+#[test]
+fn compound_assign_needs_matching_counts() {
+    assert!(err("a, b += 1;").contains("个数"));
+}
+
+// ---------------------------------------------------------------------------
+// 控制流
+// ---------------------------------------------------------------------------
+
+#[test]
+fn if_chain() {
+    assert_eq!(lua("if a {}"), "if a then\nend\n");
+    assert_eq!(
+        lua("if a {} else if b {} else {}"),
+        "if a then\nelseif b then\nelse\nend\n"
+    );
+}
+
+#[test]
+fn loops() {
+    assert_eq!(lua("while a {}"), "while a do\nend\n");
+    // `do ... until` 是 Sun 的 repeat
+    assert_eq!(lua("do {} until c;"), "repeat\nuntil c\n");
+    // 裸 `do` 块
+    assert_eq!(lua("do {}"), "do\nend\n");
+    assert_eq!(lua("for i = 0 -> 10, 2 {}"), "for i = 0, 10, 2 do\nend\n");
+    assert_eq!(lua("for k, v in pairs(t) {}"), "for k, v in pairs(t) do\nend\n");
+}
+
+#[test]
+fn break_and_continue() {
+    assert_eq!(lua("while a { break; }"), "while a do\n    break\nend\n");
+
+    // continue 展开成 goto + 块尾标签
+    assert_eq!(
+        lua("while a { continue; }"),
+        "while a do\n    goto __continue0\n    ::__continue0::\nend\n"
+    );
+
+    // 嵌套循环各用各的标签
+    assert_eq!(
+        lua("while a { while b { continue; } continue; }"),
+        "while a do\n    while b do\n        goto __continue1\n        ::__continue1::\n    end\n    goto __continue0\n    ::__continue0::\nend\n"
+    );
+
+    // 没用到 continue 就不插标签
+    assert!(!lua("while a { b(); }").contains("__continue"));
+}
+
+#[test]
+fn break_and_continue_outside_loop() {
+    assert!(err("break;").contains("break"));
+    assert!(err("continue;").contains("continue"));
+    // 函数体是边界：循环里的闭包不能 continue 到外面
+    assert!(err("while a { let f = function() { continue; }; }").contains("continue"));
+}
+
+// ---------------------------------------------------------------------------
+// 函数
+// ---------------------------------------------------------------------------
+
+#[test]
+fn functions() {
+    assert_eq!(lua("function f(a, b) {}"), "function f(a, b)\nend\n");
+    assert_eq!(lua("function f(...) {}"), "function f(...)\nend\n");
+    assert_eq!(lua("let f = function(a) {};"), "local f = function(a)\nend\n");
+    // 返回类型 / 形参类型都丢掉
+    assert_eq!(lua("function f(a: 1) -> 2 {}"), "function f(a)\nend\n");
+}
+
+#[test]
+fn default_params_become_guards() {
+    assert_eq!(
+        lua("function f(a = 1) {}"),
+        "function f(a)\n    if a == nil then\n        a = 1\n    end\nend\n"
+    );
+}
+
+#[test]
+fn vararg_must_be_last() {
+    assert!(err("function f(..., a) {}").contains("..."));
+}
+
+// ---------------------------------------------------------------------------
+// 表达式
+// ---------------------------------------------------------------------------
+
+#[test]
+fn literals_and_containers() {
+    // Sun 的 `[...]` 是数组字面量 → Lua 位置字段表
+    assert_eq!(lua("let a = [1, 2];"), "local a = {1, 2}\n");
+    assert_eq!(lua("let a = {};"), "local a = {}\n");
+    assert_eq!(
+        lua("let a = {x = 1, [2] = 3};"),
+        "local a = {x = 1, [2] = 3}\n"
+    );
+    assert_eq!(lua("let a = true;"), "local a = true\n");
+    assert_eq!(lua("let a = nil;"), "local a = nil\n");
+    // 数字原样保留写法
+    assert_eq!(lua("let a = 1.5;"), "local a = 1.5\n");
+}
+
+#[test]
+fn unary_ops() {
+    assert_eq!(lua("let a = !b;"), "local a = not b\n");
+    assert_eq!(lua("let a = lenof t;"), "local a = #t\n");
+    assert_eq!(lua("let a = -b;"), "local a = -b\n");
+    assert_eq!(lua("let a = ~b;"), "local a = ~b\n");
+}
+
+#[test]
+fn calls_and_indexing() {
+    assert_eq!(lua("obj:m(1);"), "obj:m(1)\n");
+    assert_eq!(lua("print(1);"), "print(1)\n");
+    assert_eq!(lua("let x = a.b[0].c;"), "local x = a.b[0].c\n");
+}
+
+/// Sun 的优先级阶梯和 Lua 不一样（`..` 在 Sun 里跟 `+` 同级、`&&`/`||` 同级、
+/// `**` 左结合且比一元松），所以这里重点看括号有没有保住原来的树形。
+#[test]
+fn precedence_is_preserved() {
+    assert_eq!(lua("let a = 1 + 2 * 3;"), "local a = 1 + 2 * 3\n");
+    assert_eq!(lua("let a = 1 .. 2 + 3;"), "local a = (1 .. 2) + 3\n");
+    assert_eq!(lua("let a = 1 || 2 && 3;"), "local a = (1 or 2) and 3\n");
+    assert_eq!(lua("let a = -2 ** 2;"), "local a = (-2) ^ 2\n");
+    assert_eq!(lua("let a = 2 ** 3 ** 2;"), "local a = (2 ^ 3) ^ 2\n");
+    assert_eq!(lua("let a = (1 + 2) * 3;"), "local a = (1 + 2) * 3\n");
+}
+
+// ---------------------------------------------------------------------------
+// 映射表
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mapping_points_back_to_sun() {
+    let src = "let x = 12345;";
+    let out = emit(src).unwrap();
+    assert_eq!(out.code, "local x = 12345\n");
+
+    // Lua 第 1 行第 11 列是数字 12345 的开头 → Sun 的 8..13
+    assert_eq!(out.map.lookup(1, 11), Some(ir::Span::new(8, 13)));
+    // 第 1 列是整条语句 → Sun 的 0..14
+    assert_eq!(out.map.lookup(1, 1), Some(ir::Span::new(0, 14)));
+}
+
+// ---------------------------------------------------------------------------
+// 真机跑一遍（没有 luajit 就跳过）
+// ---------------------------------------------------------------------------
+
+fn luajit(code: &str) -> Option<std::process::Output> {
+    std::process::Command::new("luajit")
+        .arg("-e")
+        .arg(code)
+        .output()
+        .ok()
+}
+
+/// 生成 + 执行，返回标准输出；没装 luajit 时返回 None。
+fn run(src: &str) -> Option<String> {
+    let out = emit(src).unwrap();
+    match luajit(&out.code) {
+        Some(r) => {
+            assert!(
+                r.status.success(),
+                "生成的 Lua 跑挂了：\n{}\n--- stderr ---\n{}",
+                out.code,
+                String::from_utf8_lossy(&r.stderr)
+            );
+            // Windows 上 luajit 输出 CRLF，统一成 LF 再比
+            Some(
+                String::from_utf8_lossy(&r.stdout)
+                    .replace("\r\n", "\n")
+                    .trim()
+                    .to_string(),
+            )
+        }
+        None => {
+            eprintln!("跳过：没找到 luajit\n{}", out.code);
+            None
+        }
+    }
+}
+
+#[test]
+fn whole_program_runs() {
+    let src = r#"
+let sum = 0;
+for i = 0 -> 10, 2 {
+    sum += i;
+    if sum > 100 { break; }
+}
+do { sum += 1; } until sum > 3;
+function add(a = 1) { return a + 1; }
+let r = add();
+print(sum, r);
+"#;
+
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "31\t2");
+    }
+}
+
+/// `continue` 展开成 `goto` + 块尾标签后，必须仍然能通过 Lua 的
+/// 「不能跳进局部变量作用域」检查——局部变量声明在 goto 之前时最容易踩。
+#[test]
+fn continue_with_locals_is_valid_lua() {
+    let while_src = r#"
+let i = 0;
+while i < 4 {
+    let cur = i;
+    i += 1;
+    if cur % 2 == 0 { continue; }
+    print(cur);
+}
+"#;
+    if let Some(stdout) = run(while_src) {
+        assert_eq!(stdout, "1\n3");
+    }
+
+    let repeat_src = r#"
+let n = 0;
+do {
+    let x = 1;
+    n += x;
+    if n > 3 { continue; }
+    n += 1;
+} until n > 6;
+print(n);
+"#;
+    if let Some(stdout) = run(repeat_src) {
+        assert_eq!(stdout, "7");
+    }
+}
+

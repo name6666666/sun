@@ -1,9 +1,8 @@
 mod ast;
-mod semantics;
 mod ir;
+mod semantics;
 
-fn main() {
-    println!("{:?}", ast::parse("
+const SAMPLE: &str = "
 function b(foo: 0, ...: 0) -> 67 {
     a, b = ...;
     function a() {
@@ -30,5 +29,16 @@ for i, j in pair() {
 for i = 0 -> 10, 2 {
     fuck:foo(67);
 }
-".into()).unwrap());
+";
+
+fn main() {
+    match semantics::emit(SAMPLE) {
+        Ok(out) => {
+            println!("========== Lua ==========");
+            print!("{}", out.code);
+            println!("\n========== 映射表（{} 段）==========", out.map.len());
+            println!("{}", out.map_json(SAMPLE));
+        }
+        Err(e) => eprintln!("{}", e.render(SAMPLE)),
+    }
 }
