@@ -40,7 +40,9 @@ pub enum Expr {
     Not(ExprBox),
     Len(ExprBox),
     Neg(ExprBox),
-    TwoUnitOp{lhs: ExprBox, op: TwoUnitOp, rhs: ExprBox}
+    TwoUnitOp{lhs: ExprBox, op: TwoUnitOp, rhs: ExprBox},
+    Index{target: ExprBox, index: ExprBox},
+    Call{target: ExprBox, args: Vec<ExprNode>}
 }
 
 impl Expr {
@@ -67,6 +69,13 @@ pub struct Arg {
     default: Option<ExprNode>
 }
 
+type AssignTargetNode = Node<AssignTarget>;
+#[derive(Debug, Clone)]
+pub enum AssignTarget {
+    Var(String),
+    Index{target: ExprNode, index: ExprNode}
+}
+
 type TopNode = Node<Top>;
 #[derive(Debug, Clone)]
 pub enum Top {
@@ -80,8 +89,8 @@ pub enum Top {
         vars: Vec<(StringNode, Option<ExprNode>)>,
         values: Vec<ExprNode>
     },
-    VarAssign {
-        vars: Vec<StringNode>,
+    Assign {
+        targets: Vec<AssignTargetNode>,
         values: Vec<ExprNode>
     },
     Return {

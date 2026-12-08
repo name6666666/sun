@@ -78,7 +78,7 @@ Op0: TwoUnitOp = {
     "%" => TwoUnitOp::Rem,
     "//" => TwoUnitOp::FloorDiv
 }
-OpExpr0 = Node<OpExpr<Op0, OpExpr0, Atom>>;
+OpExpr0 = Node<OpExpr<Op0, OpExpr0, PrefixOrAtom>>;
 Op1: TwoUnitOp = {
     "+" => TwoUnitOp::Add,
     "-" => TwoUnitOp::Sub,
@@ -135,13 +135,28 @@ _Atom: Expr = {
     "false" => Expr::Boolean(false),
     "nil" => Expr::Nil,
     "function" <args:ParenSeq<Arg>> <ret:(":" <Expr>)?> <body:Block> => Expr::Function{args, ret: ret.map(Into::into), body},
+    SquareSeq<Expr> => Expr::Array(<>),
+    BraceSeq<_Pair> => Expr::Table(<>),
+    <target:Expr> "[" <index:Expr> "]" => Expr::Index{target, index},
+    <target:Expr> "." <index:Ident> => Expr::Index{target, index: Node{
+        node: Expr::String(index.into()),
+        span: index.span
+    }},
+    "(" <Expr> ")" => <>.node
+}
+Atom = Node<_Atom>;
+
+_Prefix: Expr = {
     "!" <Atom> => Expr::Not(<>.into()),
     "#" <Atom> => Expr::Len(<>.into()),
     "-" <Atom> => Expr::Neg(<>.into()),
-    SquareSeq<Expr> => Expr::Array(<>),
-    BraceSeq<_Pair> => Expr::Table(<>)
 }
-Atom = Node<_Atom>;
+
+_PrefixOrAtom: Expr = {
+    _Prefix, _Atom
+}
+PrefixOrAtom = Node<_PrefixOrAtom>;
+
 
 _Block: Block = {
     "{" <nodes:Top*> "}" => nodes
@@ -162,10 +177,20 @@ _Arg: Arg = {
 }
 Arg = Node<_Arg>;
 
+_AssignTarget: AssignTarget = {
+    IDENT => AssignTarget::Var(<>.into()),
+    <target:Expr> "[" <index:Expr> "]" => AssignTarget::Index{target, index},
+    <target:Expr> "." <index:Ident> => AssignTarget::Index{target, index: Node{
+        node: Expr::String(index.into()),
+        span: index.span
+    }}
+}
+AssignTarget = Node<_AssignTarget>;
+
 _Top: Top = {
     "function" <name:Ident> <args:ParenSeq<Arg>> <ret:(":" <Expr>)?> <body:Block> => Top::Function{name, args, ret, body},
     "let" <vars:Seq<(Ident (":" <Expr>)?)>> "=" <values:Seq<Expr>> ";" => Top::Let{vars, values},
-    <vars:Seq<Ident>> "=" <values:Seq<Expr>> ";" => Top::VarAssign{vars, values},
+    <targets:Seq<AssignTarget>> "=" <values:Seq<Expr>> ";" => Top::Assign{targets, values},
     "return" <Seq<Expr>> ";" => Top::Return{values: <>},
     "break" ";" => Top::Break,
     "continue" ";" => Top::Continue
