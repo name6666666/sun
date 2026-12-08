@@ -45,11 +45,6 @@ ParenSeq<T>: Vec<T> = {
 _Ident: String = {IDENT => <>.to_string()}
 Ident = Node<_Ident>;
 
-_Type: Type = {
-
-}
-Type = Node<_Type>;
-
 _Block: Block = {
     "{" <nodes:Top*> "}" => nodes
 }
@@ -61,7 +56,7 @@ _Expr: Expr = {
 Expr = Node<_Expr>;
 
 _Arg: Arg = {
-    <name:Ident> <optional:"?"?> <r#type:(":" <Type>)?> <default:("=" <Expr>)?> => Arg{
+    <name:Ident> <optional:"?"?> <r#type:(":" <Expr>)?> <default:("=" <Expr>)?> => Arg{
         name,
         optional: if let None = optional {false} else {true},
         r#type,
@@ -72,7 +67,7 @@ Arg = Node<_Arg>;
 
 _Top: Top = {
     "function" <name:Ident> <args:ParenSeq<Arg>> <body:Block> => Top::Function{name, args, body},
-    "let" <vars:Seq<(Ident (":" <Type>)?)>> "=" <values:Seq<Expr>> => Top::Let{vars, values},
+    "let" <vars:Seq<(Ident (":" <Expr>)?)>> "=" <values:Seq<Expr>> => Top::Let{vars, values},
     <vars:Seq<Ident>> "=" <values:Seq<Expr>> => Top::VarAssign{vars, values},
     "return" <Seq<Expr>> => Top::Return{values: <>}
 }

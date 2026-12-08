@@ -15,27 +15,31 @@ pub struct Node<T> {
 }
 
 type IdentNode = Node<String>;
+type StringNode = Node<String>;
 
-type TypeNode = Node<Type>;
-type TypeBox = Box<Node<Type>>;
 #[derive(Debug, Clone)]
-pub enum Type {
-    Number,
-    String,
-    Boolean,
-    Nil,
-    Function{},
-    Table{
-        
-    },
-    Thread,
-    Userdata
+pub enum Op {
+    Pow, Mul, Div, FloorDiv, Mod, Add, Sub, Concat, LShift, RShift, BAnd, BNor,
+    GT, LT, GTE, LTE, NE, Eq, And, Or
 }
 
 type ExprNode = Node<Expr>;
+type ExprBox = Box<ExprNode>;
 #[derive(Debug, Clone)]
 pub enum Expr {
-    
+    Number(f64),
+    String(StringNode),
+    Boolean(bool),
+    Nil,
+    Table(Vec<(ExprNode, ExprNode)>),
+    Function {
+        args: Vec<ArgNode>,
+        body: BlockNode
+    },
+    Not(ExprBox),
+    Len(ExprBox),
+    Neg(ExprBox),
+    TwoUnitOp{op: Op, a: ExprBox, b: ExprBox}
 }
 
 type ArgNode = Node<Arg>;
@@ -43,7 +47,7 @@ type ArgNode = Node<Arg>;
 pub struct Arg {
     name: IdentNode,
     optional: bool,
-    r#type: Option<TypeNode>,
+    r#type: Option<ExprNode>,
     default: Option<ExprNode>
 }
 
@@ -56,7 +60,7 @@ pub enum Top {
         body: BlockNode
     },
     Let {
-        vars: Vec<(IdentNode, Option<TypeNode>)>,
+        vars: Vec<(IdentNode, Option<ExprNode>)>,
         values: Vec<ExprNode>
     },
     VarAssign {
