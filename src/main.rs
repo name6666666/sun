@@ -15,6 +15,7 @@
 mod ast;
 mod ir;
 mod semantics;
+mod solve_str;
 
 use std::fs;
 use std::io::{self, Write};

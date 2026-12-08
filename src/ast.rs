@@ -1,5 +1,5 @@
 use lalrpop_util::{lalrpop_mod, lexer::Token, ParseError};
-
+use super::solve_str::*;
 
 lalrpop_mod!(parser, "parser.rs");
 
@@ -52,16 +52,16 @@ pub enum Expr {
 
 impl Expr {
     fn solve_single_str(s: &str) -> Self {
-        todo!()
+        solve_str(inner(s, 1))
     }
     fn solve_r_single_str(s: &str) -> Self {
-        todo!()
+        solve_r_str(inner(s, 2), '\'')
     }
     fn solve_double_str(s: &str) -> Self {
-        todo!()
+        solve_str(inner(s, 1))
     }
     fn solve_r_double_str(s: &str) -> Self {
-        todo!()
+        solve_r_str(inner(s, 2), '"')
     }
 }
 
