@@ -9,7 +9,7 @@ match {
     "true", "false", "nil", "lenof", "for", "while", "if", "else",
     "until",
     "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", ">>=", "<<=", "//",
-    "...", "..", ":", ",", ";", "==", "=", ".", "!=",
+    "...", "..", ":", ",", ";", "==", "=", ".", "!=", "->",
     "!", "~", "+", "-", "**", "*", "/", "%", ">=", "<=", "||", "&&", "|", "&",
     "^", ">>", "<<", "<", ">", "?",
     "(", ")",
@@ -124,7 +124,7 @@ _String: Expr = {
 _Pair: (Node<Expr>, Node<Expr>) = {
     <l:@L> <i:IDENT> <r:@R> "=" <e:Expr> => (Node{node: Expr::String(i.into()), span: (l, r)}, e),
     "[" <l:Expr> "]" "=" <r:Expr> => (l, r),
-    <l2:@L> "function" <l:@L> <i:IDENT> <r:@R> <args:ParenSeq<Arg>> <ret:(":" <Expr>)?> <body:Block> <r2:@R> => (
+    <l2:@L> "function" <l:@L> <i:IDENT> <r:@R> <args:ParenSeq<Arg>> <ret:("->" <Expr>)?> <body:Block> <r2:@R> => (
         Node{node: Expr::String(i.into()), span: (l, r)},
         Node{node: Expr::Function{args, ret: ret.map(Into::into), body}, span: (l2, r2)}
     )
@@ -136,7 +136,7 @@ _Atom: Expr = {
     "true" => Expr::Boolean(true),
     "false" => Expr::Boolean(false),
     "nil" => Expr::Nil,
-    "function" <args:ParenSeq<Arg>> <ret:(":" <Expr>)?> <body:Block> => Expr::Function{args, ret: ret.map(Into::into), body},
+    "function" <args:ParenSeq<Arg>> <ret:("->" <Expr>)?> <body:Block> => Expr::Function{args, ret: ret.map(Into::into), body},
     SquareSeq<Expr> => Expr::Array(<>),
     BraceSeq<_Pair> => Expr::Table(<>),
     <target:Atom> "[" <index:Expr> "]" => Expr::Index{target: target.into(), index: index.into()},
@@ -190,7 +190,7 @@ _AssignTarget: AssignTarget = {
 AssignTarget = Node<_AssignTarget>;
 
 _Top: Top = {
-    "function" <name:Ident> <args:ParenSeq<Arg>> <ret:(":" <Expr>)?> <body:Block> => Top::Function{name, args, ret, body},
+    "function" <name:Ident> <args:ParenSeq<Arg>> <ret:("->" <Expr>)?> <body:Block> => Top::Function{name, args, ret, body},
     "let" <vars:Seq<(Ident (":" <Expr>)?)>> "=" <values:Seq<Expr>> ";" => Top::Let{vars, values},
     <targets:Seq<AssignTarget>> "=" <values:Seq<Expr>> ";" => Top::Assign{targets, values},
     "return" <Seq<Expr>> ";" => Top::Return{values: <>},
@@ -210,6 +210,9 @@ _Top: Top = {
     },
     "while" <cond:Expr> <body:Block> => Top::While{cond, body},
     "for" <vars:Seq<(Ident (":" <Expr>)?)>> "in" <values:Seq<Expr>> <body:Block> => Top::ForIn{vars, values, body},
+    "for" <var:Ident> "=" <start:Expr> "->" <end:Expr> <step:(";" <Expr>)?> <body:Block> => Top::For{
+        var, start, end, step, body
+    },
     <Expr> ";" => Top::Expr(<>)
 }
 Top = Node<_Top>;

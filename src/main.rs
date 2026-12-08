@@ -2,7 +2,7 @@ mod ast;
 
 fn main() {
     println!("{:?}", ast::parse("
-function b(foo: 0, ...): 67 {
+function b(foo: 0, ...) -> 67 {
     a, b = ...;
     function a() {
         let fuck = true;
@@ -23,6 +23,9 @@ while 67 {}
 do {} until 67;
 do {}
 for i, j in pair() {
+    fuck();
+}
+for i = 0 -> 10; 2 {
     fuck();
 }
 ".into()));

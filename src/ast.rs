@@ -123,6 +123,13 @@ pub enum Top {
         values: Vec<ExprNode>,
         body: BlockNode
     },
+    For {
+        var: StringNode,
+        start: ExprNode,
+        end: ExprNode,
+        step: Option<ExprNode>,
+        body: BlockNode
+    },
     Expr(ExprNode),
 }
 
