@@ -5,10 +5,9 @@ grammar;
 
 
 match {
-    r"\s" => {},
-    r"#[^\n]*" => {},
     "function", "return", "let", "break", "continue", "in", "do",
     "true", "false", "nil", "lenof", "for", "while", "if", "else",
+    "repeat", "until",
     "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", ">>=", "<<=", "//",
     "...", "..", ":", ",", ";", "==", "=", ".", "!=",
     "!", "~", "+", "-", "**", "*", "/", "%", ">=", "<=", "||", "&&", "|", "&",
@@ -22,6 +21,9 @@ match {
     r#"'(\'|[^'])+'"# => SINGLE_STR,
     r#"r"(\"|[^"])+""# => R_DOUBLE_STR,
     r#"r'(\'|[^'])+'"# => R_SINGLE_STR,
+    r"\s" => {},
+    r"#[^\n]*" => {},
+    r"/\*[^*]*\*/" => {}
 }
 
 Node<T>: Node<T> = {
@@ -204,7 +206,8 @@ _Top: Top = {
         r#else
     },
     "while" <cond:Expr> <body:Block> => Top::While{cond, body},
-    "do" <body:Block> "while" <cond:Expr> ";" => Top::DoWhile{body, cond}
+    "repeat" <body:Block> "until" <cond:Expr> ";" => Top::RepeatUntil{body, cond},
+    //"for" <vars:Seq<(Ident (":" <Expr>)?)>> "in" <values:Seq<Expr>> <body:Block> => Top::ForIn{vars, values, body}
 }
 Top = Node<_Top>;
 
