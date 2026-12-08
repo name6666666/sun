@@ -17,7 +17,7 @@ match {
     "[", "]",
     "{", "}",
     r"[0-9]+(\.[0-9]+)?" => NUMBER,
-    r"\p{XID_Start}\p{XID_Continue}*" => IDENT,
+    r"(\p{XID_Start}|_)\p{XID_Continue}*" => IDENT,
     r#""([^"\\]|\\.)*""# => DOUBLE_STR,
     r#"'([^'\\]|\\.)*'"# => SINGLE_STR,
     r#"r"([^"\\]|\\.)*""# => R_DOUBLE_STR,
