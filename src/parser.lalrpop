@@ -148,7 +148,8 @@ _Atom: Expr = {
     "(" <Expr> ")" => <>.node,
     IDENT => Expr::Var(<>.into()),
     "..." => Expr::Vararg,
-    <target:Atom> <args:ParenSeq<Expr>> => Expr::Call{target: target.into(), args}
+    <target:Atom> <args:ParenSeq<Expr>> => Expr::Call{target: target.into(), args},
+    <target:Atom> ":" <name:Ident> <args:ParenSeq<Expr>> => Expr::MethodCall{target: target.into(), name, args}
 }
 Atom = Node<_Atom>;
 

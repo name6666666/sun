@@ -45,7 +45,8 @@ pub enum Expr {
     Index{target: ExprBox, index: ExprBox},
     Call{target: ExprBox, args: Vec<ExprNode>},
     Var(String),
-    Vararg
+    Vararg,
+    MethodCall{target: ExprBox, name: StringNode, args: Vec<ExprNode>}
 }
 
 impl Expr {

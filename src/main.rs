@@ -26,7 +26,7 @@ for i, j in pair() {
     fuck();
 }
 for i = 0 -> 10, 2 {
-    fuck();
+    fuck:foo(67);
 }
 ".into()));
 }
