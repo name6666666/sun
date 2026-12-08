@@ -26,8 +26,8 @@ type ExprNode = Node<Expr>;
 type ExprBox = Box<ExprNode>;
 #[derive(Debug, Clone)]
 pub enum Expr {
-    Number(f64),
-    String(StringNode),
+    Number(String),
+    String(String),
     Boolean(bool),
     Nil,
     Table(Vec<(ExprNode, ExprNode)>),
@@ -44,16 +44,16 @@ pub enum Expr {
 
 impl Expr {
     fn solve_single_str(s: &str) -> Self {
-
+        todo!()
     }
     fn solve_r_single_str(s: &str) -> Self {
-        
+        todo!()
     }
     fn solve_double_str(s: &str) -> Self {
-        
+        todo!()
     }
     fn solve_r_double_str(s: &str) -> Self {
-        
+        todo!()
     }
 }
 
