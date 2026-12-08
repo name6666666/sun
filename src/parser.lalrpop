@@ -7,7 +7,7 @@ grammar;
 match {
     r"\s" => {},
     r"#[^\n]*" => {},
-    "function", "return", "let", "break", "continue", "in",
+    "function", "return", "let", "break", "continue", "in", "do",
     "true", "false", "nil", "lenof", "for", "while", "if", "else",
     "repeat", "until",
     "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", ">>=", "<<=", "//",
@@ -195,7 +195,7 @@ _Top: Top = {
     "return" <Seq<Expr>> ";" => Top::Return{values: <>},
     "break" ";" => Top::Break,
     "continue" ";" => Top::Continue,
-    _Block => Top::Block(<>)
+    "do" <_Block> => Top::Block(<>)
 }
 Top = Node<_Top>;
 
