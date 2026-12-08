@@ -183,6 +183,17 @@ impl Lowerer {
                                         sp(a.span),
                                     ));
                                 }
+                                // `<close>` 要有东西可关；`let defer f;` 只剩 nil，
+                                // Lua 会在装载时报「non-closable value」，不如这里说清楚。
+                                if values.is_none() {
+                                    return Err(Error::new(
+                                        format!(
+                                            "`defer` 变量 `{}` 必须在声明时给一个值，否则没有东西可以关闭",
+                                            name.node
+                                        ),
+                                        sp(name.span),
+                                    ));
+                                }
                                 Some(ir::Attrib::Close)
                             }
                         },
@@ -196,7 +207,11 @@ impl Lowerer {
                     declared.push((name.node.as_str(), is_const));
                 }
 
-                let values = self.exprs(values)?;
+                // `let x;` 只声明不初始化：Lua 里就是 `local x`（值为 nil）
+                let values = match values {
+                    Some(values) => self.exprs(values)?,
+                    None => Vec::new(),
+                };
                 // `local x = x` 的右值看的是外层 `x`，所以登记放在降值之后。
                 self.declare_all(declared);
                 ir::Stmt::local(names, values, span)
@@ -580,6 +595,21 @@ impl Lowerer {
             ast::Expr::Neg(inner) => ir::Expr::un(ir::UnOp::Neg, self.expr(inner)?, span),
             ast::Expr::BNot(inner) => ir::Expr::un(ir::UnOp::BNot, self.expr(inner)?, span),
 
+            ast::Expr::TwoUnitOp {
+                lhs,
+                op: ast::TwoUnitOp::In,
+                rhs,
+            } => {
+                // `x in t` → `t[x] ~= nil`：Lua 里「在表里」就是「下标不是 nil」
+                // （会触发 `__index`，和 `t[x]` 的读写语义保持一致）。
+                // 代价：运行期先算 `t` 再算 `x`，和源码里的书写顺序相反；
+                // 想保持顺序就得包成闭包，这里不值得。
+                let item = self.expr(lhs)?;
+                let table = self.expr(rhs)?;
+                let index = ir::Expr::index(table, item, span);
+                ir::Expr::bin(ir::BinOp::Ne, index, ir::Expr::nil(span), span)
+            }
+
             ast::Expr::TwoUnitOp { lhs, op, rhs } => {
                 ir::Expr::bin(binop(op), self.expr(lhs)?, self.expr(rhs)?, span)
             }
@@ -729,6 +759,8 @@ fn binop(op: &ast::TwoUnitOp) -> ir::BinOp {
         S::Eq => L::Eq,
         S::And => L::And,
         S::Or => L::Or,
+        // `in` 要在 expr() 里单独展开成 `t[x] ~= nil`，没有一对一的 Lua 运算符
+        S::In => unreachable!("`in` 由 expr() 单独降级，不走 binop"),
     }
 }
 

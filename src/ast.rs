@@ -19,7 +19,7 @@ pub type StringNode = Node<String>;
 #[derive(Debug, Clone)]
 pub enum TwoUnitOp {
     Pow, Mul, Div, FloorDiv, Rem, Add, Sub, Concat, LShift, RShift, BAnd, BOr, BXor,
-    GT, LT, GTE, LTE, NE, Eq, And, Or
+    GT, LT, GTE, LTE, NE, Eq, And, Or, In
 }
 
 pub type ExprNode = Node<Expr>;
@@ -109,7 +109,7 @@ pub enum Top {
     },
     Let {
         vars: Vec<(Option<AttrNode>, StringNode, Option<ExprNode>)>,
-        values: Vec<ExprNode>
+        values: Option<Vec<ExprNode>>
     },
     Assign {
         targets: Vec<AssignTargetNode>,

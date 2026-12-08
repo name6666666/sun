@@ -106,6 +106,7 @@ Op4: TwoUnitOp = {
     "<" => TwoUnitOp::LT,
     ">=" => TwoUnitOp::GTE,
     "<=" => TwoUnitOp::LTE,
+    "in" => TwoUnitOp::In,
 }
 OpExpr4 = Node<OpExpr<Op4, OpExpr4, OpExpr3>>;
 Op5: TwoUnitOp = {
@@ -228,8 +229,8 @@ AssignOp = Node<_AssignOp>;
 
 _Top: Top = {
     "function" <name:Ident> <args:ParenSeq<Arg>> <ret:("->" <Expr>)?> <body:Block> => Top::Function{name, args, ret, body},
-    "let" <vars:Seq<(Attr? Ident (":" <Expr>)?)>> "=" <values:Seq<Expr>> ";" => Top::Let{vars, values},
-    <first:(Attr Ident (":" <Expr>)?)> <vars:("," <Seq<(Attr? Ident (":" <Expr>)?)>>)?> "=" <values:Seq<Expr>> ";" => Top::Let{
+    "let" <vars:Seq<(Attr? Ident (":" <Expr>)?)>> <values:("=" <Seq<Expr>>)?> ";" => Top::Let{vars, values},
+    <first:(Attr Ident (":" <Expr>)?)> <vars:("," <Seq<(Attr? Ident (":" <Expr>)?)>>)?> <values:("=" <Seq<Expr>>)?> ";" => Top::Let{
         vars: {
             let (a, b, c) = first;
             let mut vec = vec![(Some(a), b, c)];
@@ -254,7 +255,10 @@ _Top: Top = {
         r#else
     },
     "while" <cond:Expr> <body:Block> => Top::While{cond, body},
-    "for" <vars:Seq<(Ident (":" <Expr>)?)>> "in" <values:Seq<Expr>> <body:Block> => Top::ForIn{vars, values, body},
+    // 类型标注只能用 OpExpr3（到按位运算为止，不含比较和 `in`）：
+    // `for a: T in xs` 里的 `in` 同时是「类型表达式还能继续」和「for 的关键字」，
+    // 用完整的 Expr 会让 LALRPOP 报 shift/reduce。类型反正会被丢掉，收窄没代价。
+    "for" <vars:Seq<(Ident (":" <OpExpr3>)?)>> "in" <values:Seq<Expr>> <body:Block> => Top::ForIn{vars, values, body},
     "for" <var:Ident> "=" <start:Expr> "->" <end:Expr> <step:("," <Expr>)?> <body:Block> => Top::For{
         var, start, end, step, body
     },

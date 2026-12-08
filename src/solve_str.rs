@@ -181,7 +181,11 @@ mod tests {
         let src = format!("let x = {};", literal);
         let block = parse(&src).unwrap_or_else(|e| panic!("`{}` 解析失败: {:?}", literal, e));
         for top in &block.node {
-            if let Top::Let { values, .. } = &top.node {
+            if let Top::Let {
+                values: Some(values),
+                ..
+            } = &top.node
+            {
                 for v in values {
                     if let Expr::String(s) = &v.node {
                         return s.clone();

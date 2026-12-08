@@ -83,6 +83,57 @@ fn defer_needs_var_attrs() {
 }
 
 #[test]
+fn declaration_without_initializer() {
+    // `let x;` → `local x`（值为 nil）
+    assert_eq!(lua("let x;"), "local x\n");
+    assert_eq!(lua("let a, b;"), "local a, b\n");
+    // 声明和赋值可以分开
+    assert_eq!(lua("let x; x = 1;"), "local x\nx = 1\n");
+    // `const` 不给初值也合法（Lua 允许 `local x <const>`，只是永远 nil）
+    assert_eq!(lua("let const x;"), "local x <const>\n");
+    assert_eq!(lua_no_attrs("let const x;"), "local x\n");
+    assert!(err_no_attrs("let const x; x = 1;").contains("const"));
+    // `defer` 不行：没有可关闭的东西
+    assert!(err("let defer f;").contains("defer"));
+}
+
+#[test]
+fn in_is_a_membership_test() {
+    // `x in t` → `t[x] ~= nil`
+    assert_eq!(lua("let r = k in t;"), "local r = t[k] ~= nil\n");
+    // 和比较运算符同级、左结合
+    assert_eq!(
+        lua("let r = k in t == true;"),
+        "local r = t[k] ~= nil == true\n"
+    );
+    // 链式：`a in b in c` = `(a in b) in c`
+    assert_eq!(lua("let r = a in b in c;"), "local r = c[b[a] ~= nil] ~= nil\n");
+    assert_eq!(
+        lua("if k in t { print(1); }"),
+        "if t[k] ~= nil then\n    print(1)\nend\n"
+    );
+    // 数组下标从 1 开始，"在不在" 就是下标有没有值
+    // （表构造当左操作数时 printer 会自动补括号：`{...}[2]` 在 Lua 里是语法错误）
+    assert_eq!(
+        lua("let r = 2 in [10, 20];"),
+        "local r = ({10, 20})[2] ~= nil\n"
+    );
+}
+
+#[test]
+fn in_runs() {
+    let src = r#"
+let t = [10, 20];
+print(1 in t, 2 in t, 3 in t);
+let u = {a = 1};
+print("a" in u, "b" in u);
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "true\ttrue\tfalse\ntrue\tfalse");
+    }
+}
+
+#[test]
 fn plain_assign() {
     assert_eq!(lua("x = 1;"), "x = 1\n");
     assert_eq!(lua("a, b = b, a;"), "a, b = b, a\n");
