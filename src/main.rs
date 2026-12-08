@@ -3,7 +3,7 @@ mod ir;
 mod semantics;
 
 const SAMPLE: &str = "
-function b(foo: 0, ...: 0) -> 67 {
+function b(foo: 0 = 67, ...: 0) -> 67 {
     a, b = ...;
     function a() {
         let fuck = true;

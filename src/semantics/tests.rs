@@ -133,6 +133,39 @@ fn default_params_become_guards() {
 }
 
 #[test]
+fn optional_and_default_are_exclusive() {
+    // 可选参数本身没问题（Lua 里不传就是 nil），带类型标注也行
+    assert_eq!(lua("function f(a?) {}"), "function f(a)\nend\n");
+    assert_eq!(lua("function f(a?: 1) {}"), "function f(a)\nend\n");
+    assert_eq!(
+        lua("function f(a?, b?) {}"),
+        "function f(a, b)\nend\n"
+    );
+    // 只有默认值也没问题
+    assert_eq!(
+        lua("function f(a = 1) {}"),
+        "function f(a)\n    if a == nil then\n        a = 1\n    end\nend\n"
+    );
+
+    // 两者同写（带不带类型标注）都要报错
+    for src in [
+        "function f(a? = 1) {}",
+        "function f(a?: 1 = 2) {}",
+    ] {
+        let msg = err(src);
+        assert!(msg.contains("可选参数"), "{} → {}", src, msg);
+    }
+
+    // 位置要指到那个形参上，而不是整个函数
+    let src = "function f(a? = 1) {}";
+    let e = match emit(src) {
+        Err(e) => e,
+        Ok(_) => panic!("本该报错却成功了：{}", src),
+    };
+    assert_eq!(&src[e.span().start as usize..e.span().end as usize], "a? = 1");
+}
+
+#[test]
 fn vararg_must_be_last() {
     assert!(err("function f(..., a) {}").contains("..."));
 }

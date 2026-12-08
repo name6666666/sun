@@ -292,7 +292,24 @@ impl Lowerer {
 
         for (i, arg) in args.iter().enumerate() {
             match &arg.node {
-                ast::Arg::Normal { name, default, .. } => {
+                ast::Arg::Normal {
+                    name,
+                    optional,
+                    default,
+                    ..
+                } => {
+                    // `?`（可选）与 `= 默认值` 互斥：
+                    // 前者表示"调用方可以不传，函数里自己判断 nil"，
+                    // 后者表示"不传就自动填这个值"，同时写出来语义冲突。
+                    if *optional && default.is_some() {
+                        return Err(Error::new(
+                            format!(
+                                "参数 `{}` 不能同时是可选参数（`?`）又带默认值；二者只能选一个",
+                                name.node
+                            ),
+                            sp(arg.span),
+                        ));
+                    }
                     let name = name_of(name);
                     if let Some(default) = default {
                         defaults.push((name.clone(), default, sp(arg.span)));
