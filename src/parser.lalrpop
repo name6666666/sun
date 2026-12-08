@@ -8,7 +8,8 @@ match {
     "function", "return", "let", "break", "continue", "in", "do",
     "true", "false", "nil", "lenof", "for", "while", "if", "else",
     "until", "const", "defer",
-    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", ">>=", "<<=", "//",
+    "+=", "-=", "*=", "/=", "//=", "..=", "%=", "&=", "|=", "^=", ">>=", "<<=", "//",
+    "&&=", "||=", "**=",
     "...", "..", ":", ",", ";", "==", "=", ".", "!=", "->",
     "!", "~", "+", "-", "**", "*", "/", "%", ">=", "<=", "||", "&&", "|", "&",
     "^", ">>", "<<", "<", ">", "?",
@@ -196,6 +197,26 @@ _Attr: Attr = {
 }
 Attr = Node<_Attr>;
 
+_AssignOp: AssignOp = {
+    "+=" => AssignOp::Add,
+    "-=" => AssignOp::Sub,
+    "*=" => AssignOp::Mul,
+    "/=" => AssignOp::Div,
+    "//=" => AssignOp::FloorDiv,
+    "%=" => AssignOp::Rem,
+    "&=" => AssignOp::BAnd,
+    "|=" => AssignOp::BOr,
+    "^=" => AssignOp::BXor,
+    ">>=" => AssignOp::RShift,
+    "<<=" => AssignOp::LShift,
+    "..=" => AssignOp::Concat,
+    "&&=" => AssignOp::And,
+    "||=" => AssignOp::Or,
+    "**=" => AssignOp::Pow,
+    "=" => AssignOp::Common
+}
+AssignOp = Node<_AssignOp>;
+
 _Top: Top = {
     "function" <name:Ident> <args:ParenSeq<Arg>> <ret:("->" <Expr>)?> <body:Block> => Top::Function{name, args, ret, body},
     "let" <vars:Seq<(Attr? Ident (":" <Expr>)?)>> "=" <values:Seq<Expr>> ";" => Top::Let{vars, values},
@@ -207,7 +228,7 @@ _Top: Top = {
             vec
         }, values
     },
-    <targets:Seq<AssignTarget>> "=" <values:Seq<Expr>> ";" => Top::Assign{targets, values},
+    <targets:Seq<AssignTarget>> <op:AssignOp> <values:Seq<Expr>> ";" => Top::Assign{targets, op, values},
     "return" <Seq<Expr>> ";" => Top::Return{values: <>},
     "break" ";" => Top::Break,
     "continue" ";" => Top::Continue,

@@ -90,6 +90,12 @@ enum Attr {
     Const, Defer
 }
 
+type AssignOpNode = Node<AssignOp>;
+#[derive(Debug, Clone)]
+pub enum AssignOp {
+    Pow, Mul, Div, FloorDiv, Rem, Add, Sub, Concat, LShift, RShift, BAnd, BOr, BXor, And, Or, Common
+}
+
 type TopNode = Node<Top>;
 #[derive(Debug, Clone)]
 pub enum Top {
@@ -105,6 +111,7 @@ pub enum Top {
     },
     Assign {
         targets: Vec<AssignTargetNode>,
+        op: AssignOpNode,
         values: Vec<ExprNode>
     },
     Return {
