@@ -17,6 +17,7 @@ const test = {
     fuck = function() {}
 };
 let test: 67, k: 67 = [0, 1, 2], lenof -6;
+let biggest = test[0] if test[0] > test[1] else test[1];
 test[0] **= tetst(1, 2);
 function c() {}
 if 6767 {} else if true {} else {}

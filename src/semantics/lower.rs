@@ -42,6 +42,8 @@ pub struct Lowerer {
     continue_used: Vec<bool>,
     /// `__continueN` 的计数器
     label_counter: usize,
+    /// 当前函数是不是可变参数（`...` 是否可用）——三元表达式要靠它决定闭包形态
+    vararg_ok: bool,
 }
 
 impl Lowerer {
@@ -329,6 +331,8 @@ impl Lowerer {
             }
         }
 
+        // 函数体（和默认值表达式）都在这个函数的 `...` 作用域里
+        let outer_vararg = std::mem::replace(&mut self.vararg_ok, vararg);
         let mut body = self.function_block(body)?;
 
         if !defaults.is_empty() {
@@ -340,6 +344,7 @@ impl Lowerer {
             prologue.append(&mut body.stmts);
             body.stmts = prologue;
         }
+        self.vararg_ok = outer_vararg;
 
         Ok(ir::FuncBody {
             params,
@@ -474,9 +479,77 @@ impl Lowerer {
                 let args = ir::Args::Paren(self.exprs(args)?);
                 ir::Expr::method(obj, name_of(name), args, span)
             }
+
+            // `then if cond else otherwise`：Lua 没有三元运算符，展开成立即调用的闭包
+            ast::Expr::IfExpr {
+                cond,
+                then,
+                otherwise,
+            } => self.ternary(cond, then, otherwise, span)?,
         };
 
         Ok(lowered)
+    }
+
+    /// 三元表达式 → `(function() if cond then return A else return B end end)()`。
+    ///
+    /// 为什么不用 `(cond and A) or B`：A 为 `false` / `nil` 时会把 B 也算上，
+    /// 静默算错。闭包是唯一"只求值一支、且值原样带出"的写法（代价是一次调用）。
+    fn ternary(
+        &mut self,
+        cond: &ast::ExprNode,
+        then: &ast::ExprNode,
+        otherwise: &ast::ExprNode,
+        span: ir::Span,
+    ) -> Result<ir::Expr, Error> {
+        let cond_span = sp(cond.span);
+        let then_span = sp(then.span);
+        let else_span = sp(otherwise.span);
+
+        let cond = self.expr(cond)?;
+        let then_value = self.expr(then)?;
+        let else_value = self.expr(otherwise)?;
+
+        // 分支里用到 `...` 时，闭包必须是可变参数，并在调用处把 `...` 透传进去，
+        // 否则生成的 `function()` 里出现 `...` 是非法 Lua。
+        let vararg = uses_vararg(then) || uses_vararg(otherwise);
+        if vararg && !self.vararg_ok {
+            return Err(Error::new(
+                "三元表达式的值里不能使用 `...`（外层函数不是可变参数）",
+                span,
+            ));
+        }
+
+        let arm = ir::Arm {
+            cond,
+            body: ir::Block::new(vec![ir::Stmt::ret(vec![then_value], then_span)], then_span),
+            span: union(cond_span, then_span),
+        };
+        let else_block =
+            ir::Block::new(vec![ir::Stmt::ret(vec![else_value], else_span)], else_span);
+        let if_stmt = ir::Stmt::new(
+            ir::StmtKind::If {
+                arms: vec![arm],
+                else_block: Some(else_block),
+            },
+            span,
+        );
+
+        let func = ir::Expr::function(
+            ir::FuncBody {
+                params: Vec::new(),
+                vararg,
+                body: ir::Block::new(vec![if_stmt], span),
+                span,
+            },
+            span,
+        );
+        let args = if vararg {
+            ir::Args::list(vec![ir::Expr::vararg(span)])
+        } else {
+            ir::Args::empty()
+        };
+        Ok(ir::Expr::call(func, args, span))
     }
 }
 
@@ -560,4 +633,37 @@ fn assign_binop(op: &ast::AssignOp) -> Option<ir::BinOp> {
         S::And => ir::BinOp::And,
         S::Or => ir::BinOp::Or,
     })
+}
+
+/// 表达式里有没有用到 `...`（不进入匿名函数体：那里的 `...` 是它自己的）。
+///
+/// 只为一件事服务：三元表达式会展开成闭包，闭包得知道自己要不要 `...`。
+fn uses_vararg(expr: &ast::ExprNode) -> bool {
+    match &expr.node {
+        ast::Expr::Vararg => true,
+        ast::Expr::Number(_)
+        | ast::Expr::String(_)
+        | ast::Expr::Boolean(_)
+        | ast::Expr::Nil
+        | ast::Expr::Var(_) => false,
+        // 嵌套函数自己的 `...` 由它自己负责
+        ast::Expr::Function { .. } => false,
+        ast::Expr::BNot(e) | ast::Expr::Not(e) | ast::Expr::Len(e) | ast::Expr::Neg(e) => {
+            uses_vararg(e)
+        }
+        ast::Expr::TwoUnitOp { lhs, rhs, .. } => uses_vararg(lhs) || uses_vararg(rhs),
+        ast::Expr::Index { target, index } => uses_vararg(target) || uses_vararg(index),
+        ast::Expr::Call { target, args } | ast::Expr::MethodCall { target, args, .. } => {
+            uses_vararg(target) || args.iter().any(uses_vararg)
+        }
+        ast::Expr::Array(items) => items.iter().any(uses_vararg),
+        ast::Expr::Table(pairs) => pairs
+            .iter()
+            .any(|(k, v)| uses_vararg(k) || uses_vararg(v)),
+        ast::Expr::IfExpr {
+            cond,
+            then,
+            otherwise,
+        } => uses_vararg(cond) || uses_vararg(then) || uses_vararg(otherwise),
+    }
 }

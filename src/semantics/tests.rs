@@ -198,6 +198,77 @@ fn unary_ops() {
 }
 
 #[test]
+fn ternary_becomes_iife() {
+    // Lua 没有三元，展开成立即调用的闭包
+    assert_eq!(
+        lua("let x = 1 if c else 2;"),
+        "local x = (function()\n    if c then\n        return 1\n    else\n        return 2\n    end\nend)()\n"
+    );
+    // 作为子表达式时不用额外括号：调用本身就是最高优先级
+    assert_eq!(
+        lua("let y = (1 if c else 2) + 3;"),
+        "local y = (function()\n    if c then\n        return 1\n    else\n        return 2\n    end\nend)() + 3\n"
+    );
+    // 分支里再套一个三元（靠括号）
+    assert_eq!(
+        lua("let z = 1 if (2 if c else 3) else 4;"),
+        "local z = (function()\n    if (function()\n        if c then\n            return 2\n        else\n            return 3\n        end\n    end)() then\n        return 1\n    else\n        return 4\n    end\nend)()\n"
+    );
+}
+
+/// 三元最容易写错的地方：`(c and A) or B` 在 A 为 false/nil 时会错选 B。这里真机验。
+#[test]
+fn ternary_keeps_falsey_branch() {
+    let src = r#"
+let a = 10 if false else 20;
+let b = 1 if true else 2;
+let c = false if true else 9;
+let d = nil if false else 7;
+print(a, b, c, d);
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "20\t1\tfalse\t7");
+    }
+}
+
+#[test]
+fn ternary_evaluates_only_one_branch() {
+    let src = r#"
+let hits = 0;
+function side(v) { hits += 1; return v; }
+let x = side(1) if true else side(2);
+let y = side(3) if false else side(4);
+print(hits, x, y);
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "2\t1\t4");
+    }
+}
+
+/// 分支里用到 `...` 时，闭包必须声明成可变参数并把 `...` 透传进去。
+#[test]
+fn ternary_with_vararg() {
+    assert_eq!(
+        lua("function f(...) { let x = ... if true else 0; print(x); }"),
+        "function f(...)\n    local x = (function(...)\n        if true then\n            return ...\n        else\n            return 0\n        end\n    end)(...)\n    print(x)\nend\n"
+    );
+
+    let src = r#"
+function f(...) { let a, b = ... if true else 0; print(a, b); }
+f(1, 2);
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "1\t2");
+    }
+}
+
+#[test]
+fn ternary_vararg_outside_vararg_function() {
+    let msg = err("function f() { let x = ... if true else 0; }");
+    assert!(msg.contains("..."), "{}", msg);
+}
+
+#[test]
 fn calls_and_indexing() {
     assert_eq!(lua("obj:m(1);"), "obj:m(1)\n");
     assert_eq!(lua("print(1);"), "print(1)\n");
