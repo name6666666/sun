@@ -7,7 +7,7 @@ grammar;
 match {
     r"\s" => {},
     r"--[^\n]*" => {},
-    "function", "return", "let", "global", "break", "continue", "in",
+    "function", "return", "let", "break", "continue", "in",
     "true", "false", "nil",
     "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", ">>=", "<<=", "//",
     "..", ":", ",", ";", "==", "=", "#", ".", "!=",
@@ -43,6 +43,24 @@ ParenSeq<T>: Vec<T> = {
         vec
     },
     "(" ")"=> vec![],
+}
+
+SquareSeq<T>: Vec<T> = {
+    "[" <first:T> <rest:("," <T>)*> ","? "]" => {
+        let mut vec = vec![first];
+        vec.extend(rest);
+        vec
+    },
+    "[" "]"=> vec![],
+}
+
+BraceSeq<T>: Vec<T> = {
+    "{" <first:T> <rest:("," <T>)*> ","? "}" => {
+        let mut vec = vec![first];
+        vec.extend(rest);
+        vec
+    },
+    "{" "}"=> vec![],
 }
 
 _Ident: String = {IDENT => <>.to_string()}
@@ -101,12 +119,27 @@ _String: Expr = {
     R_DOUBLE_STR => Expr::solve_r_double_str(<>)
 }
 
+_Pair: (Node<Expr>, Node<Expr>) = {
+    <l:@L> <i:IDENT> <r:@R> "=" <e:Expr> => (Node{node: Expr::String(i.into()), span: (l, r)}, e),
+    "[" <l:Expr> "]" "=" <r:Expr> => (l, r),
+    <l2:@L> "function" <l:@L> <i:IDENT> <r:@R> <args:ParenSeq<Arg>> <ret:(":" <Expr>)?> <body:Block> <r2:@R> => (
+        Node{node: Expr::String(i.into()), span: (l, r)},
+        Node{node: Expr::Function{args, ret: ret.map(Into::into), body}, span: (l2, r2)}
+    )
+}
+
 _Atom: Expr = {
     _String => <>,
     NUMBER => Expr::Number(<>.into()),
     "true" => Expr::Boolean(true),
     "false" => Expr::Boolean(false),
-    "nil" => Expr::Nil
+    "nil" => Expr::Nil,
+    "function" <args:ParenSeq<Arg>> <ret:(":" <Expr>)?> <body:Block> => Expr::Function{args, ret: ret.map(Into::into), body},
+    "!" <Atom> => Expr::Not(<>.into()),
+    "#" <Atom> => Expr::Len(<>.into()),
+    "-" <Atom> => Expr::Neg(<>.into()),
+    SquareSeq<Expr> => Expr::Array(<>),
+    BraceSeq<_Pair> => Expr::Table(<>)
 }
 Atom = Node<_Atom>;
 
@@ -133,7 +166,9 @@ _Top: Top = {
     "function" <name:Ident> <args:ParenSeq<Arg>> <ret:(":" <Expr>)?> <body:Block> => Top::Function{name, args, ret, body},
     "let" <vars:Seq<(Ident (":" <Expr>)?)>> "=" <values:Seq<Expr>> ";" => Top::Let{vars, values},
     <vars:Seq<Ident>> "=" <values:Seq<Expr>> ";" => Top::VarAssign{vars, values},
-    "return" <Seq<Expr>> ";" => Top::Return{values: <>}
+    "return" <Seq<Expr>> ";" => Top::Return{values: <>},
+    "break" ";" => Top::Break,
+    "continue" ";" => Top::Continue
 }
 Top = Node<_Top>;
 

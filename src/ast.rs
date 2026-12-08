@@ -31,6 +31,7 @@ pub enum Expr {
     Boolean(bool),
     Nil,
     Table(Vec<(ExprNode, ExprNode)>),
+    Array(Vec<ExprNode>),
     Function {
         args: Vec<ArgNode>,
         ret: Option<ExprBox>,
@@ -85,7 +86,9 @@ pub enum Top {
     },
     Return {
         values: Vec<ExprNode>
-    }
+    },
+    Break,
+    Continue
 }
 
 pub type Block = Vec<TopNode>;
