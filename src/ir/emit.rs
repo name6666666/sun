@@ -23,11 +23,12 @@ impl Output {
         self.map.to_json_with_source(&super::SourceIndex::new(src))
     }
 
-    /// 在生成的 Lua **顶部**注入 `_transformLineColumn`，并登记 Sun 文件路径。
+    /// 在生成的 Lua **顶部**注入 `local _sun_file` 和 `_transformLine`，登记 Sun 文件路径。
     ///
-    /// 注入的辅助函数是模块级 `local`，接收本 Lua 文件里的一处 `(行, 列)`，
-    /// 返回 `Sun 文件路径, 行, 列`（查不到返回 `nil`）。这样运行时栈回溯
-    /// （`debug.traceback` / `xpcall`）里的位置可以就地翻译回 Sun 源码。
+    /// 两个符号都是模块级 `local`：`_sun_file` 是 Sun 源文件路径，
+    /// `_transformLine(lua_line)` 返回这个 Lua 行对应的 Sun 行号（查不到返回 `nil`）。
+    /// 运行时栈回溯（`debug.traceback` / `xpcall`）和 Lua 5.1/LuaJIT 的
+    /// `debug.getinfo(2, 'l')` 都只给行号、拿不到列，所以这里只做行号翻译。
     ///
     /// `path` 为空表示不注入——内存里编译、只看代码时用。
     pub fn inject_position_map(mut self, src: &str, path: &str) -> Self {
@@ -48,15 +49,15 @@ impl Output {
     }
 }
 
-/// 生成注入到 Lua 的 `_transformLineColumn`。
+/// 生成注入到 Lua 的 `local _sun_file` 和 `local function _transformLine`。
 ///
 /// `delta`：这些源码本身会占掉多少行（表里记录的行号要加上它，才是最终文件的行号）。
 fn position_helper(path: &str, rows: &[[u32; 8]], delta: u32) -> String {
     let mut s = String::new();
-    s.push_str("-- sun: 把本 Lua 文件的行列换算回 Sun 源文件（编译器自动注入）\n");
-    s.push_str("-- 用法：local file, line, col = _transformLineColumn(lua_line, lua_column)；查不到返回 nil\n");
-    s.push_str("local function _transformLineColumn(line, column)\n");
-    s.push_str(&format!("    local file = {}\n", lua_str(path)));
+    s.push_str("-- sun: 把本 Lua 文件的行号换算回 Sun 源文件（编译器自动注入）\n");
+    s.push_str("-- 用法：local line = _transformLine(lua_line)；查不到返回 nil。源码路径在 _sun_file\n");
+    s.push_str(&format!("local _sun_file = {}\n", lua_str(path)));
+    s.push_str("local function _transformLine(line)\n");
     if rows.is_empty() {
         s.push_str("    local segs = {}\n");
     } else {
@@ -81,27 +82,40 @@ fn position_helper(path: &str, rows: &[[u32; 8]], delta: u32) -> String {
         }
         s.push_str("    }\n");
     }
+    // 只有行号可用（Lua 的 `xpcall` / `debug.getinfo` 都不给列），所以只按行区间
+    // `[起行, 止行]` 判断是否命中。
+    //
+    // 同一行上往往同时压着好几段（`cache`、`[`、`nil`，还有外层语句/块），不能简单
+    // 取「最内层」——同一行上每段都算"最内层"。于是按「Lua 行数最少（本行独占的段
+    // 优先）→ Sun 行数最少 → 最靠左」排序，落到这条 Lua 语句在 Sun 里的起始行。
     s.push_str(
-        r#"    local best, best_size
+        r#"    local best, best_lua_lines, best_sun_lines, best_col
     for i = 1, #segs do
         local s = segs[i]
-        local after = line > s[1] or (line == s[1] and column >= s[2])
-        local before = line < s[3] or (line == s[3] and column <= s[4])
-        if after and before then
-            local size = (s[7] - s[5]) * 100000 + (s[8] - s[6])
-            if best == nil or size <= best_size then
-                best, best_size = s, size
+        if line >= s[1] and line <= s[3] then
+            local lua_lines = s[3] - s[1]
+            local sun_lines = s[7] - s[5]
+            local better
+            if best == nil then
+                better = true
+            elseif lua_lines ~= best_lua_lines then
+                better = lua_lines < best_lua_lines
+            elseif sun_lines ~= best_sun_lines then
+                better = sun_lines < best_sun_lines
+            else
+                better = s[2] < best_col
+            end
+            if better then
+                best = s
+                best_lua_lines, best_sun_lines = lua_lines, sun_lines
+                best_col = s[2]
             end
         end
     end
     if best == nil then
         return nil
     end
-    local sl, sc = best[5], best[6]
-    if best[1] == best[3] and best[5] == best[7] then
-        sc = sc + (column - best[2])
-    end
-    return file, sl, sc
+    return best[5]
 end
 "#,
     );

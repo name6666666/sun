@@ -435,7 +435,7 @@ fn mapping_points_back_to_sun() {
 }
 
 // ---------------------------------------------------------------------------
-// 文件路径 / 注入的 _transformLineColumn
+// 文件路径 / 注入的 _sun_file + _transformLine
 // ---------------------------------------------------------------------------
 
 /// 某个子串在生成的 Lua 里的 `(行, 列)`，都 1 基。
@@ -473,16 +473,14 @@ fn error_carries_file_path() {
 }
 
 #[test]
-fn injects_transform_line_column() {
+fn injects_transform_line() {
     let src = "let x = 12345;\n";
     let out = emit(src, "a.sun").unwrap();
 
-    // 是模块级局部函数，且路径写死在里面
+    // 是模块级局部变量/函数，且路径写死在里面
     assert!(out.code.starts_with("-- sun:"), "{}", out.code);
-    assert!(out
-        .code
-        .contains("local function _transformLineColumn(line, column)"));
-    assert!(out.code.contains("local file = \"a.sun\""));
+    assert!(out.code.contains("local function _transformLine(line)"));
+    assert!(out.code.contains("local _sun_file = \"a.sun\""));
 
     // 注入把代码顶下去了，映射表也同步下移：查到的是 Sun 里 12345 的区间
     let (line, col) = lua_pos(&out.code, "12345");
@@ -495,8 +493,8 @@ fn injects_transform_line_column() {
     );
 
     let prog = format!(
-        "{}\nprint(_transformLineColumn(1, 1))\nprint(_transformLineColumn({}, {}))",
-        out.code, line, col
+        "{}\nprint(_transformLine(1))\nprint(_transformLine({}))\nprint(_sun_file)",
+        out.code, line
     );
     if let Some(r) = luajit(&prog) {
         assert!(
@@ -505,13 +503,13 @@ fn injects_transform_line_column() {
             String::from_utf8_lossy(&r.stderr)
         );
         let stdout = String::from_utf8_lossy(&r.stdout).replace("\r\n", "\n");
-        // 第 1 行是注入的注释，不在映射范围里 → nil
-        assert_eq!(stdout.trim(), "nil\na.sun\t1\t9");
+        // 第 1 行是注入的注释，不在映射范围里 → nil；再是 Sun 第 1 行；最后是路径
+        assert_eq!(stdout.trim(), "nil\n1\na.sun");
     }
 }
 
 #[test]
-fn transform_line_column_on_multi_line_program() {
+fn transform_line_on_multi_line_program() {
     let src = r#"
 function add(a, b) {
     return a + b;
@@ -519,13 +517,13 @@ function add(a, b) {
 let s = add(1, 2);
 "#;
     let out = emit(src, "lib/sun/add.sun").unwrap();
-    let (line, col) = lua_pos(&out.code, "a + b");
-    let prog = format!("{}\nprint(_transformLineColumn({}, {}))", out.code, line, col);
+    let (line, _) = lua_pos(&out.code, "a + b");
+    let prog = format!("{}\nprint(_transformLine({}))", out.code, line);
     if let Some(r) = luajit(&prog) {
         assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
         let stdout = String::from_utf8_lossy(&r.stdout).replace("\r\n", "\n");
-        // `a + b` 在 Sun 第 3 行第 12 列
-        assert_eq!(stdout.trim(), "lib/sun/add.sun\t3\t12");
+        // `a + b` 在 Sun 第 3 行
+        assert_eq!(stdout.trim(), "3");
     }
 }
 
@@ -544,21 +542,31 @@ fn map_json_carries_file() {
 fn windows_path_is_escaped() {
     let src = "let x = 1;\n";
     let out = emit(src, r"src\main.sun").unwrap();
-    assert!(out.code.contains(r#"local file = "src\\main.sun""#), "{}", out.code);
+    assert!(
+        out.code.contains(r#"local _sun_file = "src\\main.sun""#),
+        "{}",
+        out.code
+    );
     assert!(
         out.map_json(src).contains(r#""file":"src\\main.sun""#),
         "{}",
         out.map_json(src)
     );
 
-    // 转义对了才跑得起来
-    let prog = format!("{}\nprint(_transformLineColumn(2, 1))", out.code);
+    // 转义对了才跑得起来：`_sun_file` 拼回来必须和原路径一致
+    let (line, _) = lua_pos(&out.code, "local x");
+    let prog = format!(
+        "{}\nprint(_sun_file)\nprint(_transformLine({}))",
+        out.code, line
+    );
     if let Some(r) = luajit(&prog) {
         assert!(
             r.status.success(),
             "--- stderr ---\n{}",
             String::from_utf8_lossy(&r.stderr)
         );
+        let stdout = String::from_utf8_lossy(&r.stdout).replace("\r\n", "\n");
+        assert_eq!(stdout.trim(), "src\\main.sun\n1");
     }
 }
 
@@ -567,11 +575,11 @@ fn windows_path_is_escaped() {
 fn runtime_error_maps_back_to_sun() {
     let src = "function boom(t) {\n    return t.x;\n}\n";
     let out = emit(src, "a.sun").unwrap();
-    let (line, col) = lua_pos(&out.code, "t.x");
+    let (line, _) = lua_pos(&out.code, "t.x");
 
     let prog = format!(
-        "{}\nlocal ok, msg = pcall(boom, nil)\nprint(msg)\nprint(_transformLineColumn({}, {}))",
-        out.code, line, col
+        "{}\nlocal ok, msg = pcall(boom, nil)\nprint(msg)\nprint(_sun_file .. \":\" .. _transformLine({}))",
+        out.code, line
     );
     if let Some(r) = luajit(&prog) {
         assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
@@ -582,7 +590,8 @@ fn runtime_error_maps_back_to_sun() {
             "报错行没落在预期位置：{}",
             lines[0]
         );
-        assert_eq!(lines[1], "a.sun\t2\t12");
+        // 报错行在 Sun 第 2 行，路径从 _sun_file 来
+        assert_eq!(lines[1], "a.sun:2");
     }
 }
 

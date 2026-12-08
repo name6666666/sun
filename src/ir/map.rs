@@ -160,7 +160,7 @@ impl Mapping {
     /// 注入到 Lua 里的紧凑行：`[gl, gc, gel, gec, sl, sc, el, ec]`。
     ///
     /// 只服务于 [`super::Output::inject_position_map`]：那边要把这些数字塞进
-    /// 生成的 `_transformLineColumn`，所以不能带任何多余字段。
+    /// 生成的 `_transformLine`，所以不能带任何多余字段。
     pub fn to_rows(&self, src: &SourceIndex<'_>) -> Vec<[u32; 8]> {
         self.segs
             .iter()

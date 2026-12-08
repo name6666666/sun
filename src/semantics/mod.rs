@@ -17,8 +17,8 @@
 //! [`emit`] 还做两件和"文件"有关的事（都只认 `path` 参数）：
 //!
 //! * 编译期错误带上 `path:行:列`；
-//! * 在生成的 Lua 顶部注入模块级 `local function _transformLineColumn`，
-//!   运行时栈回溯里的行列可以就地翻译回 Sun 源码位置。
+//! * 在生成的 Lua 顶部注入模块级 `local _sun_file` 和 `local function _transformLine`，
+//!   运行时栈回溯里的行号可以就地翻译回 Sun 源码行。
 
 use std::fmt;
 
@@ -59,7 +59,7 @@ impl Options {
 /// 一步到位：Sun 源码 → Lua 源码 + 映射表（默认选项）。
 ///
 /// `path` 是 Sun 源文件路径：编译期报错会带上它（`path:行:列: 消息`），
-/// 生成的 Lua 顶部也会注入模块级 `_transformLineColumn`，供运行时回溯使用。
+/// 生成的 Lua 顶部也会注入模块级 `_sun_file` / `_transformLine`，供运行时回溯使用。
 /// 传空串表示"没有文件"——不注入辅助函数、报错也不带路径（测试/内存编译用）。
 pub fn emit(source: &str, path: &str) -> Result<ir::Output, Error> {
     emit_with(source, path, &Options::default())

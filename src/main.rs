@@ -271,7 +271,7 @@ fn compile(job: &Job, opts: &semantics::Options, check: bool, quiet: bool) -> Re
     let src = fs::read_to_string(&job.src)
         .map_err(|e| format!("sun: {}: 无法读取源文件：{e}", job.src.display()))?;
 
-    // 注入 `_transformLineColumn` 和报错前缀都用这个字符串，所以保持原样（Windows 反斜杠
+    // 注入的 `_sun_file` 和报错前缀都用这个字符串，所以保持原样（Windows 反斜杠
     // 由 ir/semantics 里的转义负责）。
     let name = job.src.to_string_lossy().into_owned();
 
