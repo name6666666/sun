@@ -3,7 +3,7 @@ use lalrpop_util::{lalrpop_mod, lexer::Token, ParseError};
 
 lalrpop_mod!(parser, "parser.rs");
 
-pub fn parse<'input>(src: &'input str) -> Result<Vec<TopNode>, ParseError<usize, Token<'input>, &'static str>> {
+pub fn parse<'input>(src: &'input str) -> Result<BlockNode, ParseError<usize, Token<'input>, &'static str>> {
     let parser = parser::StartParser::new();
     parser.parse(src)
 }
@@ -14,7 +14,7 @@ pub struct Node<T> {
     pub span: (usize, usize)
 }
 
-type StringNode = Node<String>;
+pub type StringNode = Node<String>;
 
 #[derive(Debug, Clone)]
 pub enum TwoUnitOp {
@@ -22,8 +22,8 @@ pub enum TwoUnitOp {
     GT, LT, GTE, LTE, NE, Eq, And, Or
 }
 
-type ExprNode = Node<Expr>;
-type ExprBox = Box<ExprNode>;
+pub type ExprNode = Node<Expr>;
+pub type ExprBox = Box<ExprNode>;
 #[derive(Debug, Clone)]
 pub enum Expr {
     Number(String),
@@ -64,7 +64,7 @@ impl Expr {
     }
 }
 
-type ArgNode = Node<Arg>;
+pub type ArgNode = Node<Arg>;
 #[derive(Debug, Clone)]
 pub enum Arg {
     Normal {
@@ -78,26 +78,26 @@ pub enum Arg {
     }
 }
 
-type AssignTargetNode = Node<AssignTarget>;
+pub type AssignTargetNode = Node<AssignTarget>;
 #[derive(Debug, Clone)]
 pub enum AssignTarget {
     Var(String),
     Index{target: ExprNode, index: ExprNode}
 }
 
-type AttrNode = Node<Attr>;
+pub type AttrNode = Node<Attr>;
 #[derive(Debug, Clone)]
-enum Attr {
+pub enum Attr {
     Const, Defer
 }
 
-type AssignOpNode = Node<AssignOp>;
+pub type AssignOpNode = Node<AssignOp>;
 #[derive(Debug, Clone)]
 pub enum AssignOp {
     Pow, Mul, Div, FloorDiv, Rem, Add, Sub, Concat, LShift, RShift, BAnd, BOr, BXor, And, Or, Common
 }
 
-type TopNode = Node<Top>;
+pub type TopNode = Node<Top>;
 #[derive(Debug, Clone)]
 pub enum Top {
     Function {
@@ -150,4 +150,4 @@ pub enum Top {
 }
 
 pub type Block = Vec<TopNode>;
-type BlockNode = Node<Block>;
+pub type BlockNode = Node<Block>;

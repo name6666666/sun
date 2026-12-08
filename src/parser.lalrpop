@@ -255,6 +255,7 @@ _Top: Top = {
 }
 Top = Node<_Top>;
 
-pub Start: Block = {
+_Start: Block = {
     <nodes:Top*> => nodes
 }
+pub Start = Node<_Start>;
