@@ -14,12 +14,11 @@ pub struct Node<T> {
     pub span: (usize, usize)
 }
 
-type IdentNode = Node<String>;
 type StringNode = Node<String>;
 
 #[derive(Debug, Clone)]
-pub enum Op {
-    Pow, Mul, Div, FloorDiv, Rem, Add, Sub, Concat, LShift, RShift, BAnd, BNor,
+pub enum TwoUnitOp {
+    Pow, Mul, Div, FloorDiv, Rem, Add, Sub, Concat, LShift, RShift, BAnd, BOr, BXor,
     GT, LT, GTE, LTE, NE, Eq, And, Or
 }
 
@@ -40,13 +39,28 @@ pub enum Expr {
     Not(ExprBox),
     Len(ExprBox),
     Neg(ExprBox),
-    TwoUnitOp{lhs: ExprBox, op: Op, rhs: ExprBox}
+    TwoUnitOp{lhs: ExprBox, op: TwoUnitOp, rhs: ExprBox}
+}
+
+impl Expr {
+    fn solve_single_str(s: &str) -> Self {
+
+    }
+    fn solve_r_single_str(s: &str) -> Self {
+        
+    }
+    fn solve_double_str(s: &str) -> Self {
+        
+    }
+    fn solve_r_double_str(s: &str) -> Self {
+        
+    }
 }
 
 type ArgNode = Node<Arg>;
 #[derive(Debug, Clone)]
 pub struct Arg {
-    name: IdentNode,
+    name: StringNode,
     optional: bool,
     r#type: Option<ExprNode>,
     default: Option<ExprNode>
@@ -56,17 +70,17 @@ type TopNode = Node<Top>;
 #[derive(Debug, Clone)]
 pub enum Top {
     Function {
-        name: IdentNode,
+        name: StringNode,
         args: Vec<ArgNode>,
         ret: Option<ExprNode>,
         body: BlockNode
     },
     Let {
-        vars: Vec<(IdentNode, Option<ExprNode>)>,
+        vars: Vec<(StringNode, Option<ExprNode>)>,
         values: Vec<ExprNode>
     },
     VarAssign {
-        vars: Vec<IdentNode>,
+        vars: Vec<StringNode>,
         values: Vec<ExprNode>
     },
     Return {

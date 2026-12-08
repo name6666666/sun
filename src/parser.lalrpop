@@ -9,7 +9,7 @@ match {
     r"--[^\n]*" => {},
     "function", "return", "let", "global", "break", "continue", "in",
     "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", ">>=", "<<=", "//",
-    ":", ",", ";", "==", "=", "#", ".", "!=",
+    "..", ":", ",", ";", "==", "=", "#", ".", "!=",
     "!", "~", "+", "-", "**", "*", "/", "%", ">=", "<=", "||", "&&", "|", "&",
     "^", ">>", "<<", "<", ">", "?",
     "(", ")",
@@ -48,9 +48,6 @@ ParenSeq<T>: Vec<T> = {
 _Ident: String = {IDENT => <>.to_string()}
 Ident = Node<_Ident>;
 
-_String: String = {SINGLE_STR => <>.to_string()}
-String = Node<_String>;
-
 OpExpr<Op, T, U>: Expr = {
     <l:T> <op:Op> <r:U> => Expr::TwoUnitOp{lhs: l.into(), op: op, rhs: r.into()},
     U => <>.node,
@@ -67,6 +64,7 @@ OpExpr0 = Node<OpExpr<Op0, OpExpr0, Atom>>;
 Op1: TwoUnitOp = {
     "+" => TwoUnitOp::Add,
     "-" => TwoUnitOp::Sub,
+    ".." => TwoUnitOp::Concat
 }
 OpExpr1 = Node<OpExpr<Op1, OpExpr1, OpExpr0>>;
 Op2: TwoUnitOp = {
@@ -96,8 +94,15 @@ Op5: TwoUnitOp = {
 _OpExpr5 = OpExpr<Op5, OpExpr5, OpExpr4>;
 OpExpr5 = Node<_OpExpr5>;
 
+_String: Expr = {
+    SINGLE_STR => Expr::solve_single_str(<>),
+    R_SINGLE_STR => Expr::solve_r_single_str(<>),
+    DOUBLE_STR => Expr::solve_double_str(<>),
+    R_DOUBLE_STR => Expr::solve_r_double_str(<>)
+}
+
 _Atom: Expr = {
-    String => Expr::String(<>)
+    _String => <>
 }
 Atom = Node<_Atom>;
 
@@ -107,7 +112,7 @@ _Block: Block = {
 Block = Node<_Block>;
 
 Expr: Node<Expr> = {
-    OpExpr5, Atom
+    OpExpr5
 }
 
 _Arg: Arg = {
