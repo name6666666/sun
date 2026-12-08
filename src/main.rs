@@ -6,7 +6,9 @@
 //! sun hello.sun -o out.lua     # 指定输出
 //! sun hello.sun --stdout       # 打到标准输出（方便管道）
 //! sun hello.sun --map hello.map.json
+//! sun src/ -o build/           # 整个目录，按相对路径镜像到 build/
 //! sun *.sun --check            # 只检查，不落地
+//! sun old.sun --no-var-attrs   # 目标不认 <const>/<close> 时用
 //! ```
 //!
 //! 退出码：0 全部成功，1 至少一个文件失败（错误信息走 stderr）。
@@ -17,6 +19,7 @@ mod ir;
 mod semantics;
 mod solve_str;
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -29,13 +32,14 @@ fn cli() -> Command {
         .version(env!("CARGO_PKG_VERSION"))
         .about("Sun 语言编译器：把 Sun 源码编译成 Lua")
         .after_help(
-            "默认把每个 FILE 编译成同目录的同名 .lua；\
-             `-o` / `--map` 只在单个源文件时可用。",
+            "FILE 可以是文件也可以是目录。目录会递归找 `*.sun`，\
+             默认就地生成同名 `.lua`；给了 `-o` 就把输出写进该目录（或该目录下），\
+             内部相对路径保持不变。`-o` / `--map` 只在单个输入时可用。",
         )
         .arg(
             Arg::new("file")
                 .value_name("FILE")
-                .help("Sun 源文件（可以给多个）")
+                .help("Sun 源文件或目录（可以给多个）")
                 .num_args(1..)
                 .required(true)
                 .value_parser(clap::value_parser!(PathBuf)),
@@ -44,29 +48,35 @@ fn cli() -> Command {
             Arg::new("output")
                 .short('o')
                 .long("output")
-                .value_name("FILE")
-                .help("Lua 输出路径，`-` 表示标准输出")
+                .value_name("PATH")
+                .help("文件输入：Lua 输出路径（`-` 为 stdout）；目录输入：输出根目录")
                 .value_parser(clap::value_parser!(PathBuf))
                 .conflicts_with_all(["stdout", "check"]),
         )
         .arg(
             Arg::new("map")
                 .long("map")
-                .value_name("FILE")
-                .help("额外写出映射表 JSON（Sun 行列 ↔ Lua 行列），`-` 表示标准输出")
+                .value_name("PATH")
+                .help("额外写出映射表 JSON；目录输入时是映射表根目录")
                 .value_parser(clap::value_parser!(PathBuf))
                 .conflicts_with("check"),
         )
         .arg(
             Arg::new("stdout")
                 .long("stdout")
-                .help("Lua 写到标准输出，不写文件")
+                .help("Lua 写到标准输出，不写文件（目录输入不可用）")
                 .action(ArgAction::SetTrue),
         )
         .arg(
             Arg::new("check")
                 .long("check")
                 .help("只做语法与语义检查，不写出任何文件")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("no-var-attrs")
+                .long("no-var-attrs")
+                .help("关掉变量属性：`defer` 报错，`const` 退化成编译期检查（给 Lua 5.1/LuaJIT）")
                 .action(ArgAction::SetTrue),
         )
         .arg(
@@ -92,18 +102,24 @@ fn main() -> ExitCode {
     let check = m.get_flag("check");
     let quiet = m.get_flag("quiet");
 
-    // `-o` / `--map` 在多个源文件时没有明确含义，直接拒绝而不是猜。
+    let opts = if m.get_flag("no-var-attrs") {
+        semantics::Options::without_var_attrs()
+    } else {
+        semantics::Options::default()
+    };
+
+    // `-o` / `--map` 在多个输入时没有明确含义，直接拒绝而不是猜。
     if inputs.len() > 1 {
         if out.is_some() {
             eprintln!(
-                "sun: 错误：-o/--output 只能用于单个源文件（当前给了 {} 个）",
+                "sun: 错误：-o/--output 只能用于单个输入（当前给了 {} 个）",
                 inputs.len()
             );
             return ExitCode::FAILURE;
         }
         if map.is_some() {
             eprintln!(
-                "sun: 错误：--map 只能用于单个源文件（当前给了 {} 个）",
+                "sun: 错误：--map 只能用于单个输入（当前给了 {} 个）",
                 inputs.len()
             );
             return ExitCode::FAILURE;
@@ -116,19 +132,24 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    let jobs = match plan(&inputs, out.as_deref(), map.as_deref(), to_stdout) {
+        Ok(jobs) => jobs,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let mut failures = 0usize;
-    for input in &inputs {
-        if let Err(msg) = compile(
-            input,
-            out.as_deref(),
-            map.as_deref(),
-            to_stdout,
-            check,
-            quiet,
-        ) {
+    for job in &jobs {
+        if let Err(msg) = compile(job, &opts, check, quiet) {
             eprintln!("{msg}");
             failures += 1;
         }
+    }
+
+    if !quiet && jobs.len() > 1 {
+        eprintln!("共 {} 个文件，{} 个失败", jobs.len(), failures);
     }
 
     if failures == 0 {
@@ -138,51 +159,149 @@ fn main() -> ExitCode {
     }
 }
 
-/// 编译一个文件。失败时返回已经渲染好的错误文本（调用方只管往 stderr 打）。
-fn compile(
-    input: &Path,
+/// 一个待编译的文件：源文件 + 它该落到的位置。
+struct Job {
+    src: PathBuf,
+    /// `None` 表示写标准输出
+    lua: Option<PathBuf>,
+    /// `None` 表示不写映射表
+    map: Option<PathBuf>,
+}
+
+/// 把命令行里的「文件/目录」摊平成一个个 [`Job`]。
+///
+/// 目录是递归的：`src/a/b.sun` 配 `-o out` 会落到 `out/a/b.lua`，
+/// 相对路径原样保留。
+fn plan(
+    inputs: &[PathBuf],
     out: Option<&Path>,
     map: Option<&Path>,
     to_stdout: bool,
-    check: bool,
-    quiet: bool,
-) -> Result<(), String> {
-    let src = fs::read_to_string(input)
-        .map_err(|e| format!("sun: {}: 无法读取源文件：{e}", input.display()))?;
+) -> Result<Vec<Job>, String> {
+    let mut jobs = Vec::new();
+
+    for input in inputs {
+        if input.is_dir() {
+            if to_stdout {
+                return Err(format!(
+                    "sun: 错误：{} 是目录，不能配合 --stdout（一次只有一个流）",
+                    input.display()
+                ));
+            }
+            if map == Some(Path::new("-")) {
+                return Err("sun: 错误：编译目录时 --map 要给目录，不能是 `-`".to_string());
+            }
+
+            let mut files = Vec::new();
+            collect_sources(input, &mut files)?;
+            files.sort();
+
+            if files.is_empty() {
+                return Err(format!("sun: 错误：{} 里没有 `.sun` 文件", input.display()));
+            }
+
+            for file in files {
+                // `strip_prefix` 一定成功（file 来自这次遍历），失败就退回整个路径
+                let rel = file.strip_prefix(input).unwrap_or(&file).to_path_buf();
+                jobs.push(Job {
+                    lua: Some(match out {
+                        Some(root) => root.join(&rel).with_extension("lua"),
+                        None => file.with_extension("lua"),
+                    }),
+                    map: map.map(|root| root.join(&rel).with_extension("map.json")),
+                    src: file,
+                });
+            }
+        } else {
+            // `-o` / `--map` 给了个已存在的目录时，按文件名落进去，别直接写到目录上
+            let name = input.file_name().unwrap_or_default();
+
+            jobs.push(Job {
+                lua: if to_stdout {
+                    None
+                } else {
+                    Some(match out {
+                        Some(o) if o.is_dir() => o.join(name).with_extension("lua"),
+                        Some(o) => o.to_path_buf(),
+                        None => input.with_extension("lua"),
+                    })
+                },
+                map: map.map(|p| {
+                    if p.is_dir() {
+                        p.join(name).with_extension("map.json")
+                    } else {
+                        p.to_path_buf()
+                    }
+                }),
+                src: input.clone(),
+            });
+        }
+    }
+
+    Ok(jobs)
+}
+
+/// 递归收集 `*.sun`。排序后返回，保证每次编译的顺序一致；不跟符号链接（防环）。
+fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .map_err(|e| format!("sun: {}: 无法读取目录：{e}", dir.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("sun: {}: 读取目录项失败：{e}", dir.display()))?;
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("sun: {}: 无法读取元信息：{e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_sources(&path, out)?;
+        } else if path.extension() == Some(OsStr::new("sun")) {
+            out.push(path);
+        }
+    }
+
+    Ok(())
+}
+
+/// 编译一个文件。失败时返回已经渲染好的错误文本（调用方只管往 stderr 打）。
+fn compile(job: &Job, opts: &semantics::Options, check: bool, quiet: bool) -> Result<(), String> {
+    let src = fs::read_to_string(&job.src)
+        .map_err(|e| format!("sun: {}: 无法读取源文件：{e}", job.src.display()))?;
 
     // 注入 `_transformLineColumn` 和报错前缀都用这个字符串，所以保持原样（Windows 反斜杠
     // 由 ir/semantics 里的转义负责）。
-    let name = input.to_string_lossy().into_owned();
+    let name = job.src.to_string_lossy().into_owned();
 
     if check {
-        semantics::lower(&src).map_err(|e| e.with_path(&name).render(&src))?;
+        semantics::lower_with(&src, opts).map_err(|e| e.with_path(&name).render(&src))?;
         if !quiet {
-            eprintln!("{}: 检查通过", input.display());
+            eprintln!("{}: 检查通过", job.src.display());
         }
         return Ok(());
     }
 
-    let output = semantics::emit(&src, &name).map_err(|e| e.render(&src))?;
+    let output = semantics::emit_with(&src, &name, opts).map_err(|e| e.render(&src))?;
 
-    if to_stdout {
-        write_stdout(&output.code)?;
-    } else {
-        let dest = out
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| default_output(input));
-        write_file(&dest, &output.code)?;
-        if !quiet {
-            eprintln!(
-                "{} -> {}（{} 行 Lua）",
-                input.display(),
-                dest.display(),
-                output.code.lines().count()
-            );
+    match &job.lua {
+        None => write_stdout(&output.code)?,
+        Some(dest) => {
+            write_file(dest, &output.code)?;
+            if !quiet {
+                eprintln!(
+                    "{} -> {}（{} 行 Lua）",
+                    job.src.display(),
+                    dest.display(),
+                    output.code.lines().count()
+                );
+            }
         }
     }
 
     // 映射表单独存：Lua 里塞不下，编辑器/报错翻译要拿它。
-    if let Some(dest) = map {
+    if let Some(dest) = &job.map {
         let json = output.map_json(&src);
         if dest == Path::new("-") {
             write_stdout(&json)?;
@@ -195,11 +314,6 @@ fn compile(
     }
 
     Ok(())
-}
-
-/// `foo.sun` → `foo.lua`（就地同目录）。
-fn default_output(input: &Path) -> PathBuf {
-    input.with_extension("lua")
 }
 
 fn write_file(path: &Path, content: &str) -> Result<(), String> {

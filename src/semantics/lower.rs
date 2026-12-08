@@ -11,7 +11,9 @@
 //! * **`continue` 用 `goto` 展开**：循环体里出现过 `continue` 才在末尾补
 //!   `::__continueN::`，标签名带序号，不会和用户标识符撞。
 
-use super::Error;
+use std::collections::HashMap;
+
+use super::{Error, Options};
 use crate::ast;
 use crate::ir;
 
@@ -32,8 +34,14 @@ fn union(a: ir::Span, b: ir::Span) -> ir::Span {
 }
 
 /// Sun AST → Lua IR。
-#[derive(Default)]
 pub struct Lowerer {
+    /// 编译选项。`var_attrs` 决定 `const` / `defer` 怎么落。
+    opts: Options,
+    /// 作用域栈：名字 → 是不是 `const`。
+    ///
+    /// 只登记声明过的局部变量（含形参、循环变量），查不到就是全局/未知，
+    /// 赋值一律放行——`const` 检查只关心「看得见的那次声明」。
+    scopes: Vec<HashMap<String, bool>>,
     /// 循环嵌套深度（`break` 必须在循环里）
     loop_depth: usize,
     /// 每层循环的 `continue` 落点
@@ -47,8 +55,16 @@ pub struct Lowerer {
 }
 
 impl Lowerer {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(opts: &Options) -> Self {
+        Lowerer {
+            opts: *opts,
+            scopes: Vec::new(),
+            loop_depth: 0,
+            continue_stack: Vec::new(),
+            continue_used: Vec::new(),
+            label_counter: 0,
+            vararg_ok: false,
+        }
     }
 
     pub fn lower(&mut self, block: &ast::BlockNode) -> Result<ir::Block, Error> {
@@ -56,12 +72,59 @@ impl Lowerer {
     }
 
     // -----------------------------------------------------------------
+    // 作用域（只服务于 `const` 的编译期检查）
+    // -----------------------------------------------------------------
+
+    /// 向上找最近一次声明；`None` 表示没声明过（全局/未知）。
+    fn constness(&self, name: &str) -> Option<bool> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).copied())
+    }
+
+    /// 在当前作用域登记一批局部变量。
+    fn declare_all<'a>(&mut self, names: impl IntoIterator<Item = (&'a str, bool)>) {
+        if let Some(scope) = self.scopes.last_mut() {
+            for (name, is_const) in names {
+                scope.insert(name.to_string(), is_const);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------
     // 块
     // -----------------------------------------------------------------
 
+    /// 降级一个块，同时开一层新作用域。
     fn block(&mut self, block: &ast::BlockNode) -> Result<ir::Block, Error> {
-        let stmts = self.stmts(&block.node)?;
-        Ok(ir::Block::new(stmts, sp(block.span)))
+        self.scoped_block(&block.node, sp(block.span), &[])
+    }
+
+    /// 同 [`Lowerer::block`]，额外把几个名字当成非 `const` 的局部变量登记进来
+    /// （形参、循环变量——它们遮蔽外层的 `const`，但自己可以随便赋值）。
+    fn block_named(
+        &mut self,
+        block: &ast::BlockNode,
+        predeclared: &[&str],
+    ) -> Result<ir::Block, Error> {
+        self.scoped_block(&block.node, sp(block.span), predeclared)
+    }
+
+    /// 开一层新作用域，降级一批语句，再收掉作用域。
+    fn scoped_block(
+        &mut self,
+        tops: &[ast::TopNode],
+        span: ir::Span,
+        predeclared: &[&str],
+    ) -> Result<ir::Block, Error> {
+        self.scopes.push(HashMap::new());
+        self.declare_all(predeclared.iter().map(|name| (*name, false)));
+
+        let stmts = self.stmts(tops);
+
+        self.scopes.pop();
+        Ok(ir::Block::new(stmts?, span))
     }
 
     fn stmts(&mut self, tops: &[ast::TopNode]) -> Result<Vec<ir::Stmt>, Error> {
@@ -83,27 +146,59 @@ impl Lowerer {
             // 函数声明一律是**局部函数**（等价 Lua 的 `local function`）：
             // 不污染 `_G`，且 `local function f` 在 Lua 里先绑定名字再执行函数体，
             // 所以 `function f() { f(); }` 这样的递归天然可用。
-            ast::Top::Function { name, args, body, .. } => ir::Stmt::new(
-                ir::StmtKind::LocalFunction {
-                    name: name_of(name),
-                    body: self.func_body(args, body)?,
-                },
-                span,
-            ),
+            ast::Top::Function { name, args, body, .. } => {
+                // `local function f` 同样是一次声明：它遮蔽外层同名 `const`，
+                // 自己不是常量（否则 `let const f = 1; function f() {} f = 2;` 会误报）。
+                self.declare_all([(name.node.as_str(), false)]);
+                ir::Stmt::new(
+                    ir::StmtKind::LocalFunction {
+                        name: name_of(name),
+                        body: self.func_body(args, body)?,
+                    },
+                    span,
+                )
+            }
 
             ast::Top::Let { vars, values } => {
                 let mut names = Vec::with_capacity(vars.len());
+                let mut declared = Vec::with_capacity(vars.len());
+
                 for (attr, name, _ty) in vars {
+                    let mut is_const = false;
+                    let attrib = match attr.as_ref() {
+                        None => None,
+                        Some(a) => match a.node {
+                            // `const`：属性开着就发 `<const>`，关掉就只剩编译期检查
+                            // （下面 declare_all 登记的 is_const）。
+                            ast::Attr::Const => {
+                                is_const = true;
+                                self.opts.var_attrs.then_some(ir::Attrib::Const)
+                            }
+                            // `defer` 靠 Lua 5.4 的 `<close>` 实现，没有替代品，
+                            // 属性关掉就只能报错。
+                            ast::Attr::Defer => {
+                                if !self.opts.var_attrs {
+                                    return Err(Error::new(
+                                        "变量属性特性已关闭，`defer` 不可用（`const` 会退化成编译期检查）",
+                                        sp(a.span),
+                                    ));
+                                }
+                                Some(ir::Attrib::Close)
+                            }
+                        },
+                    };
+
                     names.push(ir::LocalName {
                         span: sp(name.span),
                         name: name_of(name),
-                        attr: attr.as_ref().and_then(|a| match a.node {
-                            ast::Attr::Const => Some(ir::Attrib::Const),
-                            ast::Attr::Defer => Some(ir::Attrib::Close),
-                        }),
+                        attr: attrib,
                     });
+                    declared.push((name.node.as_str(), is_const));
                 }
+
                 let values = self.exprs(values)?;
+                // `local x = x` 的右值看的是外层 `x`，所以登记放在降值之后。
+                self.declare_all(declared);
                 ir::Stmt::local(names, values, span)
             }
 
@@ -126,8 +221,9 @@ impl Lowerer {
             }
 
             ast::Top::Block(body) => {
-                let stmts = self.stmts(body)?;
-                ir::Stmt::new(ir::StmtKind::Do(ir::Block::new(stmts, span)), span)
+                // `do { ... }` 自己就是一层作用域
+                let inner = self.scoped_block(body, span, &[])?;
+                ir::Stmt::new(ir::StmtKind::Do(inner), span)
             }
 
             ast::Top::If { chain, r#else } => {
@@ -148,20 +244,21 @@ impl Lowerer {
 
             ast::Top::While { cond, body } => {
                 let cond = self.expr(cond)?;
-                let body = self.loop_body(body)?;
+                let body = self.loop_body(body, &[])?;
                 ir::Stmt::new(ir::StmtKind::While { cond, body }, span)
             }
 
             ast::Top::RepeatUntil { body, cond } => {
-                let body = self.loop_body(body)?;
+                let body = self.loop_body(body, &[])?;
                 let cond = self.expr(cond)?;
                 ir::Stmt::new(ir::StmtKind::Repeat { body, cond }, span)
             }
 
             ast::Top::ForIn { vars, values, body } => {
-                let names = vars.iter().map(|(n, _ty)| name_of(n)).collect();
+                let names: Vec<ir::Name> = vars.iter().map(|(n, _ty)| name_of(n)).collect();
                 let exprs = self.exprs(values)?;
-                let body = self.loop_body(body)?;
+                // 循环变量遮蔽外层同名 `const`，自己可以赋值
+                let body = self.loop_body(body, &names)?;
                 ir::Stmt::new(ir::StmtKind::GenericFor { names, exprs, body }, span)
             }
 
@@ -178,10 +275,11 @@ impl Lowerer {
                     Some(s) => Some(self.expr(s)?),
                     None => None,
                 };
-                let body = self.loop_body(body)?;
+                let var = name_of(var);
+                let body = self.loop_body(body, std::slice::from_ref(&var))?;
                 ir::Stmt::new(
                     ir::StmtKind::NumericFor {
-                        var: name_of(var),
+                        var,
                         start,
                         limit,
                         step,
@@ -263,7 +361,17 @@ impl Lowerer {
     fn target(&mut self, target: &ast::AssignTargetNode) -> Result<ir::Expr, Error> {
         let span = sp(target.span);
         Ok(match &target.node {
-            ast::AssignTarget::Var(name) => ir::Expr::name(name.clone(), span),
+            ast::AssignTarget::Var(name) => {
+                // 属性开着时 Lua 的 `<const>` 也会拦，但这里的报错带 Sun 的行列，
+                // 而且属性关掉时（`--no-var-attrs`）这是唯一的防线。
+                if self.constness(name) == Some(true) {
+                    return Err(Error::new(
+                        format!("`{}` 是 `const` 变量，不能再赋值", name),
+                        span,
+                    ));
+                }
+                ir::Expr::name(name.clone(), span)
+            }
             ast::AssignTarget::Index { target, index } => {
                 ir::Expr::index(self.expr(target)?, self.expr(index)?, span)
             }
@@ -336,6 +444,10 @@ impl Lowerer {
 
         // 函数体（和默认值表达式）都在这个函数的 `...` 作用域里
         let outer_vararg = std::mem::replace(&mut self.vararg_ok, vararg);
+        // 形参是函数体的局部变量：遮蔽外层同名 `const`，自己可以赋值
+        self.scopes.push(HashMap::new());
+        self.declare_all(params.iter().map(|p| (p.name.text.as_str(), false)));
+
         let mut body = self.function_block(body)?;
 
         if !defaults.is_empty() {
@@ -347,6 +459,7 @@ impl Lowerer {
             prologue.append(&mut body.stmts);
             body.stmts = prologue;
         }
+        self.scopes.pop();
         self.vararg_ok = outer_vararg;
 
         Ok(ir::FuncBody {
@@ -373,7 +486,10 @@ impl Lowerer {
     }
 
     /// 循环体：登记 continue 落点，最后按需补标签。
-    fn loop_body(&mut self, body: &ast::BlockNode) -> Result<ir::Block, Error> {
+    ///
+    /// `vars` 是这层循环引入的变量（`for i` / `for k, v in`），它们在新作用域里
+    /// 登记成非 `const`，免得把外层的同名 `const` 误判进来。
+    fn loop_body(&mut self, body: &ast::BlockNode, vars: &[ir::Name]) -> Result<ir::Block, Error> {
         let label = ir::Name::new(format!("__continue{}", self.label_counter), ir::Span::DUMMY);
         self.label_counter += 1;
 
@@ -381,7 +497,8 @@ impl Lowerer {
         self.continue_used.push(false);
         self.loop_depth += 1;
 
-        let result = self.block(body);
+        let names: Vec<&str> = vars.iter().map(|n| n.text.as_str()).collect();
+        let result = self.block_named(body, &names);
 
         let used = self.continue_used.pop().unwrap_or(false);
         self.continue_stack.pop();

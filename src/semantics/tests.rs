@@ -16,6 +16,20 @@ fn err(src: &str) -> String {
     }
 }
 
+fn lua_no_attrs(src: &str) -> String {
+    match emit_with(src, "", &Options::without_var_attrs()) {
+        Ok(out) => out.code,
+        Err(e) => panic!("本该成功却报错：{} —— {}", e, src),
+    }
+}
+
+fn err_no_attrs(src: &str) -> String {
+    match emit_with(src, "", &Options::without_var_attrs()) {
+        Ok(out) => panic!("本该报错却成功了：\n{}\n源码：{}", out.code, src),
+        Err(e) => e.message().to_string(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 声明与赋值
 // ---------------------------------------------------------------------------
@@ -32,6 +46,40 @@ fn let_becomes_local() {
 fn local_attributes() {
     assert_eq!(lua("let const x = 1;"), "local x <const> = 1\n");
     assert_eq!(lua("let defer f = open();"), "local f <close> = open()\n");
+}
+
+#[test]
+fn const_degrades_to_compile_time_check() {
+    // 属性关掉：不发射 `<const>`，靠降级期的作用域记录拦赋值
+    assert_eq!(lua_no_attrs("let const x = 1;"), "local x = 1\n");
+    assert!(err_no_attrs("let const x = 1; x = 2;").contains("const"));
+    assert!(err_no_attrs("let const x = 1; x += 1;").contains("const"));
+    // 闭包里改外层 `const`：Lua 里也是非法的
+    assert!(err_no_attrs("let const x = 1; f = function() { x = 2; };").contains("const"));
+    // 属性开着的时候照样拦（报错比 Lua 的 load 错误多带 Sun 的行列）
+    assert!(err("let const x = 1; x = 2;").contains("const"));
+}
+
+#[test]
+fn const_check_respects_shadowing() {
+    // 内层重新声明成普通局部变量：合法
+    assert!(lua_no_attrs("let const x = 1; do { let x = 2; x = 3; }").contains("local x = 2"));
+    // 形参遮蔽外层 `const`：合法
+    lua_no_attrs("let const x = 1; function f(x) { x = 2; }");
+    // 循环变量同理
+    lua_no_attrs("let const i = 1; for i = 0 -> 3 { i = 2; }");
+    // 局部函数也是一次声明，同样遮蔽外层 `const`
+    lua_no_attrs("let const f = 1; function f() {} f = 2;");
+    // 没声明过的名字是全局，不归 `const` 管
+    lua_no_attrs("x = 1;");
+}
+
+#[test]
+fn defer_needs_var_attrs() {
+    let msg = err_no_attrs("let defer f = open();");
+    assert!(msg.contains("defer") && msg.contains("变量属性"), "实际消息：{}", msg);
+    // `const` 不受影响，只是降级
+    assert_eq!(lua_no_attrs("let const x = 1;"), "local x = 1\n");
 }
 
 #[test]

@@ -31,20 +31,55 @@ mod tests;
 
 pub use lower::Lowerer;
 
-/// 一步到位：Sun 源码 → Lua 源码 + 映射表。
+/// 编译选项。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// 是否启用 Lua 5.4 的变量属性（`<const>` / `<close>`）。
+    ///
+    /// * 开（默认）：`const` → `local x <const>`，`defer` → `local x <close>`。
+    /// * 关：`defer` 直接报错（没有替代品）；`const` 不发射属性，
+    ///   退化成**编译期检查**——降级时记住哪些局部变量是 `const`，
+    ///   后面再赋值就报错。给只支持 5.1/LuaJIT 的目标用。
+    pub var_attrs: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { var_attrs: true }
+    }
+}
+
+impl Options {
+    /// 关掉变量属性（Lua 5.4 之前的运行时不认 `<const>`/`<close>`）。
+    pub fn without_var_attrs() -> Self {
+        Options { var_attrs: false }
+    }
+}
+
+/// 一步到位：Sun 源码 → Lua 源码 + 映射表（默认选项）。
 ///
 /// `path` 是 Sun 源文件路径：编译期报错会带上它（`path:行:列: 消息`），
 /// 生成的 Lua 顶部也会注入模块级 `_transformLineColumn`，供运行时回溯使用。
 /// 传空串表示"没有文件"——不注入辅助函数、报错也不带路径（测试/内存编译用）。
 pub fn emit(source: &str, path: &str) -> Result<ir::Output, Error> {
-    let block = lower(source).map_err(|e| e.with_path(path))?;
+    emit_with(source, path, &Options::default())
+}
+
+/// 同 [`emit`]，但可以指定 [`Options`]。
+pub fn emit_with(source: &str, path: &str, opts: &Options) -> Result<ir::Output, Error> {
+    let block = lower_with(source, opts).map_err(|e| e.with_path(path))?;
     Ok(block.to_lua().inject_position_map(source, path))
 }
 
 /// 只降级、不生成代码（想自己检查 IR 或再遍历一遍时用）。
 pub fn lower(source: &str) -> Result<ir::Block, Error> {
+    lower_with(source, &Options::default())
+}
+
+/// 同 [`lower`]，但可以指定 [`Options`]。
+pub fn lower_with(source: &str, opts: &Options) -> Result<ir::Block, Error> {
     let sun = ast::parse(source)?;
-    Lowerer::new().lower(&sun)
+    Lowerer::new(opts).lower(&sun)
 }
 
 // ---------------------------------------------------------------------------
