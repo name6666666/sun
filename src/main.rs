@@ -1,5 +1,6 @@
 mod ast;
 mod semantics;
+mod ir;
 
 fn main() {
     println!("{:?}", ast::parse("

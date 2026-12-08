@@ -1,0 +1,644 @@
+//! Lua 源码生成器。
+//!
+//! 一个 [`Emitter`] 同时干三件事：拼字符串、维护「当前行列」、在每个节点进出时
+//! 落一条映射段。因为位置是**写的时候顺手算出来的**，所以映射表永远和代码一致，
+//! 不存在「生成完再解析回来对不齐」的问题。
+//!
+//! 括号全部由 [`BinOp::prec`] / [`UNARY_PREC`] 推出来，IR 里不需要 `Paren` 节点，
+//! 也不会出现 `((a))` 这种冗余括号。
+
+use super::ast::*;
+use super::map::{Mapping, Seg};
+use super::Span;
+
+/// 生成结果。
+pub struct Output {
+    pub code: String,
+    pub map: Mapping,
+}
+
+impl Output {
+    /// 带 Sun 行列的映射 JSON（`sl/sc/el/ec`）。
+    pub fn map_json(&self, src: &str) -> String {
+        self.map.to_json_with_source(&super::SourceIndex::new(src))
+    }
+}
+
+/// 一步到位：`Block` → Lua 源码 + 映射表。
+pub fn generate(block: &Block) -> Output {
+    Emitter::new().emit_program(block)
+}
+
+pub struct Emitter {
+    out: String,
+    indent: usize,
+    indent_width: usize,
+    line: u32,
+    col: u32,
+    segs: Vec<Seg>,
+}
+
+impl Default for Emitter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Emitter {
+    pub fn new() -> Self {
+        Emitter {
+            out: String::new(),
+            indent: 0,
+            indent_width: 4,
+            line: 1,
+            col: 1,
+            segs: Vec::new(),
+        }
+    }
+
+    /// 缩进宽度，默认 4 空格。
+    pub fn with_indent_width(mut self, n: usize) -> Self {
+        self.indent_width = n;
+        self
+    }
+
+    pub fn emit_program(mut self, block: &Block) -> Output {
+        self.block(block);
+        if !self.out.is_empty() && !self.out.ends_with('\n') {
+            self.write("\n");
+        }
+        Output {
+            code: self.out,
+            map: Mapping::from_segs(self.segs),
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // 光标 / 映射
+    // -----------------------------------------------------------------
+
+    fn write(&mut self, s: &str) {
+        self.out.push_str(s);
+        for ch in s.chars() {
+            if ch == '\n' {
+                self.line += 1;
+                self.col = 1;
+            } else {
+                self.col += 1;
+            }
+        }
+    }
+
+    fn write_indent(&mut self) {
+        debug_assert_eq!(self.col, 1, "write_indent 只能在行首调用");
+        for _ in 0..self.indent * self.indent_width {
+            self.out.push(' ');
+            self.col += 1;
+        }
+    }
+
+    /// 换行并把缩进 +1（`do` / `then` 之后用）。
+    fn open(&mut self) {
+        self.write("\n");
+        self.indent += 1;
+    }
+
+    /// 缩进 -1 并回到行首（`end` 之前用）。
+    fn close(&mut self) {
+        self.indent -= 1;
+        self.write_indent();
+    }
+
+    /// 包住一个节点：记录它占用的 Lua 区间，然后落一条映射。
+    fn node<T>(&mut self, sp: Span, f: impl FnOnce(&mut Self) -> T) -> T {
+        let start = (self.line, self.col);
+        let v = f(self);
+        let end = (self.line, self.col);
+        if !sp.is_dummy() && start != end {
+            self.push_seg(sp, start, end);
+        }
+        v
+    }
+
+    fn push_seg(&mut self, sun: Span, lua_start: (u32, u32), lua_end: (u32, u32)) {
+        // 同一个节点重复记录（比如加了括号后内外两段完全一致）没必要
+        if let Some(last) = self.segs.last() {
+            if last.sun == sun && last.lua_start == lua_start && last.lua_end == lua_end {
+                return;
+            }
+        }
+        self.segs.push(Seg {
+            sun,
+            lua_start,
+            lua_end,
+        });
+    }
+
+    // -----------------------------------------------------------------
+    // 语句
+    // -----------------------------------------------------------------
+
+    fn block(&mut self, b: &Block) {
+        // 不直接用 node()：块的结束位置要停在最后一条语句的末尾，
+        // 而不是它后面那个换行，否则行尾位置会被误判成落在块里。
+        let start = (self.line, self.col);
+        let last = b.stmts.len().saturating_sub(1);
+        let mut end = start;
+        for (i, s) in b.stmts.iter().enumerate() {
+            end = self.stmt(s, i == last);
+        }
+        if !b.span.is_dummy() && start != end {
+            self.push_seg(b.span, start, end);
+        }
+    }
+
+    /// 生成一条语句，返回它内容的结束位置（不含尾随换行）。
+    fn stmt(&mut self, s: &Stmt, is_last: bool) -> (u32, u32) {
+        // Lua 只允许 return 是块的最后一条语句。Sun 里如果它写在中间
+        // （比如 `if` 之后还有语句），包一层 `do ... end` 就能合法化，语义不变。
+        if matches!(s.kind, StmtKind::Return(_)) && !is_last {
+            self.write_indent();
+            self.write("do\n");
+            self.indent += 1;
+            self.stmt(s, true);
+            self.indent -= 1;
+            self.write_indent();
+            self.write("end");
+            let end = (self.line, self.col);
+            self.write("\n");
+            return end;
+        }
+
+        self.write_indent();
+        self.node(s.span, |e| e.stmt_body(&s.kind));
+        let end = (self.line, self.col);
+        self.write("\n");
+        end
+    }
+
+    fn stmt_body(&mut self, k: &StmtKind) {
+        match k {
+            StmtKind::Local { names, values } => {
+                self.write("local ");
+                for (i, n) in names.iter().enumerate() {
+                    if i > 0 {
+                        self.write(", ");
+                    }
+                    self.node(n.span, |e| {
+                        e.node(n.name.span, |me| me.write(&n.name.text));
+                        match n.attr {
+                            Some(Attrib::Const) => e.write(" <const>"),
+                            Some(Attrib::Close) => e.write(" <close>"),
+                            None => {}
+                        }
+                    });
+                }
+                if !values.is_empty() {
+                    self.write(" = ");
+                    self.expr_list(values);
+                }
+            }
+
+            StmtKind::Assign { targets, values } => {
+                debug_assert!(targets.iter().all(Expr::is_assignable));
+                self.expr_list(targets);
+                self.write(" = ");
+                self.expr_list(values);
+            }
+
+            StmtKind::Call(f) => {
+                debug_assert!(matches!(
+                    f.kind,
+                    ExprKind::Call { .. } | ExprKind::Method { .. }
+                ));
+                self.expr_ctx(f, 0);
+            }
+
+            StmtKind::Do(b) => {
+                self.write("do");
+                self.open();
+                self.block(b);
+                self.close();
+                self.write("end");
+            }
+
+            StmtKind::While { cond, body } => {
+                self.write("while ");
+                self.expr_ctx(cond, 0);
+                self.write(" do");
+                self.open();
+                self.block(body);
+                self.close();
+                self.write("end");
+            }
+
+            StmtKind::Repeat { body, cond } => {
+                self.write("repeat");
+                self.open();
+                self.block(body);
+                self.close();
+                self.write("until ");
+                self.expr_ctx(cond, 0);
+            }
+
+            StmtKind::If { arms, else_block } => {
+                if arms.is_empty() {
+                    debug_assert!(false, "if 至少要有一个分支");
+                    self.write("if false then");
+                    self.open();
+                    self.close();
+                    self.write("end");
+                    return;
+                }
+                for (i, arm) in arms.iter().enumerate() {
+                    self.write(if i == 0 { "if " } else { "elseif " });
+                    self.node(arm.span, |e| e.expr_ctx(&arm.cond, 0));
+                    self.write(" then");
+                    self.open();
+                    self.block(&arm.body);
+                    self.close();
+                }
+                if let Some(b) = else_block {
+                    self.write("else");
+                    self.open();
+                    self.block(b);
+                    self.close();
+                }
+                self.write("end");
+            }
+
+            StmtKind::NumericFor {
+                var,
+                start,
+                limit,
+                step,
+                body,
+            } => {
+                self.write("for ");
+                self.node(var.span, |e| e.write(&var.text));
+                self.write(" = ");
+                self.expr_ctx(start, 0);
+                self.write(", ");
+                self.expr_ctx(limit, 0);
+                if let Some(s) = step {
+                    self.write(", ");
+                    self.expr_ctx(s, 0);
+                }
+                self.write(" do");
+                self.open();
+                self.block(body);
+                self.close();
+                self.write("end");
+            }
+
+            StmtKind::GenericFor {
+                names,
+                exprs,
+                body,
+            } => {
+                self.write("for ");
+                for (i, n) in names.iter().enumerate() {
+                    if i > 0 {
+                        self.write(", ");
+                    }
+                    self.node(n.span, |e| e.write(&n.text));
+                }
+                self.write(" in ");
+                self.expr_list(exprs);
+                self.write(" do");
+                self.open();
+                self.block(body);
+                self.close();
+                self.write("end");
+            }
+
+            StmtKind::FunctionDecl { name, body } => {
+                self.write("function ");
+                self.func_name(name);
+                self.func_body(body);
+            }
+
+            StmtKind::LocalFunction { name, body } => {
+                self.write("local function ");
+                self.node(name.span, |e| e.write(&name.text));
+                self.func_body(body);
+            }
+
+            StmtKind::Return(values) => {
+                self.write("return");
+                if !values.is_empty() {
+                    self.write(" ");
+                    self.expr_list(values);
+                }
+            }
+
+            StmtKind::Break => self.write("break"),
+            StmtKind::Goto(name) => {
+                self.write("goto ");
+                self.node(name.span, |e| e.write(&name.text));
+            }
+            StmtKind::Label(name) => {
+                self.write("::");
+                self.node(name.span, |e| e.write(&name.text));
+                self.write("::");
+            }
+        }
+    }
+
+    fn func_name(&mut self, f: &FuncName) {
+        self.node(f.span, |e| {
+            e.node(f.base.span, |me| me.write(&f.base.text));
+            for field in &f.fields {
+                e.write(".");
+                e.node(field.span, |me| me.write(&field.text));
+            }
+            if let Some(m) = &f.method {
+                e.write(":");
+                e.node(m.span, |me| me.write(&m.text));
+            }
+        });
+    }
+
+    fn func_body(&mut self, b: &FuncBody) {
+        self.node(b.span, |e| {
+            e.write("(");
+            for (i, p) in b.params.iter().enumerate() {
+                if i > 0 {
+                    e.write(", ");
+                }
+                e.node(p.span, |me| me.write(&p.name.text));
+            }
+            if b.vararg {
+                if !b.params.is_empty() {
+                    e.write(", ");
+                }
+                e.write("...");
+            }
+            e.write(")");
+            e.open();
+            e.block(&b.body);
+            e.close();
+            e.write("end");
+        });
+    }
+
+    // -----------------------------------------------------------------
+    // 表达式
+    // -----------------------------------------------------------------
+
+    fn expr_list(&mut self, xs: &[Expr]) {
+        for (i, x) in xs.iter().enumerate() {
+            if i > 0 {
+                self.write(", ");
+            }
+            self.expr_ctx(x, 0);
+        }
+    }
+
+    /// 生成表达式，`min_prec` 是「父节点要求的最低优先级」，低于它就补括号。
+    fn expr_ctx(&mut self, e: &Expr, min_prec: u8) {
+        let paren = own_prec(e) < min_prec;
+        if paren {
+            self.write("(");
+        }
+        self.node(e.span, |me| me.expr_body(e));
+        if paren {
+            self.write(")");
+        }
+    }
+
+    fn expr_body(&mut self, e: &Expr) {
+        match &e.kind {
+            ExprKind::Nil => self.write("nil"),
+            ExprKind::True => self.write("true"),
+            ExprKind::False => self.write("false"),
+            ExprKind::Vararg => self.write("..."),
+            ExprKind::Number(n) => {
+                let s = number_to_lua(n);
+                self.write(&s);
+            }
+            ExprKind::Str(s) => {
+                let s = quote_str(s);
+                self.write(&s);
+            }
+            ExprKind::Name(n) => self.write(n),
+
+            ExprKind::Index { obj, key } => {
+                self.prefix(obj);
+                // key 是合法标识符且不是关键字时写 `a.b`，否则 `a["b"]`
+                if let ExprKind::Str(s) = &key.kind {
+                    if is_dot_key(s) {
+                        self.write(".");
+                        self.node(key.span, |me| me.write(s));
+                        return;
+                    }
+                }
+                self.write("[");
+                self.expr_ctx(key, 0);
+                self.write("]");
+            }
+
+            ExprKind::Call { func, args } => {
+                self.prefix(func);
+                self.args(args);
+            }
+
+            ExprKind::Method { obj, name, args } => {
+                self.prefix(obj);
+                self.write(":");
+                self.node(name.span, |me| me.write(&name.text));
+                self.args(args);
+            }
+
+            ExprKind::Bin { op, lhs, rhs } => {
+                let p = op.prec();
+                let right = op.right_assoc();
+                self.expr_ctx(lhs, if right { p + 1 } else { p });
+                self.write(" ");
+                self.write(op.symbol());
+                self.write(" ");
+                self.expr_ctx(rhs, if right { p } else { p + 1 });
+            }
+
+            ExprKind::Un { op, expr } => {
+                self.write(op.symbol());
+                if matches!(op, UnOp::Not) {
+                    self.write(" ");
+                }
+                // `-(-x)` 必须加括号，否则拼出 `--` 变成注释
+                let min = if matches!(op, UnOp::Neg)
+                    && matches!(expr.kind, ExprKind::Un { op: UnOp::Neg, .. })
+                {
+                    UNARY_PREC + 1
+                } else {
+                    UNARY_PREC
+                };
+                self.expr_ctx(expr, min);
+            }
+
+            ExprKind::Table(fields) => {
+                if fields.is_empty() {
+                    self.write("{}");
+                } else {
+                    self.write("{");
+                    for (i, f) in fields.iter().enumerate() {
+                        if i > 0 {
+                            self.write(", ");
+                        }
+                        self.field(f);
+                    }
+                    self.write("}");
+                }
+            }
+
+            ExprKind::Function(b) => {
+                self.write("function");
+                self.func_body(b);
+            }
+        }
+    }
+
+    /// 作为前缀表达式（`f(...)` 的 `f`、`a.b` 的 `a`）使用时的生成。
+    /// 不是 `Name` / `Index` / `Call` / `Method` 的要加括号，否则 `a + b.c` 会拼错。
+    fn prefix(&mut self, e: &Expr) {
+        match &e.kind {
+            ExprKind::Name(_) | ExprKind::Index { .. } | ExprKind::Call { .. } | ExprKind::Method { .. } => {
+                self.expr_ctx(e, 0)
+            }
+            _ => {
+                self.write("(");
+                self.expr_ctx(e, 0);
+                self.write(")");
+            }
+        }
+    }
+
+    fn args(&mut self, a: &Args) {
+        match a {
+            Args::Paren(xs) => {
+                self.write("(");
+                self.expr_list(xs);
+                self.write(")");
+            }
+            Args::Table(t) => {
+                debug_assert!(matches!(t.kind, ExprKind::Table(_)));
+                self.expr_ctx(t, 0);
+            }
+            Args::Str(s) => {
+                let s = quote_str(s);
+                self.write(&s);
+            }
+        }
+    }
+
+    fn field(&mut self, f: &Field) {
+        self.node(f.span, |e| match &f.kind {
+            FieldKind::Pos(v) => e.expr_ctx(v, 0),
+            FieldKind::Named { name, value } => {
+                e.node(name.span, |me| me.write(&name.text));
+                e.write(" = ");
+                e.expr_ctx(value, 0);
+            }
+            FieldKind::Computed { key, value } => {
+                e.write("[");
+                e.expr_ctx(key, 0);
+                e.write("] = ");
+                e.expr_ctx(value, 0);
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 叶子节点格式化
+// ---------------------------------------------------------------------------
+
+fn own_prec(e: &Expr) -> u8 {
+    match &e.kind {
+        ExprKind::Bin { op, .. } => op.prec(),
+        ExprKind::Un { .. } => UNARY_PREC,
+        _ => u8::MAX,
+    }
+}
+
+fn number_to_lua(n: &Number) -> String {
+    match n {
+        Number::Int(v) => v.to_string(),
+        Number::Raw(s) => s.clone(),
+        Number::Float(f) => {
+            if f.is_nan() {
+                // Lua 没有 NaN 字面量
+                "(0/0)".to_string()
+            } else if f.is_infinite() {
+                if *f > 0.0 {
+                    "(1/0)".to_string()
+                } else {
+                    "(-1/0)".to_string()
+                }
+            } else if f.fract() == 0.0 && f.abs() < 1e16 {
+                // 保留 `.0`，否则 `1.0` 会变成整数字面量
+                format!("{:.1}", f)
+            } else {
+                format!("{:?}", f)
+            }
+        }
+    }
+}
+
+fn quote_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            // 控制字符统一走三位十进制转义，且**固定三位**，
+            // 这样 `"\0" .. "1"` 不会变成 `\01`
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\{:03}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn is_dot_key(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return false;
+    }
+    !matches!(
+        s,
+        "and"
+            | "break"
+            | "do"
+            | "else"
+            | "elseif"
+            | "end"
+            | "false"
+            | "for"
+            | "function"
+            | "goto"
+            | "if"
+            | "in"
+            | "local"
+            | "nil"
+            | "not"
+            | "or"
+            | "repeat"
+            | "return"
+            | "then"
+            | "true"
+            | "until"
+            | "while"
+    )
+}
