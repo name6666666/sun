@@ -538,13 +538,11 @@ fn error_carries_file_path() {
     assert!(e2.render(src).starts_with("1:"), "{}", e2.render(src));
 }
 
-/// 运行期取出「当前 chunk 在 `_sun` 里的条目」：键和注入代码一样从 `debug` 推。
+/// 运行期取出「当前 chunk 在 `_sun` 里的条目」：键就是 `debug.getinfo` 的 source 原文。
 ///
-/// `luajit -e` 的 source 是 `=(command line)`，所以这里不能写死路径。
+/// 不剥 `@`、不改写——这正是要保证的性质：拿到 source 直接下标就能命中。
 fn sun_entry() -> &'static str {
-    r#"local _key = debug.getinfo(1, "S").source
-if _key:sub(1, 1) == "@" then _key = _key:sub(2) end
-local _e = assert(_sun[_key], "_sun 里没有当前文件")"#
+    r#"local _e = assert(_sun[debug.getinfo(1, "S").source], "_sun 里没有当前文件")"#
 }
 
 #[test]
@@ -558,12 +556,13 @@ fn injects_transform_line() {
     assert!(out.code.contains("_G._sun[file] = {"), "{}", out.code);
     assert!(out.code.contains("path = \"a.sun\""), "{}", out.code);
     assert!(out.code.contains("transformLine = transformLine"), "{}", out.code);
-    // 键来自 debug 库
+    // 键直接取 source，不做任何改写（剥 `@` 会让 `_sun[info.source]` 查不到）
     assert!(
-        out.code.contains(r#"debug.getinfo(1, "S").source"#),
+        out.code.contains(r#"local file = info and info.source"#),
         "{}",
         out.code
     );
+    assert!(!out.code.contains("file:sub"), "{}", out.code);
 
     // 注入把代码顶下去了，映射表也同步下移：查到的是 Sun 里 12345 的区间
     let (line, col) = lua_pos(&out.code, "12345");
@@ -593,19 +592,25 @@ fn injects_transform_line() {
     }
 }
 
-/// 同一个 Lua 状态里编译产物不止一个：`_sun` 只建一次，各文件按自己的路径插进去。
+/// 同一个 Lua 状态里编译产物不止一个：`_sun` 只建一次，各文件按自己的 source 插进去。
 #[test]
 fn sun_table_keeps_every_file() {
     let dir = std::env::temp_dir().join(format!("sun-sun-table-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let a = dir.join("a.lua");
     let b = dir.join("b.lua");
-    std::fs::write(&a, emit("let x = 1;\n", "a.sun").unwrap().code).unwrap();
-    std::fs::write(&b, emit("let y = 2;\n", "b.sun").unwrap().code).unwrap();
+    // 每个文件里留一个函数：它自己向 debug 要 source，再拿 source 下标查 `_sun`
+    let probe = |name: &str| {
+        format!(
+            r#"{name} = function() {{ return _sun[debug.getinfo(1, "S").source].path; }};"#
+        )
+    };
+    std::fs::write(&a, emit(&probe("who_a"), "a.sun").unwrap().code).unwrap();
+    std::fs::write(&b, emit(&probe("who_b"), "b.sun").unwrap().code).unwrap();
 
     let prog = format!(
         "dofile({a:?})\ndofile({b:?})\n\
-         print(_sun[{a:?}].path, _sun[{b:?}].path)\n\
+         print(who_a(), who_b())\n\
          local n = 0\nfor _ in pairs(_sun) do n = n + 1 end\nprint(n)",
         a = a,
         b = b

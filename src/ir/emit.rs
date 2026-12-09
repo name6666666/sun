@@ -25,13 +25,14 @@ impl Output {
 
     /// 在生成的 Lua **顶部**注入全局表 `_G._sun` 的登记代码。
     ///
-    /// `_sun` 是「Lua 文件路径 → 条目」的全局表：条目里 `path` 是 Sun 源文件路径，
+    /// `_sun` 是「Lua 侧 source → 条目」的全局表：条目里 `path` 是 Sun 源文件路径，
     /// `transformLine(lua_line)` 返回这个 Lua 行对应的 Sun 行号（查不到返回 `nil`）。
     /// 运行时栈回溯（`debug.traceback` / `xpcall`）和 Lua 5.1/LuaJIT 的
     /// `debug.getinfo(2, 'l')` 都只给行号、拿不到列，所以这里只做行号翻译。
     ///
-    /// 键取自 `debug.getinfo(1, "S").source`（去掉 `@` 前缀），所以同一个 Lua 状态里
-    /// 装载多少个编译产物都不会互相覆盖；`_sun` 已存在就往里插，不存在才新建。
+    /// 键**原样用** `debug.getinfo(1, "S").source`（含 `@` 前缀，不剥不改），
+    /// 这样 `_sun[debug.getinfo(n, "S").source]` 一定命中；同一个 Lua 状态里
+    /// 装载多少个编译产物都不会互相覆盖，`_sun` 已存在就往里插，不存在才新建。
     ///
     /// `path` 为空表示不注入——内存里编译、只看代码时用。
     pub fn inject_position_map(mut self, src: &str, path: &str) -> Self {
@@ -52,14 +53,14 @@ impl Output {
     }
 }
 
-/// 生成注入到 Lua 的 `_sun` 登记代码（按 Lua 文件路径索引，值是 `path` + `transformLine`）。
+/// 生成注入到 Lua 的 `_sun` 登记代码（按 Lua 侧 source 索引，值是 `path` + `transformLine`）。
 ///
 /// `delta`：这些源码本身会占掉多少行（表里记录的行号要加上它，才是最终文件的行号）。
 fn position_helper(path: &str, rows: &[[u32; 8]], delta: u32) -> String {
     let mut s = String::new();
     s.push_str("-- sun: 运行时行号回溯表（编译器自动注入）\n");
-    s.push_str("-- 用法：local e = _sun[lua文件路径]；e.path 是 Sun 源文件，e.transformLine(lua行) 返回 Sun 行号（查不到 nil）\n");
-    s.push_str("-- 键取自 debug.getinfo(1, \"S\").source 去掉 `@` 前缀，同一个 Lua 状态里多个编译产物互不覆盖\n");
+    s.push_str("-- 用法：local e = _sun[debug.getinfo(n, \"S\").source]；e.path 是 Sun 源文件，e.transformLine(lua行) 返回 Sun 行号（查不到 nil）\n");
+    s.push_str("-- 键就是 source 原文（`@` 前缀保留），同一个 Lua 状态里多个编译产物互不覆盖\n");
     s.push_str("if _G._sun == nil then\n");
     s.push_str("    _G._sun = {}\n");
     s.push_str("end\n");
@@ -128,10 +129,8 @@ fn position_helper(path: &str, rows: &[[u32; 8]], delta: u32) -> String {
     local info = debug and debug.getinfo and debug.getinfo(1, "S")
     local file = info and info.source
     if file ~= nil then
-        -- `@` 表示「这个 chunk 来自文件」，去掉它才是路径；`=xxx` / `[string ...]` 原样当键
-        if file:sub(1, 1) == "@" then
-            file = file:sub(2)
-        end
+        -- 键是 source 原文（`@a.lua` / `=(command line)` / `[string "..."]` 都照抄），
+        -- 这样调用方拿 debug.getinfo 的 source 直接下标就能命中
 "#,
     );
     s.push_str(&format!(
