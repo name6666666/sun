@@ -151,7 +151,27 @@ pub enum Top {
     MethodCall{target: ExprNode, name: StringNode, args: Vec<ExprNode>},
     Try{try_body: BlockNode, catch: StringNode, by: Option<ExprNode>, catch_body: BlockNode},
     Throw{value: ExprNode, offset: Option<ExprNode>},
-    Import{path: Vec<StringNode>, r#as: Option<StringNode>, items: Option<Vec<(StringNode, Option<StringNode>)>>}
+    Import{path: Vec<StringNode>, r#as: Option<StringNode>, items: Option<Vec<(StringNode, Option<StringNode>)>>},
+    Class{decorators: Vec<ExprNode>, name: StringNode, extends: Option<ExprNode>, members: Vec<MemberNode>}
+}
+
+pub type MemberNode = Node<Member>;
+#[derive(Debug, Clone)]
+pub enum Member {
+    Method {
+        decorators: Vec<ExprNode>,
+        is_static: bool,
+        name: StringNode,
+        args: Vec<ArgNode>,
+        ret: Option<ExprNode>,
+        body: BlockNode
+    },
+    Attr {
+        is_static: bool,
+        var: StringNode,
+        r#type: Option<ExprNode>,
+        value: Option<ExprNode>
+    }
 }
 
 pub type Block = Vec<TopNode>;

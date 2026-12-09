@@ -8,7 +8,7 @@ match {
     "function", "return", "let", "break", "continue", "in", "do",
     "true", "false", "nil", "lenof", "for", "while", "if", "else",
     "until", "const", "defer", "try", "catch", "by", "class", "throw",
-    "import", "extends", "as",
+    "import", "extends", "as", "static",
     "+=", "-=", "*=", "/=", "//=", "..=", "%=", "&=", "|=", "^=", ">>=", "<<=", "//",
     "&&=", "||=", "**=", "@",
     "...", "..", ":", ",", ";", "==", "=", ".", "!=", "->",
@@ -279,9 +279,22 @@ _Top: Top = {
         },
         r#as,
         items
+    },
+    <decorators:("@"<Expr>)*> "class" <name:Ident> <extends:("extends" <Expr>)?> "{" <members:Member*> "}" => Top::Class{
+        decorators, name, extends, members
     }
 }
 Top = Node<_Top>;
+
+_Member: Member = {
+    <decorators:("@"<Expr>)*> <is_static:"static"?> <name:Ident> <args:ParenSeq<Arg>> <ret:("->" <Expr>)?> <body:Block> => Member::Method{
+        decorators, is_static: if let None = is_static {false} else {true}, name, args, ret, body
+    },
+    <is_static:"static"?> <var:Ident> <r#type:(":" <Expr>)?> <value:("=" <Expr>)?> => Member::Attr{
+        is_static: if let None = is_static {false} else {true}, var, r#type, value
+    } 
+}
+Member = Node<_Member>;
 
 _Start: Block = {
     <nodes:Top*> => nodes
