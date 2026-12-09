@@ -299,20 +299,9 @@ impl Lowerer {
                     ir::Stmt::ret(self.exprs(values)?, span)
                 } else {
                     let values = self.exprs(values)?;
-                    let mut fields = Vec::with_capacity(values.len() + 1);
-                    fields.push(ir::Field {
-                        kind: ir::FieldKind::Named {
-                            name: ir::Name::new("n", span),
-                            value: ir::Expr::int(values.len() as i64, span),
-                        },
-                        span,
-                    });
-                    for v in values {
-                        fields.push(ir::Field::pos(v));
-                    }
                     let flag = self.escape_flag(EscapeKind::Return, span);
                     return Ok(vec![
-                        set_flag(flag, ir::Expr::table(fields, span), span),
+                        set_flag(flag, packed_return(values, span), span),
                         ir::Stmt::ret(Vec::new(), span),
                     ]);
                 }
@@ -1191,6 +1180,78 @@ fn default_guard(name: ir::Name, value: ir::Expr, span: ir::Span) -> ir::Stmt {
 /// `标志 = 值`，一句赋值。
 fn set_flag(flag: ir::Name, value: ir::Expr, span: ir::Span) -> ir::Stmt {
     ir::Stmt::assign(vec![ir::Expr::name(flag.text, flag.span)], vec![value], span)
+}
+
+/// 把 `return` 的一串值打包成一张表（`n` 记个数，尾部 `nil` 不丢）。
+///
+/// 单个值能数清楚时直接写字面量 `{n = 2, v1, v2}`；但**最后一个值是调用或 `...`**
+/// 时它的展开是运行期才知道的（`return f()` 可能是 3 个值），字面量的 `n` 会算错、
+/// 出口处 `unpack(t, 1, t.n)` 就会把多值截成一个。这种时候走 `table.pack`：
+/// 它按实际个数记 `n`。5.1/LuaJIT 没有 `table.pack` 的场合用等价闭包顶上
+/// （和 `escape_tail` 里 `table.unpack or unpack` 是同一个思路）。
+fn packed_return(values: Vec<ir::Expr>, span: ir::Span) -> ir::Expr {
+    if values.last().map_or(false, is_multi_value) {
+        let pack = ir::Expr::bin(
+            ir::BinOp::Or,
+            ir::Expr::dot(ir::Expr::name("table", span), "pack", span),
+            ir::Expr::function(
+                ir::FuncBody {
+                    params: Vec::new(),
+                    vararg: true,
+                    body: ir::Block::new(
+                        vec![ir::Stmt::ret(vec![pack_fallback(span)], span)],
+                        span,
+                    ),
+                    span,
+                },
+                span,
+            ),
+            span,
+        );
+        return ir::Expr::call(pack, ir::Args::list(values), span);
+    }
+
+    let mut fields = Vec::with_capacity(values.len() + 1);
+    fields.push(ir::Field {
+        kind: ir::FieldKind::Named {
+            name: ir::Name::new("n", span),
+            value: ir::Expr::int(values.len() as i64, span),
+        },
+        span,
+    });
+    for v in values {
+        fields.push(ir::Field::pos(v));
+    }
+    ir::Expr::table(fields, span)
+}
+
+/// `{n = select("#", ...), ...}`——`table.pack` 的手写等价物。
+fn pack_fallback(span: ir::Span) -> ir::Expr {
+    ir::Expr::table(
+        vec![
+            ir::Field {
+                kind: ir::FieldKind::Named {
+                    name: ir::Name::new("n", span),
+                    value: ir::Expr::call(
+                        ir::Expr::name("select", span),
+                        ir::Args::list(vec![ir::Expr::string("#", span), ir::Expr::vararg(span)]),
+                        span,
+                    ),
+                },
+                span,
+            },
+            ir::Field::pos(ir::Expr::vararg(span)),
+        ],
+        span,
+    )
+}
+
+/// 这个表达式在「列表最后一位」时会不会展开成多个值（Lua 的规则：调用和 `...` 会）。
+fn is_multi_value(e: &ir::Expr) -> bool {
+    matches!(
+        e.kind,
+        ir::ExprKind::Call { .. } | ir::ExprKind::Method { .. } | ir::ExprKind::Vararg
+    )
 }
 
 /// `标志 = nil`，消除逃逸的痕迹（`return` 用不着，函数都要退出了）。

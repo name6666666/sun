@@ -550,15 +550,28 @@ fn injects_transform_line() {
     let src = "let x = 12345;\n";
     let out = emit(src, "a.sun").unwrap();
 
+    // 注入整段只有一行、不含注释：它是给机器的，不能占用户的行
+    let prelude = out.code.lines().next().unwrap();
+    assert!(!prelude.contains("--"), "{}", prelude);
+    assert!(
+        prelude.contains("if _G._sun==nil then _G._sun={} end")
+            && prelude.contains("transformLine")
+            && prelude.contains(r#"path="a.sun""#),
+        "{}",
+        prelude
+    );
+    // 用户代码严格从第 2 行开始
+    assert!(out.code.starts_with(&format!("{}\nlocal x", prelude)), "{}", out.code);
     // 全局表按需新建，条目里是 path + transformLine
-    assert!(out.code.starts_with("-- sun:"), "{}", out.code);
-    assert!(out.code.contains("if _G._sun == nil then"), "{}", out.code);
-    assert!(out.code.contains("_G._sun[file] = {"), "{}", out.code);
-    assert!(out.code.contains("path = \"a.sun\""), "{}", out.code);
-    assert!(out.code.contains("transformLine = transformLine"), "{}", out.code);
+    assert!(out.code.contains("if _G._sun==nil then"), "{}", out.code);
+    assert!(
+        out.code.contains(r#"_G._sun[file]={path="a.sun",transformLine=transformLine}"#),
+        "{}",
+        out.code
+    );
     // 键直接取 source，不做任何改写（剥 `@` 会让 `_sun[info.source]` 查不到）
     assert!(
-        out.code.contains(r#"local file = info and info.source"#),
+        out.code.contains(r#"local file=info and info.source"#),
         "{}",
         out.code
     );
@@ -587,7 +600,7 @@ fn injects_transform_line() {
             String::from_utf8_lossy(&r.stderr)
         );
         let stdout = String::from_utf8_lossy(&r.stdout).replace("\r\n", "\n");
-        // 第 1 行是注入的注释，不在映射范围里 → nil；再是 Sun 第 1 行；最后是路径
+        // 第 1 行是注入的登记代码，不在映射范围里 → nil；再是 Sun 第 1 行；最后是路径
         assert_eq!(stdout.trim(), "nil\n1\na.sun");
     }
 }
@@ -662,7 +675,7 @@ fn windows_path_is_escaped() {
     let src = "let x = 1;\n";
     let out = emit(src, r"src\main.sun").unwrap();
     assert!(
-        out.code.contains(r#"path = "src\\main.sun""#),
+        out.code.contains(r#"path="src\\main.sun""#),
         "{}",
         out.code
     );
@@ -908,6 +921,123 @@ print(g());
 "#;
     if let Some(stdout) = run(src) {
         assert_eq!(stdout, "fin\nnil\t2\tnil");
+    }
+}
+
+/// `return f()` / `return ...` 在 try 里也要原样带出全部值。
+///
+/// 个数是运行期才知道的（`f()` 展开几个值），字面量 `{n = 1, f()}` 会把多值截成一个，
+/// 所以最后一位是调用/`...` 时走 `table.pack`（5.1 用一个等价闭包顶上）。
+#[test]
+fn return_in_try_keeps_multi_values() {
+    let src = r#"
+function g() { return 1, 2, 3; }
+function f() {
+    try {
+        return g();
+    } catch e {
+        return 9;
+    }
+}
+print(f());
+function h(...) {
+    try {
+        return 0, ...;
+    } catch e {
+        return 9;
+    }
+}
+print(h(7, 8, 9));
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "1\t2\t3\n0\t7\t8\t9");
+    }
+    let out = lua(src);
+    assert!(out.contains("table.pack or function(...)"), "{}", out);
+}
+
+/// 三层嵌套 try 里的 `return` 要一层层穿出去，落在外层函数上。
+#[test]
+fn nested_tries_send_one_return_out() {
+    let src = r#"
+function f() {
+    try {
+        try {
+            try {
+                return "three";
+            } catch e {
+            }
+        } catch e {
+        }
+        print("mid");
+    } catch e {
+    }
+    print("end");
+}
+print(f());
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "three");
+    }
+}
+
+/// catch / finally 里的 `return` / `break` / `continue` 也归外层：catch 有 finally
+/// 时会被包进守卫闭包（为了兜住 C 自己抛的错），跳转同样得穿出去。
+#[test]
+fn jumps_in_catch_and_finally_act_on_the_outer_loop() {
+    let src = r#"
+function a() {
+    for i = 0 -> 4 {
+        try {
+            error("x");
+        } catch e {
+            if i == 1 { continue; }
+            if i == 3 { break; }
+            print("ca", i);
+        }
+    }
+    return "a-ok";
+}
+print(a());
+function b() {
+    for i = 0 -> 4 {
+        try {
+            error("x");
+        } catch e {
+            if i == 1 { continue; }
+            if i == 3 { break; }
+            print("cb", i);
+        } finally {
+            print("fin", i);
+        }
+    }
+    return "b-ok";
+}
+print(b());
+function c() {
+    for i = 0 -> 4 {
+        try {
+            error("x" .. i);
+        } catch e {
+            if i == 2 { return "ret" .. i; }
+            print("cc", i);
+        } finally {
+            print("finc", i);
+        }
+    }
+    return "c-ok";
+}
+print(c());
+"#;
+    if let Some(stdout) = run(src) {
+        // 没有 finally：continue 直接跳到循环末尾，break 直接跳出
+        // 有 finally：跳转先记标志，finally 照跑，收尾处再落实
+        assert_eq!(
+            stdout,
+            "ca\t0\nca\t2\na-ok\n\
+             cb\t0\nfin\t0\nfin\t1\ncb\t2\nfin\t2\nfin\t3\nb-ok\n\
+             cc\t0\nfinc\t0\ncc\t1\nfinc\t1\nfinc\t2\nret2"
+        );
     }
 }
 
