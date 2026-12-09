@@ -249,9 +249,10 @@ impl Emitter {
 
     /// 生成一条语句，返回它内容的结束位置（不含尾随换行）。
     fn stmt(&mut self, s: &Stmt, is_last: bool) -> (u32, u32) {
-        // Lua 只允许 return 是块的最后一条语句。Sun 里如果它写在中间
-        // （比如 `if` 之后还有语句），包一层 `do ... end` 就能合法化，语义不变。
-        if matches!(s.kind, StmtKind::Return(_)) && !is_last {
+        // Lua 只允许 return / break 是块的最后一条语句。Sun 里如果它写在中间
+        // （比如 `if` 之后还有语句，或者循环体末尾要补 `continue` 标签），
+        // 包一层 `do ... end` 就能合法化，语义不变（`break` 照样跳出外面那层循环）。
+        if matches!(s.kind, StmtKind::Return(_) | StmtKind::Break) && !is_last {
             self.write_indent();
             self.write("do\n");
             self.indent += 1;

@@ -2119,3 +2119,210 @@ fn enum_rejects_duplicate_names_and_overflow() {
     // 隐式加 1 溢出
     assert!(err("enum E { A = 9223372036854775807, B }").contains("64 位"));
 }
+
+// ---------------------------------------------------------------------------
+// 标签
+// ---------------------------------------------------------------------------
+
+/// 带标签的循环：`break L` 落在循环**后面**，`continue L` 落在循环体**末尾**，
+/// 两者都是 `goto`，所以从内层循环跳出去也不用一层层 `break`。
+#[test]
+fn labeled_loops_jump_to_their_own_labels() {
+    let src = r#"
+outer: for i = 0 -> 2 {
+    for j = 0 -> 2 {
+        if j == 1 { continue outer; }
+        print("a", i, j);
+    }
+}
+print("mid");
+L: while true {
+    try {
+        print("b");
+        break L;
+    } catch e { }
+    print("never");
+}
+print("end");
+"#;
+    let out = lua(src);
+    assert!(out.contains("goto __sun_internal_continue0"), "{}", out);
+    assert!(out.contains("::__sun_internal_continue0::"), "{}", out);
+    assert!(out.contains("goto __sun_internal_done2"), "{}", out);
+    // `break` 的落点在循环外面
+    assert!(out.contains("::__sun_internal_done2::\nprint(\"end\")"), "{}", out);
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "a\t0\t0\na\t1\t0\na\t2\t0\nmid\nb\nend");
+    }
+}
+
+/// 带标签的 `do` 块只提供 `break`：它没有「下一轮」，`continue` 过去等于跳过块尾。
+#[test]
+fn labeled_block_only_breaks() {
+    let src = r#"
+L: do {
+    print("in");
+    try {
+        break L;
+    } catch e { }
+    print("never");
+}
+print("after");
+"#;
+    let out = lua(src);
+    assert!(out.contains("::__sun_internal_done0::"), "{}", out);
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "in\nafter");
+    }
+    let msg = err("L: do { continue L; }");
+    assert!(msg.contains("只能 `break`"), "实际消息：{}", msg);
+}
+
+/// 不带标签的 `break` 仍然只认循环：中间的 `do` 块不算，直接跳出最内层循环。
+#[test]
+fn unlabeled_break_skips_do_blocks() {
+    let src = r#"
+let n = 0;
+while n < 3 {
+    n += 1;
+    L: do {
+        if n == 2 { break; }
+        print("n", n);
+    }
+    print("body", n);
+}
+"#;
+    let out = lua(src);
+    // 这层 `do` 块没有任何 `break L`，就不该生成落点标签
+    assert!(!out.contains("__sun_internal_done"), "{}", out);
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "n\t1\nbody\t1");
+    }
+}
+
+/// 标签要穿出 try 闭包：里层收尾只往外送一层，落点由外层派发；
+/// 标签在 try 体里则完全不用逃逸。
+#[test]
+fn labels_escape_try_closures() {
+    let src = r#"
+A: while true {
+    try {
+        try {
+            break A;
+        } catch e { print("inner"); }
+    } catch e2 { print("outer"); }
+    print("never2");
+}
+print("ok");
+M: for i = 0 -> 2 {
+    for j = 0 -> 2 {
+        try {
+            if j == 1 { continue M; }
+            print("m", i, j);
+        } catch e { }
+    }
+}
+print("end");
+try {
+    L: do {
+        print("in");
+        break L;
+        print("never");
+    }
+} catch e { }
+"#;
+    let out = lua(src);
+    // 两层 pcall 夹着同一个目标：里层 `if esc ~= 0 then return end`，外层才派发
+    assert!(out.contains("goto __sun_internal_done0"), "{}", out);
+    assert!(out.contains("goto __sun_internal_continue1"), "{}", out);
+    assert!(out.contains("__sun_internal_esc ~= 0"), "{}", out);
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "ok\nm\t0\t0\nm\t1\t0\nm\t2\t0\nend\nin");
+    }
+}
+
+/// 同名标签内层优先（和 Lua 的标签可见性一致），生成的名字各自带编号不会撞。
+#[test]
+fn labels_shadow_by_innermost() {
+    let src = r#"
+A: while true {
+    A: while true {
+        break A;
+    }
+    print("inner done");
+    break A;
+}
+print("shadow ok");
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "inner done\nshadow ok");
+    }
+}
+
+/// `repeat` 的 `continue` 落在 `until` 之前：条件会重新求值，不是直接退出。
+#[test]
+fn labeled_repeat_until_continues_to_condition() {
+    let src = r#"
+let n = 0;
+R: do {
+    n += 1;
+    if n == 2 { continue R; }
+    print("r", n);
+} until n >= 3;
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "r\t1\nr\t3");
+    }
+}
+
+/// 标签不跨函数：函数体里跳外层标签是编译错误（帧栈在函数边界清空）。
+#[test]
+fn labels_do_not_cross_functions() {
+    assert!(err("L: while true { function f() { break L; } }").contains("找不到标签"));
+    assert!(err("L: do { function f() { break L; } }").contains("找不到标签"));
+    assert!(err("L: do { function f() { break; } }").contains("只能出现在循环里"));
+    assert!(err("break nope;").contains("找不到标签"));
+    // 有带标签的 `do` 块时，裸 `break` 报错会提示写法
+    assert!(err("L: do { break; }").contains("`break L`"));
+}
+
+/// `repeat` 里的标签跳转（含穿出 try 闭包）：`continue` 回到 `until` 之前，
+/// `break` 落在整个 `repeat` 之后。
+#[test]
+fn labels_work_in_repeat_with_try() {
+    let src = r#"
+let n = 0;
+R: do {
+    n += 1;
+    try {
+        if n == 2 { continue R; }
+        if n == 4 { break R; }
+    } catch e { }
+    print("r", n);
+} until n >= 5;
+print("after", n);
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "r\t1\nr\t3\nafter\t4");
+    }
+}
+
+/// 循环体以 `break` 结尾、又用到了 `continue` 时，标签会排在 `break` 后面；
+/// Lua 5.1 要求 `break` 是块尾，所以打印时得把它包进 `do ... end`。
+#[test]
+fn break_before_a_label_is_wrapped() {
+    let src = r#"
+let i = 0;
+while i < 5 {
+    i += 1;
+    if i == 2 { continue; }
+    break;
+}
+print(i);
+"#;
+    let out = lua(src);
+    assert!(out.contains("do\n        break\n    end"), "{}", out);
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "1");
+    }
+}

@@ -11,12 +11,14 @@
 //! * **括号不在这里加**：IR 里没有 `Paren` 节点，printer 按 Lua 优先级表补。
 //!   Sun 的优先级和 Lua 不完全一样（`..` 在 Sun 里和 `+` 同级、`&&`/`||` 同级），
 //!   但因为 IR 保住了**树形**，printer 该加括号的地方自己会加，语义不会跑偏。
-//! * **`continue` 用 `goto` 展开**：循环体里出现过 `continue` 才在末尾补
-//!   `::{prefix}continueN::`，标签名带序号，不会和用户标识符撞。
+//! * **`continue` / 带标签的跳转用 `goto` 展开**：每层循环、每个带标签的 `do` 块都是
+//!   一个跳转目标，各有两个落点——`break` 落在构造**后面**，`continue` 落在循环体
+//!   **末尾**。落点标签按需生成（没人跳过来就不插），名字带编号不会和用户标识符撞。
 //! * **`try` 的受保护块进闭包**：`pcall`/`xpcall` 只吃函数，所以 `try { ... }`
 //!   的块被包成 `function() end`。闭包会把 `return` / `break` / `continue` 截住，
-//!   于是这三个跳转改成「置逃逸标志 + `return`」，由 try 语句后面的收尾代码落实
-//!   （标志是每个函数一份的局部变量，落实前清零）。
+//!   于是 `return` 改成「存表 + 置标志 + `return`」，`break` / `continue` 改成
+//!   「把**目标编号**塞进 `{prefix}esc` + `return`」，由 try 语句后面的收尾代码
+//!   按编号派发（标志是每个函数一份的局部变量，派发前清零）。
 //!   **catch 块不进闭包**：它内联在 `if not ok then ... end` 里，跳转和抛错都是
 //!   原生行为，和 JS 的 catch 块一致。
 
@@ -54,40 +56,58 @@ fn union(a: ir::Span, b: ir::Span) -> ir::Span {
 /// `try` 的块被 pcall 包成闭包以后，`return` / `break` / `continue` 都不能直接写
 /// （闭包会把它们截住），只能「置标志 + `return`」，由 try 语句后面的收尾代码接管。
 ///
-/// 这三个标志是**每个函数一份**的局部变量：逃逸一次就会中断控制流，所以同一个函数
+/// 这两个标志是**每个函数一份**的局部变量：逃逸一次就会中断控制流，所以同一个函数
 /// 里所有 try 共用一组合并没问题，嵌套函数各有一份（内层同名声明自然遮蔽外层）。
 #[derive(Clone, Default)]
 struct Escapes {
     /// 装返回值的表 `{n = 个数, v1, v2, ...}`
     ret: Option<ir::Name>,
-    /// 要跳出的循环（`break`）
-    brk: Option<ir::Name>,
-    /// 要跳到的 `continue` 落点
-    cont: Option<ir::Name>,
+    /// 跳转目标的编号（0 表示没有跳转）。
+    ///
+    /// `break` / `continue` 的目标可以有很多个（每层循环、每个带标签的块各一个），
+    /// 所以不能像 `ret` 那样一个布尔就够——这里存的是 [`Frame`] 分配的编号，
+    /// try 的收尾代码按编号 `goto` 到对应落点。
+    esc: Option<ir::Name>,
 }
 
-/// 一层 try 闭包的边界。用来判断 `break` / `continue` 的目标循环是在闭包里面
-/// （直接写就行）还是外面（得逃逸）。
-struct Boundary {
-    /// 建闭包时的循环深度
-    loop_depth: usize,
-    /// 建闭包时的 continue 栈深度
-    continue_depth: usize,
+/// 一层可以当跳转目标的构造：循环，或者带标签的 `do` 块。
+///
+/// Sun 的标签只服务于 `break` / `continue`，所以每层只需要两个落点：
+/// `break` 落在构造**后面**，`continue` 落在循环体**末尾**。两个标签都按需生成
+/// （没人跳过来就不插，生成代码保持干净）。
+struct Frame {
+    /// 是不是循环。`do` 块只能 `break`，不能 `continue`。
+    is_loop: bool,
+    /// Sun 里写的标签（只有循环可以没有）
+    name: Option<String>,
+    /// 建这层时的 try 闭包深度：跳到这里要穿过几层 `pcall` 闭包
+    boundary: usize,
+    /// `break` 的落点（构造之后）
+    done: ir::Name,
+    /// `continue` 的落点（循环体末尾）
+    cont: ir::Name,
+    /// `done` 在 `{prefix}esc` 里的编号
+    done_id: usize,
+    /// `cont` 在 `{prefix}esc` 里的编号
+    cont_id: usize,
+    /// 有没有人 `break` 到这儿（没有就不插标签）
+    done_used: bool,
+    /// 有没有人 `continue` 到这儿
+    cont_used: bool,
 }
 
-#[derive(Clone, Copy)]
-enum EscapeKind {
-    Return,
+/// `break` 与 `continue` 的差别只在这几处：报错文案、落点、能不能用在 `do` 块上。
+#[derive(Clone, Copy, PartialEq)]
+enum JumpKind {
     Break,
     Continue,
 }
 
-impl EscapeKind {
-    fn var(self) -> &'static str {
+impl JumpKind {
+    fn verb(self) -> &'static str {
         match self {
-            EscapeKind::Return => "ret",
-            EscapeKind::Break => "brk",
-            EscapeKind::Continue => "cont",
+            JumpKind::Break => "break",
+            JumpKind::Continue => "continue",
         }
     }
 }
@@ -101,18 +121,17 @@ pub struct Lowerer {
     /// 只登记声明过的局部变量（含形参、循环变量），查不到就是全局/未知，
     /// 赋值一律放行——`const` 检查只关心「看得见的那次声明」。
     scopes: Vec<HashMap<String, bool>>,
-    /// 循环嵌套深度（`break` 必须在循环里）
-    loop_depth: usize,
-    /// 每层循环的 `continue` 落点
-    continue_stack: Vec<ir::Name>,
-    /// 每层循环是否真的用到了 `continue`（没用到就不插标签）
-    continue_used: Vec<bool>,
-    /// `{prefix}continueN` 的计数器
-    label_counter: usize,
+    /// 当前能当跳转目标的构造栈（内层在末尾）
+    frames: Vec<Frame>,
+    /// [`Frame`] 的编号计数器（全文件唯一，跨函数也不复用）
+    frame_counter: usize,
+    /// 当前嵌在几层 try 闭包里（每次进 try 体 +1）。跳转目标的 `boundary`
+    /// 和它相等，说明目标就在本层、可以直接 `goto`；否则得靠 `esc` 逃出去。
+    boundary_depth: usize,
+    /// 本次 try 体里记下的跳转目标编号（收尾时按它生成派发链）
+    escaped: Vec<usize>,
     /// 当前函数是不是可变参数（`...` 是否可用）——三元表达式要靠它决定闭包形态
     vararg_ok: bool,
-    /// 当前所在的 try 闭包边界栈（空的表示就在本函数体里，没跨闭包）
-    boundaries: Vec<Boundary>,
     /// 逃逸标志栈：每个函数体一层
     escapes: Vec<Escapes>,
     /// `import ... -> a, b` 用的临时变量计数器（`…import1` …）
@@ -132,12 +151,11 @@ impl Lowerer {
         Lowerer {
             opts: *opts,
             scopes: Vec::new(),
-            loop_depth: 0,
-            continue_stack: Vec::new(),
-            continue_used: Vec::new(),
-            label_counter: 0,
+            frames: Vec::new(),
+            frame_counter: 0,
+            boundary_depth: 0,
+            escaped: Vec::new(),
             vararg_ok: false,
-            boundaries: Vec::new(),
             escapes: Vec::new(),
             import_counter: 0,
             class_counter: 0,
@@ -363,11 +381,11 @@ impl Lowerer {
             ast::Top::Return { values } => {
                 // 在 try 闭包里 `return` 只能退回闭包本身，所以改成「存表 + return」，
                 // 由 try 语句后面的收尾代码真正返回（多返回值靠表里的 `n` 记个数）。
-                if self.boundaries.is_empty() {
+                if self.boundary_depth == 0 {
                     ir::Stmt::ret(self.exprs(values)?, span)
                 } else {
                     let values = self.exprs(values)?;
-                    let flag = self.escape_flag(EscapeKind::Return, span);
+                    let flag = self.ret_flag(span);
                     return Ok(vec![
                         set_flag(flag, packed_return(values, span), span),
                         ir::Stmt::ret(Vec::new(), span),
@@ -375,39 +393,29 @@ impl Lowerer {
                 }
             }
 
-            ast::Top::Break => {
-                if self.loop_depth == 0 {
-                    return Err(Error::new("`break` 只能出现在循环里", span));
-                }
-                if self.escape_local(EscapeKind::Break) {
-                    ir::Stmt::brk(span)
-                } else {
-                    let flag = self.escape_flag(EscapeKind::Break, span);
-                    return Ok(vec![
-                        set_flag(flag, ir::Expr::boolean(true, span), span),
-                        ir::Stmt::ret(Vec::new(), span),
-                    ]);
-                }
+            // `break` / `continue` 都可能带标签：先找到目标构造，再决定怎么跳
+            ast::Top::Break(label) => {
+                let frame = self.resolve_jump(label.as_ref(), JumpKind::Break, span)?;
+                return Ok(self.jump(frame, JumpKind::Break, span));
             }
 
-            ast::Top::Continue => {
-                // 先取落点：既做「必须在循环里」的检查，也标记这层循环要用标签
-                let label = self.continue_label(span)?;
-                if self.escape_local(EscapeKind::Continue) {
-                    ir::Stmt::new(ir::StmtKind::Goto(label), span)
-                } else {
-                    let flag = self.escape_flag(EscapeKind::Continue, span);
-                    return Ok(vec![
-                        set_flag(flag, ir::Expr::boolean(true, span), span),
-                        ir::Stmt::ret(Vec::new(), span),
-                    ]);
-                }
+            ast::Top::Continue(label) => {
+                let frame = self.resolve_jump(label.as_ref(), JumpKind::Continue, span)?;
+                return Ok(self.jump(frame, JumpKind::Continue, span));
             }
 
-            ast::Top::Block(body) => {
+            ast::Top::Block { label, body } => {
                 // `do { ... }` 自己就是一层作用域
-                let inner = self.scoped_block(body, span, &[])?;
-                ir::Stmt::new(ir::StmtKind::Do(inner), span)
+                let Some(label) = label else {
+                    let inner = self.scoped_block(&body.node, span, &[])?;
+                    return Ok(vec![ir::Stmt::new(ir::StmtKind::Do(inner), span)]);
+                };
+                // 带标签的块：`break 标签` 落在块后面（`continue` 不行，见 `resolve_jump`）
+                let index = self.push_frame(Some(label), false, span);
+                let inner = self.scoped_block(&body.node, span, &[]);
+                let frame = self.pop_frame(index);
+                let stmt = ir::Stmt::new(ir::StmtKind::Do(inner?), span);
+                return Ok(with_done_label(vec![stmt], &frame, span));
             }
 
             ast::Top::If { chain, r#else } => {
@@ -426,27 +434,37 @@ impl Lowerer {
                 ir::Stmt::new(ir::StmtKind::If { arms, else_block }, span)
             }
 
-            ast::Top::While { cond, body } => {
+            ast::Top::While { label, cond, body } => {
                 let cond = self.expr(cond)?;
-                let body = self.loop_body(body, &[])?;
-                ir::Stmt::new(ir::StmtKind::While { cond, body }, span)
+                let (body, frame) = self.loop_body(label.as_ref(), body, &[])?;
+                let stmt = ir::Stmt::new(ir::StmtKind::While { cond, body }, span);
+                return Ok(with_done_label(vec![stmt], &frame, span));
             }
 
-            ast::Top::RepeatUntil { body, cond } => {
-                let body = self.loop_body(body, &[])?;
+            ast::Top::RepeatUntil { label, body, cond } => {
+                let (body, frame) = self.loop_body(label.as_ref(), body, &[])?;
                 let cond = self.expr(cond)?;
-                ir::Stmt::new(ir::StmtKind::Repeat { body, cond }, span)
+                let stmt = ir::Stmt::new(ir::StmtKind::Repeat { body, cond }, span);
+                return Ok(with_done_label(vec![stmt], &frame, span));
             }
 
-            ast::Top::ForIn { vars, values, body } => {
+            ast::Top::ForIn {
+                label,
+                vars,
+                values,
+                body,
+            } => {
                 let names: Vec<ir::Name> = vars.iter().map(|(n, _ty)| name_of(n)).collect();
                 let exprs = self.exprs(values)?;
                 // 循环变量遮蔽外层同名 `const`，自己可以赋值
-                let body = self.loop_body(body, &names)?;
-                ir::Stmt::new(ir::StmtKind::GenericFor { names, exprs, body }, span)
+                let (body, frame) = self.loop_body(label.as_ref(), body, &names)?;
+                let stmt =
+                    ir::Stmt::new(ir::StmtKind::GenericFor { names, exprs, body }, span);
+                return Ok(with_done_label(vec![stmt], &frame, span));
             }
 
             ast::Top::For {
+                label,
                 var,
                 start,
                 end,
@@ -460,8 +478,9 @@ impl Lowerer {
                     None => None,
                 };
                 let var = name_of(var);
-                let body = self.loop_body(body, std::slice::from_ref(&var))?;
-                ir::Stmt::new(
+                let (body, frame) =
+                    self.loop_body(label.as_ref(), body, std::slice::from_ref(&var))?;
+                let stmt = ir::Stmt::new(
                     ir::StmtKind::NumericFor {
                         var,
                         start,
@@ -470,7 +489,8 @@ impl Lowerer {
                         body,
                     },
                     span,
-                )
+                );
+                return Ok(with_done_label(vec![stmt], &frame, span));
             }
 
             ast::Top::Call { target, args } => {
@@ -959,15 +979,144 @@ impl Lowerer {
         })
     }
 
-    /// 取当前循环的 `continue` 落点，并标记「这层循环用到了 continue」。
-    fn continue_label(&mut self, span: ir::Span) -> Result<ir::Name, Error> {
-        match (self.continue_stack.last(), self.continue_used.last_mut()) {
-            (Some(label), Some(used)) => {
-                *used = true;
-                Ok(label.clone())
-            }
-            _ => Err(Error::new("`continue` 只能出现在循环里", span)),
+    // -----------------------------------------------------------------
+    // 跳转：break / continue
+    // -----------------------------------------------------------------
+
+    /// 找 `break` / `continue` 的目标构造。
+    ///
+    /// 不带标签就取**最内层循环**（`do` 块不算）；带标签就按名字找，内层优先
+    /// （和 Lua 的标签可见性一致：内层同名标签遮外层）。标签只能往前找外层——
+    /// 跳出函数体一定找不到，因为 [`Lowerer::function_block`] 会把栈清空。
+    fn resolve_jump(
+        &self,
+        label: Option<&ast::StringNode>,
+        kind: JumpKind,
+        span: ir::Span,
+    ) -> Result<usize, Error> {
+        let Some(label) = label else {
+            let target = self.frames.iter().rposition(|f| f.is_loop);
+            return target.ok_or_else(|| {
+                // 有带标签的 `do` 块在，就顺手提示一句（不然只说「不在循环里」很费解）
+                match self.frames.iter().rev().find(|f| f.name.is_some()) {
+                    Some(f) if kind == JumpKind::Break => Error::new(
+                        format!(
+                            "`break` 只能跳出循环；要跳出 `do` 块请写 `break {}`",
+                            f.name.as_deref().unwrap_or("")
+                        ),
+                        span,
+                    ),
+                    _ => Error::new(format!("`{}` 只能出现在循环里", kind.verb()), span),
+                }
+            });
+        };
+
+        match self
+            .frames
+            .iter()
+            .rposition(|f| f.name.as_deref() == Some(label.node.as_str()))
+        {
+            // `do` 块没有「下一轮」：它的末尾就是块尾，continue 过去会直接跳过
+            // 后面所有语句，和 break 没区别，不如直接报错让用户改成语义明确的 break
+            Some(i) if kind == JumpKind::Continue && !self.frames[i].is_loop => Err(Error::new(
+                format!(
+                    "标签 `{}` 标的是 `do` 块，只能 `break`，不能 `continue`（`continue` 要求目标能进入下一轮）",
+                    label.node
+                ),
+                sp(label.span),
+            )),
+            Some(i) => Ok(i),
+            None => Err(Error::new(
+                format!(
+                    "找不到标签 `{}`：`{}` 只能跳到外层同名标签上",
+                    label.node,
+                    kind.verb()
+                ),
+                sp(label.span),
+            )),
         }
+    }
+
+    /// 把 `break` / `continue` 落成真正的跳转。
+    ///
+    /// 目标就在本层（没隔着 `pcall` 闭包）时直接写 `break` / `goto`；
+    /// 中间隔着 try 闭包就只能「把编号塞进 `{prefix}esc` + `return`」，
+    /// 由那层 try 的收尾代码按编号跳过去（见 [`Self::escape_tail`]）。
+    fn jump(&mut self, frame: usize, kind: JumpKind, span: ir::Span) -> Vec<ir::Stmt> {
+        let boundary = self.frames[frame].boundary;
+        let local = boundary == self.boundary_depth;
+
+        // 最内层循环的 break 用原生写法：最短，而且不用生成落点标签
+        let innermost_loop = self.frames.iter().rposition(|f| f.is_loop);
+        if local && kind == JumpKind::Break && innermost_loop == Some(frame) {
+            return vec![ir::Stmt::brk(span)];
+        }
+
+        // 落点标签是按需生成的：先记下来，出了构造再决定插不插
+        let (id, label) = match kind {
+            JumpKind::Break => {
+                self.frames[frame].done_used = true;
+                (self.frames[frame].done_id, self.frames[frame].done.clone())
+            }
+            JumpKind::Continue => {
+                self.frames[frame].cont_used = true;
+                (
+                    self.frames[frame].cont_id,
+                    self.frames[frame].cont.clone(),
+                )
+            }
+        };
+
+        if local {
+            return vec![ir::Stmt::new(ir::StmtKind::Goto(label), span)];
+        }
+
+        let esc = self.esc_var(span);
+        self.escaped.push(id);
+        vec![
+            ir::Stmt::assign(
+                vec![ir::Expr::name(esc.text, esc.span)],
+                vec![ir::Expr::int(id as i64, span)],
+                span,
+            ),
+            ir::Stmt::ret(Vec::new(), span),
+        ]
+    }
+
+    /// 开一层可跳转的构造，返回它在栈里的下标（出构造时交给 [`Self::pop_frame`]）。
+    fn push_frame(
+        &mut self,
+        name: Option<&ast::StringNode>,
+        is_loop: bool,
+        span: ir::Span,
+    ) -> usize {
+        let id = self.frame_counter;
+        self.frame_counter += 1;
+        // 两个落点各占一个编号：`esc` 里存的就是它们，收尾处靠编号选 `goto` 目标。
+        // 编号从 1 开始——`{prefix}esc` 用 0 表示「没有跳转」，不能和落点重号。
+        let done_id = id * 2 + 1;
+        let cont_id = id * 2 + 2;
+        let done = self.internal(&format!("done{}", id), span);
+        let cont = self.internal(&format!("continue{}", id), span);
+
+        self.frames.push(Frame {
+            is_loop,
+            name: name.map(|n| n.node.clone()),
+            boundary: self.boundary_depth,
+            done,
+            cont,
+            done_id,
+            cont_id,
+            done_used: false,
+            cont_used: false,
+        });
+        self.frames.len() - 1
+    }
+
+    /// 收掉一层构造，把它的状态交回来（`done` / `cont` 用没用上由调用方决定）。
+    fn pop_frame(&mut self, index: usize) -> Frame {
+        debug_assert_eq!(index + 1, self.frames.len(), "跳转目标必须后进先出");
+        self.frames.pop().expect("栈非空（刚 push 过）")
     }
 
     // -----------------------------------------------------------------
@@ -1082,7 +1231,11 @@ impl Lowerer {
 
         // 1) 受保护的块
         let body_vararg = block_uses_vararg(try_body);
+        let mark = self.escaped.len();
         let body = self.in_try_closure(body_vararg, span, |me| me.block(try_body))?;
+        // 只收**体里**逃出去的目标：catch 是内联的，它自己的跳转本来就是原生的
+        //（真要穿出外层闭包，它自己就 `return` 走了，轮不到这里的收尾）
+        let ids: Vec<usize> = self.escaped[mark..].to_vec();
         let body_fn = closure_expr(body, body_vararg, sp(try_body.span));
 
         let mut args = vec![body_fn];
@@ -1113,7 +1266,7 @@ impl Lowerer {
         out.push(if_block(cond, catch_code, span));
 
         // 3) 收尾：把逃出去的 `return` / `break` / `continue` 落实
-        out.extend(self.escape_tail(span));
+        out.extend(self.escape_tail(span, &ids));
         Ok(out)
     }
 
@@ -1150,14 +1303,11 @@ impl Lowerer {
                 span,
             ));
         }
-        self.boundaries.push(Boundary {
-            loop_depth: self.loop_depth,
-            continue_depth: self.continue_stack.len(),
-        });
+        self.boundary_depth += 1;
         let outer = std::mem::replace(&mut self.vararg_ok, vararg);
         let result = f(self);
         self.vararg_ok = outer;
-        self.boundaries.pop();
+        self.boundary_depth -= 1;
         result
     }
 
@@ -1167,49 +1317,44 @@ impl Lowerer {
     }
 
     /// 取（必要时新建）当前函数的逃逸标志变量。
-    fn escape_flag(&mut self, kind: EscapeKind, span: ir::Span) -> ir::Name {
-        let text = format!("{}{}", self.prefix, kind.var());
+    fn ret_flag(&mut self, span: ir::Span) -> ir::Name {
+        let text = format!("{}ret", self.prefix);
         let esc = self
             .escapes
             .last_mut()
             .expect("逃逸标志必须在函数层里分配");
-        let slot = match kind {
-            EscapeKind::Return => &mut esc.ret,
-            EscapeKind::Break => &mut esc.brk,
-            EscapeKind::Continue => &mut esc.cont,
-        };
-        slot.get_or_insert_with(|| ir::Name::new(text, span)).clone()
+        esc.ret.get_or_insert_with(|| ir::Name::new(text, span)).clone()
     }
 
-    /// 这次跳转能不能就地写成 Lua 语句（目标在闭包里面），还是得靠标志逃逸。
-    fn escape_local(&self, kind: EscapeKind) -> bool {
-        match (self.boundaries.last(), kind) {
-            (None, _) => true,
-            (Some(_), EscapeKind::Return) => false,
-            (Some(b), EscapeKind::Break) => self.loop_depth > b.loop_depth,
-            (Some(b), EscapeKind::Continue) => self.continue_stack.len() > b.continue_depth,
-        }
+    /// 取（必要时新建）当前函数的「跳转编号」变量（见 [`Escapes::esc`]）。
+    fn esc_var(&mut self, span: ir::Span) -> ir::Name {
+        let text = format!("{}esc", self.prefix);
+        let esc = self
+            .escapes
+            .last_mut()
+            .expect("逃逸标志必须在函数层里分配");
+        esc.esc.get_or_insert_with(|| ir::Name::new(text, span)).clone()
     }
 
-    /// try 语句的收尾：把 `{prefix}ret` / `{prefix}brk` / `{prefix}cont` 变成真正的跳转。
+    /// try 语句的收尾：把 `{prefix}ret` / `{prefix}esc` 变成真正的跳转。
     ///
-    /// 如果此刻还在**另一层** try 闭包里，说明还得往外送一层，那就只写 `return`，
-    /// 由外面那层的收尾接着处理（逐层递归，最终落在目标所在的层上）。
-    fn escape_tail(&mut self, span: ir::Span) -> Vec<ir::Stmt> {
+    /// `ids` 是这个 try **体**里逃出去的跳转编号（见 [`Self::try_stmt`]）。
+    ///
+    /// 编号对不上任何「本层」的落点，说明目标还在更外层的闭包外面，于是只写
+    /// `return` 把这一层送出去，由外面那层的收尾接着处理（逐层递归，最终落在
+    /// 目标所在的层上）。
+    fn escape_tail(&mut self, span: ir::Span, ids: &[usize]) -> Vec<ir::Stmt> {
         let mut out = Vec::new();
-        let Some(esc) = self.escapes.last().cloned() else {
+        let Some(escapes) = self.escapes.last().cloned() else {
             return out;
         };
-        let inner = self
-            .boundaries
-            .last()
-            .map(|b| (b.loop_depth, b.continue_depth));
-
+        // 收尾代码此刻还在不在别的 try 闭包里（在的话「送出去」就是再 return 一层）
+        let inner = self.boundary_depth > 0;
         let plain_return = || ir::Block::new(vec![ir::Stmt::ret(Vec::new(), span)], span);
 
-        if let Some(flag) = esc.ret {
+        if let Some(flag) = escapes.ret {
             let cond = ir::Expr::name(flag.text.clone(), span);
-            let body = if inner.is_some() {
+            let body = if inner {
                 plain_return()
             } else {
                 // return (_G.table.unpack or _G.unpack)({prefix}ret, 1, {prefix}ret.n)
@@ -1231,54 +1376,82 @@ impl Lowerer {
             out.push(if_block(cond, body, span));
         }
 
-        if let Some(flag) = esc.brk {
-            // 不在循环里就别写 `break`（标志可能是同一个函数里别的 try 留下的）
-            if self.loop_depth > 0 {
-                let cond = ir::Expr::name(flag.text.clone(), span);
-                let local = match inner {
-                    None => true,
-                    Some((loop_depth, _)) => self.loop_depth > loop_depth,
-                };
-                let body = if local {
-                    // 落实之前先清零：标志是「每个函数一份」的，残留下来会让下一轮
-                    // 循环（或外层循环的下一次）刚进 try 就又被弹出去
-                    ir::Block::new(
-                        vec![clear_flag(&flag, span), ir::Stmt::brk(span)],
-                        span,
-                    )
-                } else {
-                    plain_return()
-                };
-                out.push(if_block(cond, body, span));
-            }
+        if ids.is_empty() {
+            return out;
         }
 
-        if let Some(flag) = esc.cont {
-            // 只有本层循环确实插了标签（用过 continue）才能 `goto` 过去
-            if self.continue_used.last() == Some(&true) {
-                if let Some(label) = self.continue_stack.last().cloned() {
-                    let local = match inner {
-                        None => true,
-                        Some((_, continue_depth)) => {
-                            self.continue_stack.len() > continue_depth
-                        }
-                    };
-                    let cond = ir::Expr::name(flag.text.clone(), span);
-                    let body = if local {
-                        ir::Block::new(
-                            vec![
-                                clear_flag(&flag, span),
-                                ir::Stmt::new(ir::StmtKind::Goto(label), span),
-                            ],
-                            span,
-                        )
-                    } else {
-                        plain_return()
-                    };
-                    out.push(if_block(cond, body, span));
+        // 编号 → 本层的落点。同一个编号可能出现多次（同一个 try 里跳了两次），去重。
+        let mut arms: Vec<(usize, ir::Name)> = Vec::new();
+        for &id in ids {
+            if arms.iter().any(|(i, _)| *i == id) {
+                continue;
+            }
+            for frame in &self.frames {
+                if frame.boundary != self.boundary_depth {
+                    continue;
+                }
+                if frame.done_id == id {
+                    arms.push((id, frame.done.clone()));
+                    break;
+                }
+                if frame.cont_id == id {
+                    arms.push((id, frame.cont.clone()));
+                    break;
                 }
             }
         }
+
+        let esc = self.esc_var(span);
+        let not_zero = ir::Expr::bin(
+            ir::BinOp::Ne,
+            ir::Expr::name(esc.text.clone(), span),
+            ir::Expr::int(0, span),
+            span,
+        );
+
+        if arms.is_empty() {
+            // 全都要穿到更外层去：送一层出去（本层没有可落的地方）
+            if inner {
+                out.push(if_block(not_zero, plain_return(), span));
+            }
+            return out;
+        }
+
+        let arms: Vec<ir::Arm> = arms
+            .into_iter()
+            .map(|(id, label)| ir::Arm {
+                cond: ir::Expr::bin(
+                    ir::BinOp::Eq,
+                    ir::Expr::name(esc.text.clone(), span),
+                    ir::Expr::int(id as i64, span),
+                    span,
+                ),
+                body: ir::Block::new(
+                    vec![
+                        // 落实之前先清零：变量是「每个函数一份」的，残留下来会让下一轮
+                        // 循环（或外层循环的下一次）刚进 try 就又被弹出去
+                        ir::Stmt::assign(
+                            vec![ir::Expr::name(esc.text.clone(), esc.span)],
+                            vec![ir::Expr::int(0, span)],
+                            span,
+                        ),
+                        ir::Stmt::new(ir::StmtKind::Goto(label), span),
+                    ],
+                    span,
+                ),
+                span,
+            })
+            .collect();
+
+        // 还有目标在更外层：派发链兜不住就送出去
+        let chain = ir::Stmt::new(
+            ir::StmtKind::If {
+                arms,
+                else_block: inner.then(plain_return),
+            },
+            span,
+        );
+        out.push(if_block(not_zero, ir::Block::new(vec![chain], span), span));
 
         out
     }
@@ -1399,49 +1572,51 @@ impl Lowerer {
 
     /// 函数体是 `break` / `continue` / `return` 的边界：里面的跳转不能落到外层
     /// 循环、也不能穿出这层函数（try 闭包同理，一并清空）。
+    ///
+    /// `escaped` 也要一起换掉：里面那些跳转编号属于这个函数自己的收尾，
+    /// 不能让外层的 try 误以为它们是从自己体内逃出来的。
     fn function_block(&mut self, body: &ast::BlockNode) -> Result<ir::Block, Error> {
-        let labels = std::mem::take(&mut self.continue_stack);
-        let used = std::mem::take(&mut self.continue_used);
-        let depth = std::mem::replace(&mut self.loop_depth, 0);
-        let boundaries = std::mem::take(&mut self.boundaries);
+        let frames = std::mem::take(&mut self.frames);
+        let boundary = std::mem::replace(&mut self.boundary_depth, 0);
+        let escaped = std::mem::take(&mut self.escaped);
 
         let result = self.block(body);
 
-        self.continue_stack = labels;
-        self.continue_used = used;
-        self.loop_depth = depth;
-        self.boundaries = boundaries;
+        self.frames = frames;
+        self.boundary_depth = boundary;
+        self.escaped = escaped;
 
         result
     }
 
-    /// 循环体：登记 continue 落点，最后按需补标签。
+    /// 循环体：开一层跳转目标，降级 body，最后按需补 `continue` 落点。
     ///
     /// `vars` 是这层循环引入的变量（`for i` / `for k, v in`），它们在新作用域里
     /// 登记成非 `const`，免得把外层的同名 `const` 误判进来。
-    fn loop_body(&mut self, body: &ast::BlockNode, vars: &[ir::Name]) -> Result<ir::Block, Error> {
-        let label = self.internal(&format!("continue{}", self.label_counter), ir::Span::DUMMY);
-        self.label_counter += 1;
-
-        self.continue_stack.push(label.clone());
-        self.continue_used.push(false);
-        self.loop_depth += 1;
+    ///
+    /// 返回体本身和这层的 [`Frame`]：`break` 的落点在循环**外面**，
+    /// 得由调用方在循环语句后面补（[`with_done_label`]）。
+    fn loop_body(
+        &mut self,
+        label: Option<&ast::StringNode>,
+        body: &ast::BlockNode,
+        vars: &[ir::Name],
+    ) -> Result<(ir::Block, Frame), Error> {
+        let index = self.push_frame(label, true, sp(body.span));
 
         let names: Vec<&str> = vars.iter().map(|n| n.text.as_str()).collect();
         let result = self.block_named(body, &names);
 
-        let used = self.continue_used.pop().unwrap_or(false);
-        self.continue_stack.pop();
-        self.loop_depth -= 1;
-
+        let frame = self.pop_frame(index);
         let mut block = result?;
-        if used {
+        if frame.cont_used {
             // 标签必须是块里最后一条语句，才能「跳到循环末尾」而不进入局部变量作用域
-            block
-                .stmts
-                .push(ir::Stmt::new(ir::StmtKind::Label(label), ir::Span::DUMMY));
+            block.stmts.push(ir::Stmt::new(
+                ir::StmtKind::Label(frame.cont.clone()),
+                ir::Span::DUMMY,
+            ));
         }
-        Ok(block)
+        Ok((block, frame))
     }
 
     // -----------------------------------------------------------------
@@ -1803,15 +1978,6 @@ fn is_multi_value(e: &ir::Expr) -> bool {
     )
 }
 
-/// `标志 = nil`，消除逃逸的痕迹（`return` 用不着，函数都要退出了）。
-fn clear_flag(flag: &ir::Name, span: ir::Span) -> ir::Stmt {
-    ir::Stmt::assign(
-        vec![ir::Expr::name(flag.text.clone(), flag.span)],
-        vec![ir::Expr::nil(span)],
-        span,
-    )
-}
-
 /// `if cond then body end`
 fn if_block(cond: ir::Expr, body: ir::Block, span: ir::Span) -> ir::Stmt {
     ir::Stmt::new(
@@ -1841,10 +2007,19 @@ fn closure_expr(body: ir::Block, vararg: bool, span: ir::Span) -> ir::Expr {
 /// 声明必须在最前面：try 生成的闭包要先把它们当上值捕获，后面赋值才写得进去。
 fn prepend_escape_locals(block: &mut ir::Block, esc: &Escapes) {
     let mut decls = Vec::new();
-    for name in [&esc.ret, &esc.brk, &esc.cont].into_iter().flatten() {
+    if let Some(name) = &esc.ret {
         decls.push(ir::Stmt::local(
             vec![ir::LocalName::plain(name.clone())],
             Vec::new(),
+            ir::Span::DUMMY,
+        ));
+    }
+    if let Some(name) = &esc.esc {
+        // 初值必须是 0：收尾处一律用 `esc ~= 0` 判断「有人逃出去了」，
+        // 声明成 nil 的话这个条件恒为真。
+        decls.push(ir::Stmt::local(
+            vec![ir::LocalName::plain(name.clone())],
+            vec![ir::Expr::int(0, ir::Span::DUMMY)],
             ir::Span::DUMMY,
         ));
     }
@@ -1852,6 +2027,24 @@ fn prepend_escape_locals(block: &mut ir::Block, esc: &Escapes) {
         decls.append(&mut block.stmts);
         block.stmts = decls;
     }
+}
+
+/// 循环 / 带标签的块之后补 `break` 的落点（有人跳过来才插）。
+///
+/// 放在构造**外面**：`::done::` 之后的语句就是 `break` 之后的下一句，
+/// 从构造里往外 `goto` 是合法的（只跳出作用域，不跳进去）。
+fn with_done_label(
+    mut stmts: Vec<ir::Stmt>,
+    frame: &Frame,
+    span: ir::Span,
+) -> Vec<ir::Stmt> {
+    if frame.done_used {
+        stmts.push(ir::Stmt::new(
+            ir::StmtKind::Label(frame.done.clone()),
+            span,
+        ));
+    }
+    stmts
 }
 
 /// 块里有没有用到 `...`（不进入嵌套函数的函数体）。
@@ -1879,16 +2072,18 @@ fn top_uses_vararg(top: &ast::TopNode) -> bool {
         }
         // `import` 只有标识符，碰不到 `...`
         ast::Top::Import { .. } => false,
-        ast::Top::Break | ast::Top::Continue => false,
-        ast::Top::Block(b) => b.iter().any(top_uses_vararg),
+        ast::Top::Break(_) | ast::Top::Continue(_) => false,
+        ast::Top::Block { body, .. } => block_uses_vararg(body),
         ast::Top::If { chain, r#else } => {
             chain
                 .iter()
                 .any(|(cond, body)| uses_vararg(cond) || block_uses_vararg(body))
                 || r#else.as_ref().map_or(false, block_uses_vararg)
         }
-        ast::Top::While { cond, body } => uses_vararg(cond) || block_uses_vararg(body),
-        ast::Top::RepeatUntil { body, cond } => block_uses_vararg(body) || uses_vararg(cond),
+        ast::Top::While { cond, body, .. } => uses_vararg(cond) || block_uses_vararg(body),
+        ast::Top::RepeatUntil { body, cond, .. } => {
+            block_uses_vararg(body) || uses_vararg(cond)
+        }
         ast::Top::ForIn { values, body, .. } => {
             values.iter().any(uses_vararg) || block_uses_vararg(body)
         }
