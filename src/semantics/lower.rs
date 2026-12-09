@@ -117,6 +117,9 @@ pub struct Lowerer {
     escapes: Vec<Escapes>,
     /// `import ... -> a, b` 用的临时变量计数器（`…import1` …）
     import_counter: usize,
+    /// `class` 用的计数器：每个类各拿一个号，派生类引父类的临时局部
+    /// （`{prefix}super1`、`{prefix}parent1`）不会互相覆盖
+    class_counter: usize,
     /// 内部标识符前缀（`__sun_internal_` 之类）。
     ///
     /// 由 [`crate::semantics::internal_prefix`] 在降级前按源码挑一个**源码里没出现过**
@@ -137,6 +140,7 @@ impl Lowerer {
             boundaries: Vec::new(),
             escapes: Vec::new(),
             import_counter: 0,
+            class_counter: 0,
             prefix,
         }
     }
@@ -246,6 +250,20 @@ impl Lowerer {
                     },
                     span,
                 )];
+                out.extend(self.decorators(decorators, name)?);
+                return Ok(out);
+            }
+
+            ast::Top::Class {
+                decorators,
+                name,
+                extends,
+                members,
+            } => {
+                // 类和函数声明一样是一次声明：遮蔽外层同名 `const`，自己不是常量
+                // （装饰器就会把它重新赋值一次）。
+                self.declare_all([(name.node.as_str(), false)]);
+                let mut out = self.class_stmt(span, name, extends.as_ref(), members)?;
                 out.extend(self.decorators(decorators, name)?);
                 return Ok(out);
             }
@@ -490,18 +508,296 @@ impl Lowerer {
         decorators: &[ast::ExprNode],
         name: &ast::StringNode,
     ) -> Result<Vec<ir::Stmt>, Error> {
+        let target = ir::Expr::name(name.node.clone(), sp(name.span));
+        self.decorators_on(target, decorators, sp(name.span))
+    }
+
+    /// 同 [`Self::decorators`]，但目标可以是任意左值——类成员的装饰器套在
+    /// `Class.m` 上（`Class.m = dec(Class.m)`），不是裸名字。
+    fn decorators_on(
+        &mut self,
+        target: ir::Expr,
+        decorators: &[ast::ExprNode],
+        span: ir::Span,
+    ) -> Result<Vec<ir::Stmt>, Error> {
         let mut out = Vec::with_capacity(decorators.len());
         for dec in decorators.iter().rev() {
             let dec_span = sp(dec.span);
             let func = self.expr(dec)?;
-            let target = ir::Expr::name(name.node.clone(), sp(name.span));
             let call = ir::Expr::call(func, ir::Args::list(vec![target.clone()]), dec_span);
             out.push(ir::Stmt::assign(
-                vec![target],
+                vec![target.clone()],
                 vec![call],
-                union(dec_span, sp(name.span)),
+                union(dec_span, span),
             ));
         }
+        Ok(out)
+    }
+
+    // -----------------------------------------------------------------
+    // class
+    // -----------------------------------------------------------------
+
+    /// `class Name [extends S] { ... }` —— 类就是一个普通 Lua 表 + 元表。
+    ///
+    /// `class Child extends Test { static a = 0; b = 2; static foo(x) {} }` 生成：
+    ///
+    /// ```lua
+    /// local Child
+    /// Child = {}
+    /// Child.__index = Child                 -- 实例找方法走这里
+    /// local _super1 = Test                  -- extends 只求值一次
+    /// _G.setmetatable(Child, _super1)       -- 静态成员沿父类继承（靠 Test.__index = Test）
+    /// local _parent1 = _super1._attrs       -- 父类的实例字段初始化器（可能没有）
+    /// Child._attrs = function(self)
+    ///     if _parent1 ~= nil then _parent1(self) end
+    ///     self.b = 2
+    /// end
+    /// Child.new = function(...)
+    ///     local self = _G.setmetatable({}, Child)
+    ///     Child._attrs(self)
+    ///     if self.init ~= nil then self:init(...) end
+    ///     return self
+    /// end
+    /// Child.a = 0
+    /// Child.foo = function(x) end           -- static：不补隐式 self
+    /// ```
+    ///
+    /// 几处刻意的选择：
+    ///
+    /// * `local Child` 与 `Child = {}` **分两句**。写成表格原样的
+    ///   `local Child = { new = function() ... Child ... end }` 时，字面量里那个
+    ///   `Child` 会绑到**外层**同名变量（Lua 的局部变量从声明语句**之后**才可见），
+    ///   `new` 里的 `Child` 就成 nil 了。先声明、再填内容，类体里所有函数捕获的
+    ///   都是这个局部。
+    /// * **实例方法补隐式 `self` 形参**：`init(a)` 落成 `function(self, a)`，正好
+    ///   对上 `self:init(a)`（即 `self.init(self, a)`）这套调用约定；`static` 不补。
+    /// * **实例字段放进 `_attrs`**：每个实例都重新求值，所以挂在构造路径上；派生类
+    ///   先调父类的 `_attrs`，字段的继承顺序才对（父类的先、自己的后）。
+    /// * **`new` 一定 `return self`**：`init` 的返回值丢掉（和 JS 的构造语义一致）；
+    ///   漏掉这一句构造出来就是 nil。
+    /// * 静态字段/方法按源码顺序赋值：静态初值因此能引用前面已定义的静态成员，
+    ///   也能沿元表取到父类的。
+    fn class_stmt(
+        &mut self,
+        span: ir::Span,
+        name: &ast::StringNode,
+        extends: Option<&ast::ExprNode>,
+        members: &[ast::MemberNode],
+    ) -> Result<Vec<ir::Stmt>, Error> {
+        let cls = name_of(name);
+        let cls_span = sp(name.span);
+        let class_ref = || ir::Expr::name(cls.text.clone(), cls_span);
+
+        let mut out = vec![
+            // 先把名字声明出来：下面所有函数体都要把它当 upvalue 捕获
+            ir::Stmt::local(vec![ir::LocalName::plain(cls.clone())], Vec::new(), span),
+            ir::Stmt::assign(
+                vec![class_ref()],
+                vec![ir::Expr::table(Vec::new(), span)],
+                span,
+            ),
+            // 实例索引回类表：`inst.foo` 才找得到方法；
+            // 同时它也是「子类沿父类找静态成员」能成立的那一环。
+            set_field(class_ref(), "__index", class_ref(), span),
+        ];
+
+        // 每个类一个号：`_superN` / `_parentN` 不会和别的类撞
+        let id = self.class_counter;
+        self.class_counter += 1;
+
+        // extends：只求值一次（元表和字段链都用这个局部，不能写两遍表达式）
+        let super_name = match extends {
+            None => None,
+            Some(e) => {
+                let sup = ir::Name::new(format!("{}super{}", self.prefix, id), sp(e.span));
+                let value = self.expr(e)?;
+                out.push(ir::Stmt::local(
+                    vec![ir::LocalName::plain(sup.clone())],
+                    vec![value],
+                    sp(e.span),
+                ));
+                let sup_ref = ir::Expr::name(sup.text.clone(), sp(e.span));
+                out.push(ir::Stmt::call(
+                    ir::Expr::call(
+                        global("setmetatable", span),
+                        ir::Args::list(vec![class_ref(), sup_ref]),
+                        span,
+                    ),
+                    span,
+                ));
+                Some(sup)
+            }
+        };
+
+        // 实例字段：父类的初始化器先跑，再按源码顺序跑自己的
+        let self_name = ir::Name::new("self", span);
+        let self_ref = || ir::Expr::name("self", span);
+        let attrs = self.internal("attrs", span);
+        let mut attrs_body = Vec::new();
+        if let Some(sup) = &super_name {
+            let parent = ir::Name::new(format!("{}parent{}", self.prefix, id), span);
+            out.push(ir::Stmt::local(
+                vec![ir::LocalName::plain(parent.clone())],
+                vec![ir::Expr::dot(
+                    ir::Expr::name(sup.text.clone(), sup.span),
+                    attrs.text.as_str(),
+                    span,
+                )],
+                span,
+            ));
+            let parent_ref = ir::Expr::name(parent.text.clone(), span);
+            // 父类可能不是 Sun 编译出来的（外部 Lua 类表），没有 `_attrs`
+            let cond = ir::Expr::bin(ir::BinOp::Ne, parent_ref.clone(), ir::Expr::nil(span), span);
+            let call = ir::Stmt::call(
+                ir::Expr::call(parent_ref, ir::Args::list(vec![self_ref()]), span),
+                span,
+            );
+            attrs_body.push(if_block(cond, ir::Block::new(vec![call], span), span));
+        }
+        for m in members {
+            let ast::Member::Attr {
+                is_static,
+                var,
+                value,
+                ..
+            } = &m.node
+            else {
+                continue;
+            };
+            if *is_static {
+                continue;
+            }
+            let value = match value {
+                None => ir::Expr::nil(span),
+                Some(v) => {
+                    if uses_vararg(v) {
+                        return Err(Error::new(
+                            format!(
+                                "实例字段 `{}` 的初始值在新实例创建时求值，那里没有可变参数 `...`",
+                                var.node
+                            ),
+                            sp(v.span),
+                        ));
+                    }
+                    self.expr(v)?
+                }
+            };
+            attrs_body.push(set_field(self_ref(), &var.node, value, sp(m.span)));
+        }
+        // 每个类都带一个 `_attrs`（空的也生成），`new` 里就能无条件地调
+        out.push(set_field(
+            class_ref(),
+            attrs.text.as_str(),
+            ir::Expr::function(
+                ir::FuncBody {
+                    params: vec![ir::Param::new(self_name.clone())],
+                    vararg: false,
+                    span,
+                    body: ir::Block::new(attrs_body, span),
+                },
+                span,
+            ),
+            span,
+        ));
+
+        // new：造实例 → 跑字段 → 有 init 就调 → 返回 self
+        let new_body = {
+            let mut stmts = vec![
+                ir::Stmt::local(
+                    vec![ir::LocalName::plain(self_name.clone())],
+                    vec![ir::Expr::call(
+                        global("setmetatable", span),
+                        ir::Args::list(vec![ir::Expr::table(Vec::new(), span), class_ref()]),
+                        span,
+                    )],
+                    span,
+                ),
+                ir::Stmt::call(
+                    ir::Expr::call(
+                        ir::Expr::dot(class_ref(), attrs.text.as_str(), span),
+                        ir::Args::list(vec![self_ref()]),
+                        span,
+                    ),
+                    span,
+                ),
+            ];
+            let cond = ir::Expr::bin(
+                ir::BinOp::Ne,
+                ir::Expr::dot(self_ref(), "init", span),
+                ir::Expr::nil(span),
+                span,
+            );
+            // `self:init(...)`：`...` 就是构造时收到的实参，原样交给 init
+            let init_call = ir::Stmt::call(
+                ir::Expr::method(
+                    self_ref(),
+                    ir::Name::new("init", span),
+                    ir::Args::list(vec![ir::Expr::vararg(span)]),
+                    span,
+                ),
+                span,
+            );
+            stmts.push(if_block(cond, ir::Block::new(vec![init_call], span), span));
+            stmts.push(ir::Stmt::ret(vec![self_ref()], span));
+            ir::FuncBody {
+                params: Vec::new(),
+                vararg: true,
+                span,
+                body: ir::Block::new(stmts, span),
+            }
+        };
+        out.push(set_field(
+            class_ref(),
+            "new",
+            ir::Expr::function(new_body, span),
+            span,
+        ));
+
+        // 成员按源码顺序落：静态字段的初值能看见前面已定义的成员
+        for m in members {
+            match &m.node {
+                ast::Member::Method {
+                    decorators,
+                    is_static,
+                    name: mname,
+                    args,
+                    body,
+                    ..
+                } => {
+                    check_member_name(mname)?;
+                    let implicit = if *is_static {
+                        None
+                    } else {
+                        Some(self_name.clone())
+                    };
+                    let fb = self.func_body_with(args, body, implicit)?;
+                    let target = ir::Expr::dot(class_ref(), mname.node.clone(), sp(mname.span));
+                    out.push(ir::Stmt::assign(
+                        vec![target.clone()],
+                        vec![ir::Expr::function(fb, sp(m.span))],
+                        sp(m.span),
+                    ));
+                    out.extend(self.decorators_on(target, decorators, sp(m.span))?);
+                }
+                ast::Member::Attr {
+                    is_static,
+                    var,
+                    value,
+                    ..
+                } => {
+                    if !*is_static {
+                        continue; // 实例字段已经在 `_attrs` 里了
+                    }
+                    check_member_name(var)?;
+                    if let Some(v) = value {
+                        let v = self.expr(v)?;
+                        out.push(set_field(class_ref(), &var.node, v, sp(m.span)));
+                    }
+                }
+            }
+        }
+
         Ok(out)
     }
 
@@ -911,7 +1207,24 @@ impl Lowerer {
         args: &[ast::ArgNode],
         body: &ast::BlockNode,
     ) -> Result<ir::FuncBody, Error> {
-        let mut params = Vec::with_capacity(args.len());
+        self.func_body_with(args, body, None)
+    }
+
+    /// 同 [`Self::func_body`]，但可以额外补一个**隐式形参**（类方法的 `self`）。
+    ///
+    /// 隐式形参永远排在最前：`init(a)` → `function(self, a)`，正好对上 Lua 的方法调用
+    /// 约定（`self:init(a)` 就是 `self.init(self, a)`）。用户在括号里再写一个同名
+    /// 形参会生成非法的 `function(self, self, ...)`，所以这里直接拦住。
+    fn func_body_with(
+        &mut self,
+        args: &[ast::ArgNode],
+        body: &ast::BlockNode,
+        implicit: Option<ir::Name>,
+    ) -> Result<ir::FuncBody, Error> {
+        let mut params = Vec::with_capacity(args.len() + 1);
+        if let Some(name) = &implicit {
+            params.push(ir::Param::new(name.clone()));
+        }
         let mut vararg = false;
         // 有默认值的形参：降级后要在函数体开头补 `if name == nil then name = 默认值 end`
         let mut defaults: Vec<(ir::Name, &ast::ExprNode, ir::Span)> = Vec::new();
@@ -924,6 +1237,18 @@ impl Lowerer {
                     default,
                     ..
                 } => {
+                    // 隐式 `self` 已经占了第一位，括号里再来一个就是两个同名形参
+                    if let Some(implicit) = &implicit {
+                        if name.node == implicit.text {
+                            return Err(Error::new(
+                                format!(
+                                    "实例方法自带隐式形参 `{}`，不能在括号里再写一遍（不需要它的方法加 `static`）",
+                                    implicit.text
+                                ),
+                                sp(arg.span),
+                            ));
+                        }
+                    }
                     // `?`（可选）与 `= 默认值` 互斥：
                     // 前者表示"调用方可以不传，函数里自己判断 nil"，
                     // 后者表示"不传就自动填这个值"，同时写出来语义冲突。
@@ -1243,6 +1568,27 @@ fn set_flag(flag: ir::Name, value: ir::Expr, span: ir::Span) -> ir::Stmt {
     ir::Stmt::assign(vec![ir::Expr::name(flag.text, flag.span)], vec![value], span)
 }
 
+/// `obj.field = value`（字段名是字符串，关键字会被 printer 写成 `obj["end"]`）。
+fn set_field(obj: ir::Expr, field: &str, value: ir::Expr, span: ir::Span) -> ir::Stmt {
+    ir::Stmt::assign(vec![ir::Expr::dot(obj, field, span)], vec![value], span)
+}
+
+/// 类成员不能占用的两个名字：`new`（编译器生成的构造入口）和 `__index`
+/// （类表到实例的索引链，占了它整个类的方法就都找不到了）。
+fn check_member_name(name: &ast::StringNode) -> Result<(), Error> {
+    match name.node.as_str() {
+        "new" => Err(Error::new(
+            "`new` 是编译器生成的构造入口，自定义初始化请写在 `init` 里",
+            sp(name.span),
+        )),
+        "__index" => Err(Error::new(
+            "`__index` 是类表到实例的索引链，不能当成员名（否则实例找不到方法）",
+            sp(name.span),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// 把 `return` 的一串值打包成一张表（`n` 记个数，尾部 `nil` 不丢）。
 ///
 /// 单个值能数清楚时直接写字面量 `{n = 2, v1, v2}`；但**最后一个值是调用或 `...`**
@@ -1427,6 +1773,27 @@ fn top_uses_vararg(top: &ast::TopNode) -> bool {
         } => {
             // 嵌套的 try 会自己再包一层闭包，但它也靠外层把 `...` 透传下来
             block_uses_vararg(try_body) || block_uses_vararg(catch_body)
+        }
+        // 类的方法体都是新函数，`...` 归它们自己。只有**就地求值**的部分要用外层的：
+        // `extends` 表达式、静态字段初值、成员装饰器。实例字段的初值会被挪进
+        // `_attrs(self)`（那里没有 `...`，降级时已经单独报错了）。
+        ast::Top::Class {
+            decorators,
+            extends,
+            members,
+            ..
+        } => {
+            extends.as_ref().map_or(false, uses_vararg)
+                || decorators.iter().any(uses_vararg)
+                || members.iter().any(|m| match &m.node {
+                    ast::Member::Attr {
+                        is_static: true,
+                        value: Some(v),
+                        ..
+                    } => uses_vararg(v),
+                    ast::Member::Method { decorators, .. } => decorators.iter().any(uses_vararg),
+                    _ => false,
+                })
         }
     }
 }

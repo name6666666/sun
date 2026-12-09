@@ -1776,3 +1776,244 @@ fn internal_prefix_avoids_user_identifiers() {
         assert_eq!(stdout, "1\t5");
     }
 }
+
+// ---------------------------------------------------------------------------
+// class
+// ---------------------------------------------------------------------------
+
+/// 类就落成「普通表 + 元表」：名字先声明、再赋表，`new` 造实例后一定返回 self。
+#[test]
+fn class_lowers_to_table_and_metatable() {
+    let out = lua(
+        r#"class Test { init(a) { self.a = a; } }
+class Child extends Test { static a = 0; b = 2; static foo(x) { return x; } }"#,
+    );
+
+    // 名字先声明、再填内容：把函数塞进表字面量时 `Child` 会绑到外层同名变量
+    assert!(out.contains("local Child\nChild = {}"), "{}", out);
+    assert!(out.contains("Child.__index = Child"), "{}", out);
+    // extends 只求值一次，元表和字段链共用这个局部
+    assert!(out.contains("local __sun_internal_super1 = Test"), "{}", out);
+    assert!(
+        out.contains("_G.setmetatable(Child, __sun_internal_super1)"),
+        "{}",
+        out
+    );
+    // 实例字段进 `_attrs`，静态字段落在类表上
+    assert!(out.contains("self.b = 2"), "{}", out);
+    assert!(out.contains("Child.a = 0"), "{}", out);
+    // 实例方法补隐式 self；static 方法不补
+    assert!(out.contains("Test.init = function(self, a)"), "{}", out);
+    assert!(out.contains("Child.foo = function(x)"), "{}", out);
+    assert!(out.contains("Child.new = function(...)"), "{}", out);
+    assert!(out.contains("return self"), "{}", out);
+}
+
+/// 用户给的例子原样跑：`init` 收到构造实参，静态字段/方法可用。
+#[test]
+fn class_matches_the_intended_structure_at_runtime() {
+    let src = r#"
+class Test {
+    init(a) {
+        self.a = a;
+    }
+}
+class Child extends Test {
+    static a = 0;
+    b = 2;
+    static foo(a) {
+        return a * 2;
+    }
+}
+let t = Test.new(1);
+print(t.a);
+let c = Child.new(5);
+print(c.a, c.b);
+print(Child.foo(3), Child.a, Test.a);
+"#;
+    if let Some(stdout) = run(src) {
+        // `Child.new` 没写 init，继承到 `Test.init`；`Test.a` 是静态字段（类表上）
+        assert_eq!(stdout, "1\n5\t2\n6\t0\tnil");
+    }
+}
+
+/// 实例字段沿继承链按「父先子后」初始化，`init` 可以显式调父类的。
+#[test]
+fn class_fields_and_init_inherit_in_order() {
+    let src = r#"
+class A {
+    x = 1;
+    init(v) { self.tag = "A"; self.v = v; }
+    who() { return "A:" .. self.tag; }
+}
+class B extends A {
+    y = 2;
+    init(v) { A.init(self, v); self.tag = "B"; }
+    who() { return "B:" .. self.tag; }
+}
+class C extends B {
+    z = 3;
+}
+let c = C.new(9);
+print(c.x, c.y, c.z, c.v, c.tag);
+print(c:who());
+"#;
+    if let Some(stdout) = run(src) {
+        // 字段顺序：A.x → B.y → C.z；init 解析到 B，B 里调了 A.init
+        assert_eq!(stdout, "1\t2\t3\t9\tB\nB:B");
+    }
+}
+
+/// 静态字段的初值能引用类自己，也能沿元表拿到父类的静态成员。
+#[test]
+fn class_static_fields_see_class_and_parent() {
+    let src = r#"
+class P {
+    static base = 10;
+    static doubled = P.base * 2;
+}
+class Q extends P {
+    static own = P.base + 1;
+    static inherited = Q.base;
+}
+print(P.base, P.doubled, Q.own, Q.inherited);
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "10\t20\t11\t10");
+    }
+}
+
+/// 没有 `init` 也能构造（`new` 里对 init 做了 nil 判断），而且照样返回实例。
+#[test]
+fn class_without_init_still_returns_instance() {
+    let src = r#"
+class NoInit {
+    b = 7;
+}
+let n = NoInit.new();
+print(n.b, n.init == nil, type(n));
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "7\ttrue\ttable");
+    }
+    let out = lua("class Empty {}");
+    assert!(out.contains("if self.init ~= nil then"), "{}", out);
+}
+
+/// 成员的构造实参原样交给 `init`（含 `...`）。
+#[test]
+fn class_init_receives_constructor_arguments() {
+    let src = r##"
+class V {
+    init(...) {
+        self.first = ...;
+        self.count = select("#", ...);
+    }
+}
+let v = V.new(1, 2, 3);
+print(v.first, v.count);
+"##;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "1\t3");
+    }
+}
+
+/// Sun 允许把 Lua 的关键字当成员名：方法/字段都退成方括号写法。
+#[test]
+fn class_keyword_members_use_brackets() {
+    let src = r#"
+class K {
+    static local = 2;
+    goto = 3;
+    end() { return "method-end"; }
+    repeat(a) { return "method-repeat:" .. a; }
+}
+let k = K.new();
+print(K["local"], k.goto, k:end(), k:repeat("x"));
+"#;
+    let out = lua(src);
+    assert!(out.contains(r#"K["local"] = 2"#), "{}", out);
+    assert!(out.contains(r#"K["end"] = function(self)"#), "{}", out);
+    assert!(out.contains(r#"self["goto"] = 3"#), "{}", out);
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "2\t3\tmethod-end\tmethod-repeat:x");
+    }
+}
+
+/// 装饰器：类套 `Class = dec(Class)`，成员套 `Class.m = dec(Class.m)`。
+#[test]
+fn class_and_member_decorators() {
+    let src = r#"
+function dec(cls) {
+    cls.decorated = true;
+    return cls;
+}
+function mdec(f) {
+    return function(self, a) { return "wrapped:" .. a; };
+}
+@dec class D {
+    @mdec greet(a) {
+        return a;
+    }
+}
+let d = D.new();
+print(d.decorated, D.decorated, d:greet("hi"));
+"#;
+    let out = lua(src);
+    assert!(out.contains("D = dec(D)"), "{}", out);
+    assert!(out.contains("D.greet = mdec(D.greet)"), "{}", out);
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "true\ttrue\twrapped:hi");
+    }
+}
+
+/// 三个保留名各有各的说法：`new` / `__index` / 显式 `self`。
+#[test]
+fn class_reserved_names_are_rejected() {
+    assert!(err("class X { new() {} }").contains("`new`"));
+    assert!(err("class X { static new = 1; }").contains("`new`"));
+    assert!(err("class X { __index() {} }").contains("`__index`"));
+    assert!(err("class X { init(self, a) {} }").contains("隐式形参"));
+    // 实例字段的初值在构造时求值，那里没有 `...`
+    assert!(err("function f(...) { class Y { b = ...; } }").contains("可变参数"));
+}
+
+/// 类可以在函数、`do` 块、`try` 体里：作用域跟块走，静态初值照样能用外层的 `...`。
+#[test]
+fn class_is_a_block_statement() {
+    let src = r#"
+function make(...) {
+    class Local {
+        static v = ...;
+        init(a) { self.a = a; }
+    }
+    return Local.new(7);
+}
+let o = make(42);
+print(o.a, o.v);
+function inTry(...) {
+    try {
+        class T {
+            static v = ...;
+        }
+        return T.v;
+    } catch e {
+        return "err";
+    }
+}
+print(inTry(5));
+do {
+    class Inner { init() { self.x = 1; } }
+    print(Inner.new().x);
+}
+print(Inner);
+"#;
+    let out = lua(src);
+    // try 体进了闭包，静态初值用的 `...` 要跟着透传
+    assert!(out.contains("_G.pcall(function(...)"), "{}", out);
+    assert!(out.contains("T.v = ..."), "{}", out);
+    if let Some(stdout) = run(src) {
+        // 块作用域：出了 `do` 就看不到 Inner
+        assert_eq!(stdout, "7\t42\n5\n1\nnil");
+    }
+}

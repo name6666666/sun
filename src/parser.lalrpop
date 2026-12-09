@@ -290,7 +290,7 @@ _Member: Member = {
     <decorators:("@"<Expr>)*> <is_static:"static"?> <name:Ident> <args:ParenSeq<Arg>> <ret:("->" <Expr>)?> <body:Block> => Member::Method{
         decorators, is_static: if let None = is_static {false} else {true}, name, args, ret, body
     },
-    <is_static:"static"?> <var:Ident> <r#type:(":" <Expr>)?> <value:("=" <Expr>)?> => Member::Attr{
+    <is_static:"static"?> <var:Ident> <r#type:(":" <Expr>)?> <value:("=" <Expr>)?> ";" => Member::Attr{
         is_static: if let None = is_static {false} else {true}, var, r#type, value
     } 
 }
