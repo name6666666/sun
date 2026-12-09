@@ -10,7 +10,7 @@ match {
     "until", "const", "defer", "try", "catch", "by", "class", "throw",
     "import", "extends", "as", "static", "enum",
     "+=", "-=", "*=", "/=", "//=", "..=", "%=", "&=", "|=", "^=", ">>=", "<<=", "//",
-    "&&=", "||=", "**=", "@",
+    "&&=", "||=", "**=", "@", "$",
     "...", "..", ":", ",", ";", "==", "=", ".", "!=", "->",
     "!", "~", "+", "-", "**", "*", "/", "%", ">=", "<=", "||", "&&", "|", "&",
     "^", ">>", "<<", "<", ">", "?",
@@ -250,9 +250,9 @@ _Top: Top = {
     },
     <targets:Seq<AssignTarget>> <op:AssignOp> <values:Seq<Expr>> ";" => Top::Assign{targets, op, values},
     "return" <Seq<Expr>> ";" => Top::Return{values: <>},
-    "break" <Ident?> ";" => Top::Break(<>),
-    "continue" <Ident?> ";" => Top::Continue(<>),
-    <label:(<Ident> ":")?> "do" <body:Block> <until:("until" <Expr> ";")?> => match until {
+    "break" <("$" <Ident>)?> ";" => Top::Break(<>),
+    "continue" <("$" <Ident>)?> ";" => Top::Continue(<>),
+    <label:("$" <Ident> ":")?> "do" <body:Block> <until:("until" <Expr> ";")?> => match until {
         None => Top::Block{label, body},
         Some(expr) => Top::RepeatUntil{label, body, cond: expr}
     },
@@ -264,9 +264,9 @@ _Top: Top = {
         },
         r#else
     },
-    <label:(<Ident> ":")?> "while" <cond:Expr> <body:Block> => Top::While{label, cond, body},
-    <label:(<Ident> ":")?> "for" <vars:Seq<(Ident (":" <OpExpr3>)?)>> "in" <values:Seq<Expr>> <body:Block> => Top::ForIn{label, vars, values, body},
-    <label:(<Ident> ":")?> "for" <var:Ident> "=" <start:Expr> "->" <end:Expr> <step:("by" <Expr>)?> <body:Block> => Top::For{
+    <label:("$" <Ident> ":")?> "while" <cond:Expr> <body:Block> => Top::While{label, cond, body},
+    <label:("$" <Ident> ":")?> "for" <vars:Seq<(Ident (":" <OpExpr3>)?)>> "in" <values:Seq<Expr>> <body:Block> => Top::ForIn{label, vars, values, body},
+    <label:("$" <Ident> ":")?> "for" <var:Ident> "=" <start:Expr> "->" <end:Expr> <step:("by" <Expr>)?> <body:Block> => Top::For{
         label, var, start, end, step, body
     },
     <target:Atom> <args:ParenSeq<Expr>> ";" => Top::Call{target, args},

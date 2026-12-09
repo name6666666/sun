@@ -1001,7 +1001,7 @@ impl Lowerer {
                 match self.frames.iter().rev().find(|f| f.name.is_some()) {
                     Some(f) if kind == JumpKind::Break => Error::new(
                         format!(
-                            "`break` 只能跳出循环；要跳出 `do` 块请写 `break {}`",
+                            "`break` 只能跳出循环；要跳出 `do` 块请写 `break ${}`",
                             f.name.as_deref().unwrap_or("")
                         ),
                         span,
@@ -1020,7 +1020,7 @@ impl Lowerer {
             // 后面所有语句，和 break 没区别，不如直接报错让用户改成语义明确的 break
             Some(i) if kind == JumpKind::Continue && !self.frames[i].is_loop => Err(Error::new(
                 format!(
-                    "标签 `{}` 标的是 `do` 块，只能 `break`，不能 `continue`（`continue` 要求目标能进入下一轮）",
+                    "标签 `${}` 标的是 `do` 块，只能 `break`，不能 `continue`（`continue` 要求目标能进入下一轮）",
                     label.node
                 ),
                 sp(label.span),
@@ -1028,7 +1028,7 @@ impl Lowerer {
             Some(i) => Ok(i),
             None => Err(Error::new(
                 format!(
-                    "找不到标签 `{}`：`{}` 只能跳到外层同名标签上",
+                    "找不到标签 `${}`：`{}` 只能跳到外层同名标签上",
                     label.node,
                     kind.verb()
                 ),
