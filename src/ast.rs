@@ -120,27 +120,31 @@ pub enum Top {
     Return {
         values: Vec<ExprNode>
     },
-    Break,
-    Continue,
-    Block(Block),
+    Break(Option<StringNode>),
+    Continue(Option<StringNode>),
+    Block{label: Option<StringNode>, body: BlockNode},
     If {
         chain: Vec<(ExprNode, BlockNode)>,
         r#else: Option<BlockNode>
     },
     While {
+        label: Option<StringNode>,
         cond: ExprNode,
         body: BlockNode
     },
     RepeatUntil {
+        label: Option<StringNode>,
         body: BlockNode,
         cond: ExprNode
     },
     ForIn {
+        label: Option<StringNode>,
         vars: Vec<(StringNode, Option<ExprNode>)>,
         values: Vec<ExprNode>,
         body: BlockNode
     },
     For {
+        label: Option<StringNode>,
         var: StringNode,
         start: ExprNode,
         end: ExprNode,
