@@ -1401,3 +1401,107 @@ try { error("x"); } catch c { c = c .. "!"; print(c); }"#,
     );
     assert!(out.contains("local c = __sun_err"), "{}", out);
 }
+
+// ---------------------------------------------------------------------------
+// throw
+// ---------------------------------------------------------------------------
+
+/// 一律走 `_G.error`：用户声明了同名局部 `error` 时也调得到真正的那个。
+#[test]
+fn throw_uses_global_error() {
+    let out = lua(r#"let error = 1; throw "x";"#);
+    assert!(out.contains("_G.error(\"x\")"), "{}", out);
+    // 没写偏移就不传第二个实参（默认 level 1，指向 throw 自己那行）
+    assert!(!out.contains("_G.error(\"x\","), "{}", out);
+}
+
+/// 偏移原样传下去，编译器不替用户加减栈层数。
+#[test]
+fn throw_offset_is_verbatim() {
+    let out = lua(r#"function f() { try { throw "x" -> 2; } catch e { } }"#);
+    assert!(out.contains("_G.error(\"x\", 2)"), "{}", out);
+    // 只有一层 try 也不会变成 3
+    assert!(!out.contains("_G.error(\"x\", 3)"), "{}", out);
+}
+
+#[test]
+fn throw_is_caught_and_control_continues() {
+    let src = r#"
+function f() {
+    try { throw "boom"; } catch e { print("caught"); }
+    print("after");
+}
+f();
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "caught\nafter");
+    }
+    // 抛出去的值不改写：非字符串原样交给 pcall 的第二个返回值。
+    // （数字故意不用——Lua 5.1/LuaJIT 的 `error` 会把数字当字符串，拼上位置；
+    //  5.2+ 才原样保留。这不是 throw 的职责，交给 Lua 版本去决定。）
+    let src = r#"
+let t = {k = 1};
+let ok, err = pcall(function() { throw t; });
+print(ok, err == t);
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "false\ttrue");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// import
+// ---------------------------------------------------------------------------
+
+/// 没写 `->` 时绑到路径最后一段。
+#[test]
+fn import_binds_last_path_segment() {
+    assert_eq!(lua("import a.b.c;"), "local c = require(\"a.b.c\")\n");
+    assert_eq!(lua("import utils;"), "local utils = require(\"utils\")\n");
+}
+
+#[test]
+fn import_as_renames() {
+    assert_eq!(lua("import a.b.c as m;"), "local m = require(\"a.b.c\")\n");
+}
+
+/// 带 `->`：模块只取一次，各项按字段名取出来。
+#[test]
+fn import_items_destructure() {
+    let out = lua("import a.b.c -> x, y as z;");
+    assert!(
+        out.contains("local __sun_import1 = require(\"a.b.c\")"),
+        "{}",
+        out
+    );
+    assert!(
+        out.contains("local x, z = __sun_import1.x, __sun_import1.y"),
+        "{}",
+        out
+    );
+    // 每个项都登记成了新变量：`let` 能遮蔽、也能再赋值
+    assert_eq!(
+        lua("import a.b.c -> x; x = 2;").lines().last().unwrap(),
+        "x = 2"
+    );
+}
+
+#[test]
+fn import_items_run() {
+    let src = r#"
+import a.b.c -> x, y as z;
+print(x, z);
+"#;
+    let out = emit(src, "").unwrap();
+    // 把 require 换成查表，别依赖真实文件
+    let prog = format!(
+        "local __mods = {{['a.b.c'] = {{x = 1, y = 2}}}}\n\
+         local require = function(n) return __mods[n] end\n{}\n",
+        out.code
+    );
+    if let Some(r) = luajit(&prog) {
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        let stdout = String::from_utf8_lossy(&r.stdout).replace("\r\n", "\n");
+        assert_eq!(stdout.trim(), "1\t2");
+    }
+}

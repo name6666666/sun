@@ -8,7 +8,7 @@ match {
     "function", "return", "let", "break", "continue", "in", "do",
     "true", "false", "nil", "lenof", "for", "while", "if", "else",
     "until", "const", "defer", "try", "catch", "by", "class", "throw",
-    "import", "extends",
+    "import", "extends", "as",
     "+=", "-=", "*=", "/=", "//=", "..=", "%=", "&=", "|=", "^=", ">>=", "<<=", "//",
     "&&=", "||=", "**=", "@",
     "...", "..", ":", ",", ";", "==", "=", ".", "!=", "->",
@@ -271,12 +271,13 @@ _Top: Top = {
         try_body, catch, by, catch_body
     },
     "throw" <value:Expr> <offset:("->" <Expr>)?> ";" => Top::Throw{value, offset},
-    "import" <first:Ident> <rest:("." <Ident>)*> <items:("->" Seq<Ident>)?> => Top::Import{
+    "import" <first:Ident> <rest:("." <Ident>)*> <r#as:("as" <Ident>)?> <items:("->" <Seq<(Ident ("as" <Ident>)?)>>)?> ";" => Top::Import{
         path: {
             let mut vec = vec![first];
             vec.extend(rest);
             vec
         },
+        r#as,
         items
     }
 }

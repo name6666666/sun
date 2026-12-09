@@ -106,6 +106,8 @@ pub struct Lowerer {
     boundaries: Vec<Boundary>,
     /// 逃逸标志栈：每个函数体一层
     escapes: Vec<Escapes>,
+    /// `import ... -> a, b` 用的临时变量计数器（`__sun_import1` …）
+    import_counter: usize,
 }
 
 impl Lowerer {
@@ -120,6 +122,7 @@ impl Lowerer {
             vararg_ok: false,
             boundaries: Vec::new(),
             escapes: Vec::new(),
+            import_counter: 0,
         }
     }
 
@@ -294,6 +297,23 @@ impl Lowerer {
                 self.assign(targets, &op.node, values, span)?
             }
 
+            ast::Top::Throw { value, offset } => {
+                // 一律走 `_G.error`：用户完全可以声明一个同名的局部 `error`
+                // （`let error = ...`），那样直接写 `error(v)` 就调错人了。
+                //
+                // 偏移**原样**传下去、不替用户加减层数：`error` 的 level 是运行时
+                // 栈层级，而编译器注入的 `pcall` 闭包是词法确定的、用户函数里抛出的
+                // 又可能是动态栈，这个账算不平（`-> k` 写多大由用户自己负责）。
+                // 不写偏移时 `error(v)` 的默认 level 1 天然指向 throw 自己那行，
+                // 反而是最准的。
+                let mut args = vec![self.expr(value)?];
+                if let Some(o) = offset {
+                    args.push(self.expr(o)?);
+                }
+                let error = ir::Expr::dot(ir::Expr::name("_G", span), "error", span);
+                ir::Stmt::call(ir::Expr::call(error, ir::Args::list(args), span), span)
+            }
+
             ast::Top::Return { values } => {
                 // 在 try 闭包里 `return` 只能退回闭包本身，所以改成「存表 + return」，
                 // 由 try 语句后面的收尾代码真正返回（多返回值靠表里的 `n` 记个数）。
@@ -417,6 +437,10 @@ impl Lowerer {
                 let obj = self.expr(target)?;
                 let args = ir::Args::Paren(self.exprs(args)?);
                 ir::Stmt::call(ir::Expr::method(obj, name_of(name), args, span), span)
+            }
+
+            ast::Top::Import { path, r#as, items } => {
+                return self.import_stmt(span, path, r#as.as_ref(), items.as_ref());
             }
 
             ast::Top::Try {
@@ -547,6 +571,88 @@ impl Lowerer {
     // -----------------------------------------------------------------
     // try / catch
     // -----------------------------------------------------------------
+
+    /// `import a.b.c [as m] [-> x, y as z]`
+    ///
+    /// 模块名就是路径各段用 `.` 连起来（`a.b.c` → `require("a.b.c")`），交给运行时
+    /// 的 `package.path` 决定落到哪个文件——Sun 不在编译期解析路径，和 Lua 的
+    /// `require` 保持同一套规则，编译目录镜像也就自然对得上。
+    ///
+    /// ```lua
+    /// import a.b.c;              -- local c = require("a.b.c")
+    /// import a.b.c as m;         -- local m = require("a.b.c")
+    /// import a.b.c -> x, y as z; -- local x, z = __sun_import1.x, __sun_import1.y
+    /// ```
+    ///
+    /// `->` 后面的每一项都是模块表的字段：第一个名字是字段名，`as` 后面是本地名
+    /// （没写 `as` 就同名）。用临时变量接住 `require` 的结果，避免每个字段都调一次
+    /// `require`（虽然 `package.loaded` 有缓存，但模块返回 `nil` 时行为会不一样）。
+    fn import_stmt(
+        &mut self,
+        span: ir::Span,
+        path: &[ast::StringNode],
+        alias: Option<&ast::StringNode>,
+        items: Option<&Vec<(ast::StringNode, Option<ast::StringNode>)>>,
+    ) -> Result<Vec<ir::Stmt>, Error> {
+        let module = path
+            .iter()
+            .map(|n| n.node.as_str())
+            .collect::<Vec<_>>()
+            .join(".");
+        let req = ir::Expr::call(
+            ir::Expr::name("require", span),
+            ir::Args::list(vec![ir::Expr::string(module, span)]),
+            span,
+        );
+
+        let Some(items) = items else {
+            // 没有 `->`：绑到路径最后一段（`as` 给了名字就用 `as` 的）
+            let bind = alias.unwrap_or_else(|| {
+                path.last()
+                    .expect("`import` 的路径至少有一段（语法保证）")
+            });
+            self.declare_all([(bind.node.as_str(), false)]);
+            return Ok(vec![ir::Stmt::local(
+                vec![ir::LocalName::plain(name_of(bind))],
+                vec![req],
+                span,
+            )]);
+        };
+
+        // 有 `->`：先把模块放进一个变量，再把各项一一取出来。
+        // 写了 `as m` 就直接用 `m` 当那个变量，不再多造临时名。
+        let holder = match alias {
+            Some(a) => {
+                self.declare_all([(a.node.as_str(), false)]);
+                name_of(a)
+            }
+            None => {
+                self.import_counter += 1;
+                ir::Name::new(format!("__sun_import{}", self.import_counter), span)
+            }
+        };
+
+        let mut out = vec![ir::Stmt::local(
+            vec![ir::LocalName::plain(holder.clone())],
+            vec![req],
+            span,
+        )];
+
+        let mut names = Vec::with_capacity(items.len());
+        let mut values = Vec::with_capacity(items.len());
+        for (field, as_name) in items {
+            let bind = as_name.as_ref().unwrap_or(field);
+            self.declare_all([(bind.node.as_str(), false)]);
+            names.push(ir::LocalName::plain(name_of(bind)));
+            values.push(ir::Expr::dot(
+                ir::Expr::name(holder.text.clone(), span),
+                field.node.as_str(),
+                span,
+            ));
+        }
+        out.push(ir::Stmt::local(names, values, span));
+        Ok(out)
+    }
 
     /// `try { B } catch e [by h] { C }`。
     ///
@@ -1253,6 +1359,12 @@ fn top_uses_vararg(top: &ast::TopNode) -> bool {
             targets.iter().any(target_uses_vararg) || values.iter().any(uses_vararg)
         }
         ast::Top::Return { values } => values.iter().any(uses_vararg),
+        // `throw ...;` 在 try 体里同样要透传 `...`
+        ast::Top::Throw { value, offset } => {
+            uses_vararg(value) || offset.as_ref().map_or(false, uses_vararg)
+        }
+        // `import` 只有标识符，碰不到 `...`
+        ast::Top::Import { .. } => false,
         ast::Top::Break | ast::Top::Continue => false,
         ast::Top::Block(b) => b.iter().any(top_uses_vararg),
         ast::Top::If { chain, r#else } => {
