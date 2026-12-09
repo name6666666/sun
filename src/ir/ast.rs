@@ -288,6 +288,11 @@ impl Expr {
         Expr::new(ExprKind::Vararg, span)
     }
 
+    /// `(expr)`——把多返回值截成一个（`f(g())` 会摊开，`f((g()))` 不会）。
+    pub fn paren(expr: Expr, span: Span) -> Self {
+        Expr::new(ExprKind::Paren(Box::new(expr)), span)
+    }
+
     pub fn bin(op: BinOp, lhs: Expr, rhs: Expr, span: Span) -> Self {
         Expr::new(
             ExprKind::Bin {
@@ -400,6 +405,11 @@ pub enum ExprKind {
     Table(Vec<Field>),
     /// `function(...) ... end`
     Function(Box<FuncBody>),
+    /// `(expr)`：语义上唯一的作用是把**多返回值截成一个**。
+    ///
+    /// Lua 里 `f(g())` 会把 `g` 的返回值全部摊成实参，`throw f()` 若直接写成
+    /// `error(f())`，`f` 的第二个返回值会被当成 `level`——所以这类实参要加括号。
+    Paren(Box<Expr>),
 }
 
 #[derive(Clone, Debug, PartialEq)]

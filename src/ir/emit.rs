@@ -589,6 +589,13 @@ impl Emitter {
                 self.write("function");
                 self.func_body(b);
             }
+
+            // 括号是用户/降级层显式要求的，原样输出（自己已经带了，不再套一层）
+            ExprKind::Paren(e) => {
+                self.write("(");
+                self.expr_ctx(e, 0);
+                self.write(")");
+            }
         }
     }
 
@@ -596,7 +603,7 @@ impl Emitter {
     /// 不是 `Name` / `Index` / `Call` / `Method` 的要加括号，否则 `a + b.c` 会拼错。
     fn prefix(&mut self, e: &Expr) {
         match &e.kind {
-            ExprKind::Name(_) | ExprKind::Index { .. } | ExprKind::Call { .. } | ExprKind::Method { .. } => {
+            ExprKind::Name(_) | ExprKind::Index { .. } | ExprKind::Call { .. } | ExprKind::Method { .. } | ExprKind::Paren(_) => {
                 self.expr_ctx(e, 0)
             }
             _ => {

@@ -1505,3 +1505,207 @@ print(x, z);
         assert_eq!(stdout.trim(), "1\t2");
     }
 }
+
+/// `throw` 只跳过本轮：被 catch 之后循环照常往下走。
+#[test]
+fn throw_in_loop_only_skips_that_iteration() {
+    let src = r#"
+for i = 0 -> 3 {
+    try {
+        if i == 1 { throw "mid"; }
+        print("ok", i);
+    } catch e {
+        print("caught", i);
+    }
+}
+print("done");
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "ok\t0\ncaught\t1\nok\t2\nok\t3\ndone");
+    }
+}
+
+/// catch 里再 `throw`：原样上冒，外层拿到的是内层抛出的那个值，不包装。
+#[test]
+fn throw_in_catch_propagates_unwrapped() {
+    let src = r#"
+function f() {
+    try {
+        try {
+            throw {msg = "inner"};
+        } catch e {
+            throw {msg = "outer", inner = e.msg};
+        }
+    } catch e2 {
+        print(e2.msg, e2.inner);
+    }
+}
+f();
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "outer\tinner");
+    }
+    // 内层抛的错只会被内层 catch 接一次，修改后再抛出去，外层直接收
+    let out = lua(
+        r#"try { try { throw "a"; } catch e { throw "b"; } } catch e2 { print(e2); }"#,
+    );
+    // 两层 try = 两个 pcall，不是三层
+    assert_eq!(out.matches("pcall(").count(), 2, "{}", out);
+}
+
+/// 偏移可以是运行期表达式，原样当 `error` 的第二个实参。
+#[test]
+fn throw_offset_may_be_an_expression() {
+    let out = lua(r#"function f(n) { try { throw "x" -> n; } catch e { } }"#);
+    assert!(out.contains("_G.error(\"x\", n)"), "{}", out);
+}
+
+/// 多返回值只取第一个：`f()` 直接当实参会把第二个值顶到 `level` 上。
+#[test]
+fn throw_truncates_multi_value() {
+    let out = lua("function g() { return 1, 2; } try { throw g(); } catch e { }");
+    assert!(out.contains("_G.error((g()))"), "{}", out);
+
+    let src = r#"
+function g() { return "first", 2, 3; }
+try { throw g(); } catch e { print(e); }
+"#;
+    if let Some(stdout) = run(src) {
+        // 位置前缀随 Lua 版本走，只认「抛出去的是第一个值」这件事
+        assert!(stdout.contains("first"), "{}", stdout);
+        assert!(!stdout.contains("second"), "{}", stdout);
+    }
+}
+
+/// `throw ...` 在 try 体里：闭包要可变参数，值也只取第一个。
+#[test]
+fn throw_vararg_passes_through_try() {
+    let src = r#"
+function f(...) {
+    try { throw ...; } catch e { print(e); }
+}
+f("v1", "v2");
+"#;
+    if let Some(stdout) = run(src) {
+        assert!(stdout.ends_with("v1"), "{}", stdout);
+    }
+    let out = lua(src);
+    assert!(out.contains("pcall(function(...)"), "{}", out);
+    assert!(out.contains("end, ...)"), "{}", out);
+    assert!(out.contains("_G.error((...))"), "{}", out);
+}
+
+/// 抛 `nil` 也能捕获：判断只看 `__sun_ok`，不看抛出的值。
+#[test]
+fn throw_nil_is_caught() {
+    let src = r#"
+try { throw nil; } catch e { print(e == nil); }
+print("after");
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "true\nafter");
+    }
+}
+
+/// `->` 里每一项都能用 `as` 改名。
+#[test]
+fn import_every_item_can_be_renamed() {
+    let out = lua("import a.b -> y as p, z as q;");
+    assert!(
+        out.contains("local p, q = __sun_import1.y, __sun_import1.z"),
+        "{}",
+        out
+    );
+}
+
+/// 每条 import 的临时变量各拿各的号，不会互相覆盖。
+#[test]
+fn import_temp_names_are_unique() {
+    let out = lua("import a -> x; import b -> y;");
+    assert!(
+        out.contains("local __sun_import1 = require(\"a\")"),
+        "{}",
+        out
+    );
+    assert!(
+        out.contains("local __sun_import2 = require(\"b\")"),
+        "{}",
+        out
+    );
+    assert!(out.contains("local x = __sun_import1.x"), "{}", out);
+    assert!(out.contains("local y = __sun_import2.y"), "{}", out);
+}
+
+/// 拿多个项时 `require` 只调一次（模块返回 `nil` 时多次调会重复执行）。
+#[test]
+fn import_calls_require_once() {
+    let src = r#"
+import a.b -> x, y as z;
+print(x, z);
+"#;
+    let out = emit(src, "").unwrap();
+    let prog = format!(
+        "local __calls = 0\n\
+         local require = function(n) __calls = __calls + 1; return {{x = 1, y = 2}} end\n\
+         {}\n\
+         print(__calls)\n",
+        out.code
+    );
+    if let Some(r) = luajit(&prog) {
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        let stdout = String::from_utf8_lossy(&r.stdout).replace("\r\n", "\n");
+        assert_eq!(stdout.trim().lines().last().unwrap(), "1");
+    }
+}
+
+/// import 引入的名字是当前块的新局部：外层同名 `const` 拦不住它，它也拦不住外层。
+#[test]
+fn import_name_shadows_outer_const() {
+    // 函数里的 `c` 是 import 带来的新局部，可以赋值
+    let out = lua_no_attrs("let const c = 1; function f() { import a.b.c; c = 2; }");
+    assert!(out.contains("local c = require(\"a.b.c\")"), "{}", out);
+    // 顶层 import 来的 `c` 同样是普通局部，赋值不该被 `const` 检查拦
+    let _ = lua_no_attrs("import a.b.c; c = 2;");
+}
+
+/// import 在函数体里就是该函数的局部变量，不会漏到外面。
+#[test]
+fn import_inside_function_is_local() {
+    let out = lua("function g() { import a.b.c; return c; }");
+    assert!(out.contains("local c = require(\"a.b.c\")"), "{}", out);
+    // 只有函数里那一处声明，顶层没有再冒一个出来
+    assert_eq!(
+        out.matches("local c = require").count(),
+        1,
+        "{}",
+        out
+    );
+}
+
+/// 不写偏移时 `error` 的默认 level 1 指向 throw 自己那行——位置能映射回 Sun。
+#[test]
+fn throw_position_maps_back_to_sun() {
+    // 只定义不调用：下面用 pcall 接住，不然错误直接终止整个脚本
+    let src = "function f() {\n    throw \"boom\";\n}\n";
+    let out = emit(src, "a.sun").unwrap();
+    let (line, _) = lua_pos(&out.code, "_G.error(\"boom\")");
+    let prog = format!(
+        "{}\n{}\nlocal ok, msg = pcall(f)\nprint(msg)\nprint(_e.path .. \":\" .. _e.transformLine({}))",
+        out.code,
+        sun_entry(),
+        line
+    );
+    if let Some(r) = luajit(&prog) {
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        let stdout = String::from_utf8_lossy(&r.stdout).replace("\r\n", "\n");
+        let lines: Vec<&str> = stdout.trim().lines().collect();
+        // 第一行是 Lua 自己加的「文件:行: 消息」，行号是生成后的 Lua 行
+        assert!(
+            lines[0].contains(&format!(":{}: boom", line)),
+            "位置没落在 throw 那行：{}",
+            lines[0]
+        );
+        // 第二行是翻回 Sun 的：`throw` 在 Sun 第 2 行
+        assert_eq!(lines[1], "a.sun:2");
+    }
+}

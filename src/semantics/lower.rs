@@ -306,7 +306,13 @@ impl Lowerer {
                 // 又可能是动态栈，这个账算不平（`-> k` 写多大由用户自己负责）。
                 // 不写偏移时 `error(v)` 的默认 level 1 天然指向 throw 自己那行，
                 // 反而是最准的。
-                let mut args = vec![self.expr(value)?];
+                // `throw` 只抛**一个**值。`f()` / `...` 直接当实参会摊成多个，
+                // 第二个就被 `error` 当成了 level——所以这类先加括号截断。
+                let mut value = self.expr(value)?;
+                if is_multi_value(&value) {
+                    value = ir::Expr::paren(value, span);
+                }
+                let mut args = vec![value];
                 if let Some(o) = offset {
                     args.push(self.expr(o)?);
                 }
