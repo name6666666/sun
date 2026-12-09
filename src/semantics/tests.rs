@@ -2175,7 +2175,9 @@ print("after");
         assert_eq!(stdout, "in\nafter");
     }
     let msg = err("$L: do { continue $L; }");
-    assert!(msg.contains("只能 `break`"), "实际消息：{}", msg);
+    // 提示里两边都带上 `$`，用户照着抄就能用
+    assert!(msg.contains("只能 `break $L`"), "实际消息：{}", msg);
+    assert!(msg.contains("不能 `continue $L`"), "实际消息：{}", msg);
 }
 
 /// 不带标签的 `break` 仍然只认循环：中间的 `do` 块不算，直接跳出最内层循环。
@@ -2281,7 +2283,10 @@ fn labels_do_not_cross_functions() {
     assert!(err("$L: while true { function f() { break $L; } }").contains("找不到标签"));
     assert!(err("$L: do { function f() { break $L; } }").contains("找不到标签"));
     assert!(err("$L: do { function f() { break; } }").contains("只能出现在循环里"));
-    assert!(err("break $nope;").contains("找不到标签"));
+    let msg = err("break $nope;");
+    assert!(msg.contains("找不到标签 `$nope`"), "实际消息：{}", msg);
+    // 顺带提示标签在哪儿写
+    assert!(msg.contains("`$nope:`"), "实际消息：{}", msg);
     // 有带标签的 `do` 块时，裸 `break` 报错会提示写法
     assert!(err("$L: do { break; }").contains("`break $L`"));
 }
