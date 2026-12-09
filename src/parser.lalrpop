@@ -24,10 +24,10 @@ match {
     /* 一大坨正则表达式由AI负责 */
     r#""([^"\\]|\\[\S\s])*""# => DOUBLE_STR,
     r#"'([^'\\]|\\[\S\s])*'"# => SINGLE_STR,
-    r"`([^`\\$]|\$(\\[\S\s]|[^{])|\\[\S\s])*\$\{"     => TMPL_BEGIN,
-    r"\}([^`\\$}]|\$(\\[\S\s]|[^{}])|\\[\S\s])*\$\{"  => TMPL_MIDDLE,
-    r"\}([^`\\$}]|\$(\\[\S\s]|[^{}])|\\[\S\s])*\$?`" => TMPL_END,
-    r"`([^`\\$]|\$(\\[\S\s]|[^{])|\\[\S\s])*\$?`"    => TMPL,
+    r"`([^`\\$]|\\[\S\s])*\$" => TMPL_BEGIN,
+    r"\$([^`\\$]|\\[\S\s])*\$" => TMPL_MIDDLE,
+    r"\$([^`\\$]|\\[\S\s])*`"  => TMPL_END,
+    r"`([^`\\$]|\\[\S\s])*`"   => TMPL,
     r"/\*([^*]|\*+[^*/])*\*+/" => {},
     /* 结束 */
     r"\s" => {},
@@ -184,35 +184,35 @@ _Atom: Expr = {
 Atom = Node<_Atom>;
 
 _Tmpl: String = {
-    TMPL => solve_tmpl(<>, TmplPart::Whole)
+    TMPL => solve_tmpl(<>)
 }
 Tmpl = Node<_Tmpl>;
 _TmplBegin: String = {
-    TMPL_BEGIN => solve_tmpl(<>, TmplPart::Begin)
+    TMPL_BEGIN => solve_tmpl(<>)
 }
 TmplBegin = Node<_TmplBegin>;
 _TmplMiddle: String = {
-    TMPL_MIDDLE => solve_tmpl(<>, TmplPart::Middle)
+    TMPL_MIDDLE => solve_tmpl(<>)
 }
 TmplMiddle = Node<_TmplMiddle>;
 _TmplEnd: String = {
-    TMPL_END => solve_tmpl(<>, TmplPart::End)
+    TMPL_END => solve_tmpl(<>)
 }
 TmplEnd = Node<_TmplEnd>;
 _RTmpl: String = {
-    TMPL => solve_r_tmpl(<>, TmplPart::Whole)
+    TMPL => solve_r_tmpl(<>)
 }
 RTmpl = Node<_RTmpl>;
 _RTmplBegin: String = {
-    TMPL_BEGIN => solve_r_tmpl(<>, TmplPart::Begin)
+    TMPL_BEGIN => solve_r_tmpl(<>)
 }
 RTmplBegin = Node<_RTmplBegin>;
 _RTmplMiddle: String = {
-    TMPL_MIDDLE => solve_r_tmpl(<>, TmplPart::Middle)
+    TMPL_MIDDLE => solve_r_tmpl(<>)
 }
 RTmplMiddle = Node<_RTmplMiddle>;
 _RTmplEnd: String = {
-    TMPL_END => solve_r_tmpl(<>, TmplPart::End)
+    TMPL_END => solve_r_tmpl(<>)
 }
 RTmplEnd = Node<_RTmplEnd>;
 

@@ -34,8 +34,8 @@ pub fn solve_r_str(s: &str, quote: char) -> Expr {
 
 /// 剥掉定界符。`prefix` 是前缀长度（`"` / `'` 是 1 字节），尾部引号固定 1 字节。
 ///
-/// 原始字符串的 `*` 是独立 token，不在这里的角色里；模板的 `` ` `` / `${` / `}`
-/// 由 [`TmplPart::bounds`] 管，所以短字符串传 `1` 永远是对的。
+/// 原始字符串的 `*` 是独立 token，不在内容里；模板的四种 token 也都是
+/// 「1 字节前缀 + 文本 + 1 字节后缀」（见 [`solve_tmpl`]），所以传 `1` 永远是对的。
 ///
 /// 用 `get` 而不是直接索引：词法器不会给出畸形 token，但这里没必要为它 panic。
 pub fn inner(s: &str, prefix: usize) -> &str {
@@ -43,113 +43,85 @@ pub fn inner(s: &str, prefix: usize) -> &str {
 }
 
 // ---------------------------------------------------------------------------
-// 模板字符串（`` `…` ``）
+// 模板字符串（`` `…` `` + `$…$` 插值）
 // ---------------------------------------------------------------------------
 
-/// 模板字符串的四种**片段**，与词法器的四个 token 一一对应。
+/// 模板一个文本段的**内容**：剥掉两端各一个定界符，再按转义规则解码。
 ///
-/// 模板被 `${ … }` 切成若干文本段，词法器没法把「文本」和「插值结束」分开，
-/// 于是把边界固定绑在 token 两端：
+/// 模板被 `$ … $` 切成若干文本段，词法器把每一段单独做成一个 token，定界符
+/// 绑在 token 两端。因为插值两边的引号都是 `$`，四种 token 的剥法**完全一样**
+/// （前后各 1 字节）：
 ///
-/// | 片段 | token | 形状 |
-/// |---|---|---|
-/// | [`Whole`](TmplPart::Whole) | `TMPL` | `` `…` `` |
-/// | [`Begin`](TmplPart::Begin) | `TMPL_BEGIN` | `` `…${ `` |
-/// | [`Middle`](TmplPart::Middle) | `TMPL_MIDDLE` | `}…${` |
-/// | [`End`](TmplPart::End) | `TMPL_END` | `}…`` ` `` |
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum TmplPart {
-    /// 整条没有插值：`` `text` ``
-    Whole,
-    /// 开头到第一个 `${`：`` `text${ ``
-    Begin,
-    /// 一个插值结束到下一个 `${`：`}text${`
-    Middle,
-    /// 最后一个插值结束到模板结尾：`}text`` ``
-    End,
-}
-
-impl TmplPart {
-    /// 片段两端定界符的字节数：`(前缀, 后缀)`。
-    ///
-    /// 前缀一律 1 字节（`` ` `` 或 `}`），后缀是 `` ` ``（1）或 `${`（2）。
-    /// 都是 ASCII，所以按字节切一定落在字符边界上。
-    pub const fn bounds(self) -> (usize, usize) {
-        match self {
-            TmplPart::Whole => (1, 1),
-            TmplPart::Begin => (1, 2),
-            TmplPart::Middle => (1, 2),
-            TmplPart::End => (1, 1),
-        }
-    }
-}
-
-/// 非原始模板片段的文本：剥掉两端的定界符，再按转义规则解码。
+/// | token | 形状 |
+/// |---|---|
+/// | `TMPL` | `` `text` `` |
+/// | `TMPL_BEGIN` | `` `text$ `` |
+/// | `TMPL_MIDDLE` | `$text$` |
+/// | `TMPL_END` | `$text`` ` `` |
 ///
-/// 转义集是短字符串那一套（`\n`、`\xXX`、`\u{…}`、`\ddd`、`\z`…），另加三个
+/// 为什么文本段 token 的前缀必须用 `$` 而不是 `}`：LALRPOP 的内置 lexer 只做
+/// **最长匹配**，而 `}` 在普通代码里到处都是（函数体、表、if 块）。以 `}` 开头
+/// 的 token 会把「代码里的 `}` + 其后任意文本 + 某个反引号」整段吃成一个 token，
+/// 于是文件里只要先出现过一个 `}`，后面的模板全部报错。`$` 不是 Sun 的 token，
+/// 正常代码里根本不出现——这些 token 只可能从模板内部被触发。
+///
+/// 转义集是短字符串那一套（`\n`、`\xXX`、`\u{…}`、`\ddd`、`\z`…），另加两个
 /// 模板专用的：
 ///
 /// * `` \` `` → `` ` ``：文本里的反引号（否则会提前结束模板）；
-/// * `\$` → `$`：文本里的 `${`，防止被当成插值；
-/// * `\}` → `}`：插值之后文本里的 `}`（词法器把它留给语法层配平，所以必须转义）。
+/// * `\$` → `$`：文本里的 `$`（否则会被当成插值边界）。
 ///
-/// 不识别的转义（`\q`）原样保留，和 [`solve_str`] 一致。
-pub fn solve_tmpl(s: &str, part: TmplPart) -> String {
-    unescape_tmpl(strip_tmpl(s, part))
+/// 文本里的 `}` 不用转义（它不再是定界符）；真写了 `\}` 会按未知转义原样保留。
+/// 不识别的转义（`\q`）也原样保留，和 [`solve_str`] 一致。
+pub fn solve_tmpl(s: &str) -> String {
+    unescape_tmpl(strip_tmpl(s))
 }
 
-/// 原始模板片段的文本：剥掉定界符，**不做普通转义**。
+/// 原始模板段的内容：剥掉定界符，**不做普通转义**。
 ///
-/// `\n` 就是反斜杠加 `n`（和 [`solve_r_str`] 一样）。但下面四个仍然要还原，
+/// `\n` 就是反斜杠加 `n`（和 [`solve_r_str`] 一样）。只有下面三个要还原，
 /// 因为它们参与词法分组，不还原的话文本里根本写不出这些字符：
 ///
-/// * `` \` `` → `` ` ``、`\$` → `$`、`\}` → `}`、`\\` → `\`。
-pub fn solve_r_tmpl(s: &str, part: TmplPart) -> String {
-    raw_tmpl(strip_tmpl(s, part))
+/// * `` \` `` → `` ` ``、`\$` → `$`、`\\` → `\`。
+pub fn solve_r_tmpl(s: &str) -> String {
+    raw_tmpl(strip_tmpl(s))
 }
 
 /// 同 [`solve_tmpl`]，但直接包成带 span 的 `StringNode`。
 ///
-/// span 会往内收：前缀吃掉 [`TmplPart::bounds`] 的前半，后缀吃掉后半，
-/// 让节点的位置正好落在**内容**上（报错/高亮不会框住反引号和 `${`）。
-///
-/// 语法侧现在用 `Node<T>` 包整个 token（span 含定界符），想要内容跨度就把它
-/// 换成本函数——所以留着，不当死代码。
+/// span 会往内收 1 字节，让节点的位置正好落在**内容**上（报错/高亮不会框住
+/// 反引号和 `$`）。语法侧现在用 `Node<T>` 包整个 token（span 含定界符），
+/// 想要内容跨度就换成本函数——所以留着，不当死代码。
 #[allow(dead_code)] // 语法侧目前用 Node<T> 包整 token，见上
-pub fn solve_tmpl_node(s: &str, part: TmplPart, span: (usize, usize)) -> StringNode {
-    let (pre, suf) = part.bounds();
+pub fn solve_tmpl_node(s: &str, span: (usize, usize)) -> StringNode {
     StringNode {
-        node: solve_tmpl(s, part),
-        span: (span.0 + pre, span.1.saturating_sub(suf)),
+        node: solve_tmpl(s),
+        span: (span.0 + 1, span.1.saturating_sub(1)),
     }
 }
 
 /// 同 [`solve_r_tmpl`]，带 span 的版本。
 #[allow(dead_code)] // 语法侧目前用 Node<T> 包整 token，见 [`solve_tmpl_node`]
-pub fn solve_r_tmpl_node(s: &str, part: TmplPart, span: (usize, usize)) -> StringNode {
-    let (pre, suf) = part.bounds();
+pub fn solve_r_tmpl_node(s: &str, span: (usize, usize)) -> StringNode {
     StringNode {
-        node: solve_r_tmpl(s, part),
-        span: (span.0 + pre, span.1.saturating_sub(suf)),
+        node: solve_r_tmpl(s),
+        span: (span.0 + 1, span.1.saturating_sub(1)),
     }
 }
 
-/// 剥掉模板片段两端的定界符，留下纯文本（还没解码）。
-fn strip_tmpl(s: &str, part: TmplPart) -> &str {
-    let (pre, suf) = part.bounds();
-    match s.len().checked_sub(suf) {
-        Some(end) if end >= pre => s.get(pre..end).unwrap_or(""),
-        // 词法器不会给出这种 token；真给了也当空文本，而不是 panic
-        _ => "",
-    }
+/// 剥掉模板段两端的定界符，留下纯文本（还没解码）。
+///
+/// 四种 token 都是「1 字节前缀 + 文本 + 1 字节后缀」，所以就是 [`inner`]。
+fn strip_tmpl(s: &str) -> &str {
+    inner(s, 1)
 }
 
-/// 模板文本的解码：短字符串的转义集 + `` \` ``、`\$`、`\}`。
+/// 模板文本的解码：短字符串的转义集 + `` \` ``、`\$`。
 fn unescape_tmpl(s: &str) -> String {
-    unescape_with(s, "`$}")
+    unescape_with(s, "`$")
 }
 
-/// 原始模板文本：只还原 `` \` ``、`\$`、`\}`、`\\`，其余原样。
+/// 原始模板文本：只还原 `` \` ``、`\$`、`\\`，其余原样。
 fn raw_tmpl(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -160,7 +132,7 @@ fn raw_tmpl(s: &str) -> String {
         }
         match chars.peek().copied() {
             // 定界符相关：必须还原，否则文本里写不出这些字符
-            Some(next) if matches!(next, '`' | '$' | '}' | '\\') => {
+            Some(next) if matches!(next, '`' | '$' | '\\') => {
                 chars.next();
                 out.push(next);
             }
@@ -403,63 +375,64 @@ mod tests {
     // 模板字符串
     // -----------------------------------------------------------------------
 
-    /// 四种片段的定界符都剥干净（前缀 1 字节；后缀是 `` ` `` 或 `${`）。
+    /// 四种 token 都是「1 字节前缀 + 文本 + 1 字节后缀」，剥法一致。
     #[test]
-    fn tmpl_parts_strip_their_boundaries() {
-        assert_eq!(solve_tmpl("`abc`", TmplPart::Whole), "abc");
-        assert_eq!(solve_tmpl("`abc${", TmplPart::Begin), "abc");
-        assert_eq!(solve_tmpl("}abc${", TmplPart::Middle), "abc");
-        assert_eq!(solve_tmpl("}abc`", TmplPart::End), "abc");
+    fn tmpl_segments_strip_one_byte_each_side() {
+        assert_eq!(solve_tmpl("`abc`"), "abc");
+        assert_eq!(solve_tmpl("`abc$"), "abc");
+        assert_eq!(solve_tmpl("$abc$"), "abc");
+        assert_eq!(solve_tmpl("$abc`"), "abc");
 
         // 空文本
-        assert_eq!(solve_tmpl("``", TmplPart::Whole), "");
-        assert_eq!(solve_tmpl("`${", TmplPart::Begin), "");
-        assert_eq!(solve_tmpl("}${", TmplPart::Middle), "");
-        assert_eq!(solve_tmpl("}`", TmplPart::End), "");
-
-        // 尾部落单的 `$`（正则里 `\$?` 那一支）属于内容
-        assert_eq!(solve_tmpl("`a$`", TmplPart::Whole), "a$");
-        assert_eq!(solve_tmpl("}a$`", TmplPart::End), "a$");
+        assert_eq!(solve_tmpl("``"), "");
+        assert_eq!(solve_tmpl("`$"), "");
+        assert_eq!(solve_tmpl("$$"), "");
+        assert_eq!(solve_tmpl("$`"), "");
     }
 
-    /// 非原始模板：短字符串的转义集照用，另认 `` \` ``、`\$`、`\}`。
+    /// 非原始模板：短字符串的转义集照用，另认 `` \` ``、`\$`；`}` 不再是定界符。
     #[test]
     fn tmpl_unescapes_lua_set_and_delimiters() {
-        assert_eq!(solve_tmpl(r"`a\nb${", TmplPart::Begin), "a\nb");
-        assert_eq!(solve_tmpl(r"`\65\x41${", TmplPart::Begin), "AA");
-        assert_eq!(solve_tmpl(r"`\u{4F60}${", TmplPart::Begin), "你");
-        // 模板专用三个
-        assert_eq!(solve_tmpl(r"`a\`b${", TmplPart::Begin), "a`b");
-        assert_eq!(solve_tmpl(r"`\${x}`", TmplPart::Whole), "${x}");
-        assert_eq!(solve_tmpl(r"}a\}b${", TmplPart::Middle), "a}b");
+        assert_eq!(solve_tmpl(r"`a\nb$"), "a\nb");
+        assert_eq!(solve_tmpl(r"`\65\x41$"), "AA");
+        assert_eq!(solve_tmpl(r"`\u{4F60}$"), "你");
+        // 模板专用两个
+        assert_eq!(solve_tmpl(r"`a\`b$"), "a`b");
+        // `\$` 是文本里的 `$`，`${…}` 这种写法现在只是文本
+        assert_eq!(solve_tmpl(r"`\${x}`"), "${x}");
+        // `}` 随便写，不用转义
+        assert_eq!(solve_tmpl("`a}b$"), "a}b");
+        // 但 `\}` 已经不在转义集里了，按未知转义原样保留
+        assert_eq!(solve_tmpl(r"`a\}b$"), r"a\}b");
         // `\\` 先配对，后面的 `n` 不会被当转义
-        assert_eq!(solve_tmpl(r"`a\\nb${", TmplPart::Begin), r"a\nb");
+        assert_eq!(solve_tmpl(r"`a\\nb$"), r"a\nb");
         // 不认识的照旧原样
-        assert_eq!(solve_tmpl(r"`a\qb${", TmplPart::Begin), r"a\qb");
+        assert_eq!(solve_tmpl(r"`a\qb$"), r"a\qb");
         // 裸换行保留（模板可以跨行）
-        assert_eq!(solve_tmpl("`a\nb${", TmplPart::Begin), "a\nb");
+        assert_eq!(solve_tmpl("`a\nb$"), "a\nb");
     }
 
-    /// 原始模板：普通转义不还原，但定界符相关的四个必须还原。
+    /// 原始模板：普通转义不还原，但定界符相关的三个必须还原。
     #[test]
     fn raw_tmpl_keeps_escapes_but_strips_delimiters() {
-        assert_eq!(solve_r_tmpl(r"`a\nb${", TmplPart::Begin), r"a\nb");
-        assert_eq!(solve_r_tmpl(r"`\u{4F60}${", TmplPart::Begin), r"\u{4F60}");
-        assert_eq!(solve_r_tmpl(r"`a\`b${", TmplPart::Begin), "a`b");
-        assert_eq!(solve_r_tmpl(r"`a\$b${", TmplPart::Begin), "a$b");
-        assert_eq!(solve_r_tmpl(r"}a\}b${", TmplPart::Middle), "a}b");
+        assert_eq!(solve_r_tmpl(r"`a\nb$"), r"a\nb");
+        assert_eq!(solve_r_tmpl(r"`\u{4F60}$"), r"\u{4F60}");
+        assert_eq!(solve_r_tmpl(r"`a\`b$"), "a`b");
+        assert_eq!(solve_r_tmpl(r"`a\$b$"), "a$b");
         // `\\` 还原成一个反斜杠（不还原的话文本里写不出单个 `\`）
-        assert_eq!(solve_r_tmpl(r"`a\\b${", TmplPart::Begin), r"a\b");
+        assert_eq!(solve_r_tmpl(r"`a\\b$"), r"a\b");
+        // `}` 本来就不用转义
+        assert_eq!(solve_r_tmpl("$a}b$"), "a}b");
     }
 
-    /// span 收进内容边界：前缀 1 字节，后缀 1 或 2 字节。
+    /// span 收进内容边界：前后各让 1 字节。
     #[test]
     fn tmpl_node_spans_cover_content_only() {
-        let begin = solve_tmpl_node("`abc${", TmplPart::Begin, (10, 16));
+        let begin = solve_tmpl_node("`abc$", (10, 15));
         assert_eq!(begin.node, "abc");
         assert_eq!(begin.span, (11, 14));
 
-        let whole = solve_r_tmpl_node("`abc`", TmplPart::Whole, (0, 5));
+        let whole = solve_r_tmpl_node("`abc`", (0, 5));
         assert_eq!(whole.node, "abc");
         assert_eq!(whole.span, (1, 4));
     }
