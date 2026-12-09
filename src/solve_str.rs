@@ -10,13 +10,14 @@ pub fn solve_str(s: &str) -> Expr {
     Expr::String(unescape(s))
 }
 
-/// 原始字符串（`r"…"` / `r'…'`）**内容**的解码。
+/// 原始字符串（`*"…"` / `*'…'`）**内容**的解码。
 ///
 /// 原串不认转义：反斜杠就是反斜杠。唯一的例外是**定界引号本身**——
-/// 词法器的 `r"([^"\\]|\\.)*"` 不允许内容里出现裸引号，`\"`（或 `\'`）是
+/// 词法器的 `"([^"\\]|\\[\S\s])*"` 不允许内容里出现裸引号，`\"`（或 `\'`）是
 /// 唯一写进引号的办法，所以这一个序列要还原，其余原样保留。
 ///
 /// 因为要区分 `\"` 和 `\'`，这里必须知道定界符，参数 `quote` 就是它。
+/// （`*` 前缀是**独立的 token**，不会混进 `s` 里，所以这里不用管它。）
 pub fn solve_r_str(s: &str, quote: char) -> Expr {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -31,7 +32,10 @@ pub fn solve_r_str(s: &str, quote: char) -> Expr {
     Expr::String(out)
 }
 
-/// 剥掉定界符。`prefix` 是前缀长度（`"` 是 1，`r"` 是 2），尾部引号固定 1 字节。
+/// 剥掉定界符。`prefix` 是前缀长度（`"` / `'` 是 1 字节），尾部引号固定 1 字节。
+///
+/// 原始字符串的 `*` 是独立 token，不在这里的角色里；模板的 `` ` `` / `${` / `}`
+/// 由 [`TmplPart::bounds`] 管，所以短字符串传 `1` 永远是对的。
 ///
 /// 用 `get` 而不是直接索引：词法器不会给出畸形 token，但这里没必要为它 panic。
 pub fn inner(s: &str, prefix: usize) -> &str {
@@ -90,7 +94,6 @@ impl TmplPart {
 /// * `\}` → `}`：插值之后文本里的 `}`（词法器把它留给语法层配平，所以必须转义）。
 ///
 /// 不识别的转义（`\q`）原样保留，和 [`solve_str`] 一致。
-#[allow(dead_code)] // parser 的模板产生式接上后就会用到
 pub fn solve_tmpl(s: &str, part: TmplPart) -> String {
     unescape_tmpl(strip_tmpl(s, part))
 }
@@ -101,7 +104,6 @@ pub fn solve_tmpl(s: &str, part: TmplPart) -> String {
 /// 因为它们参与词法分组，不还原的话文本里根本写不出这些字符：
 ///
 /// * `` \` `` → `` ` ``、`\$` → `$`、`\}` → `}`、`\\` → `\`。
-#[allow(dead_code)] // parser 的模板产生式接上后就会用到
 pub fn solve_r_tmpl(s: &str, part: TmplPart) -> String {
     raw_tmpl(strip_tmpl(s, part))
 }
@@ -110,7 +112,10 @@ pub fn solve_r_tmpl(s: &str, part: TmplPart) -> String {
 ///
 /// span 会往内收：前缀吃掉 [`TmplPart::bounds`] 的前半，后缀吃掉后半，
 /// 让节点的位置正好落在**内容**上（报错/高亮不会框住反引号和 `${`）。
-#[allow(dead_code)] // parser 的模板产生式接上后就会用到
+///
+/// 语法侧现在用 `Node<T>` 包整个 token（span 含定界符），想要内容跨度就把它
+/// 换成本函数——所以留着，不当死代码。
+#[allow(dead_code)] // 语法侧目前用 Node<T> 包整 token，见上
 pub fn solve_tmpl_node(s: &str, part: TmplPart, span: (usize, usize)) -> StringNode {
     let (pre, suf) = part.bounds();
     StringNode {
@@ -120,7 +125,7 @@ pub fn solve_tmpl_node(s: &str, part: TmplPart, span: (usize, usize)) -> StringN
 }
 
 /// 同 [`solve_r_tmpl`]，带 span 的版本。
-#[allow(dead_code)] // parser 的模板产生式接上后就会用到
+#[allow(dead_code)] // 语法侧目前用 Node<T> 包整 token，见 [`solve_tmpl_node`]
 pub fn solve_r_tmpl_node(s: &str, part: TmplPart, span: (usize, usize)) -> StringNode {
     let (pre, suf) = part.bounds();
     StringNode {
@@ -368,12 +373,13 @@ mod tests {
 
     #[test]
     fn raw_strings_keep_backslashes() {
-        assert_eq!(value_of(r#"r"a\nb""#), r"a\nb");
-        assert_eq!(value_of(r#"r'a\tb'"#), r"a\tb");
+        // 原始字符串用 `*` 前缀：`*"…"` / `*'…'`
+        assert_eq!(value_of(r#"*"a\nb""#), r"a\nb");
+        assert_eq!(value_of(r#"*'a\tb'"#), r"a\tb");
         // 只有定界引号能被还原，另一种引号的 `\` 属于字面量
-        assert_eq!(value_of(r#"r"a\"b""#), "a\"b");
-        assert_eq!(value_of(r#"r'a\'b'"#), "a'b");
-        assert_eq!(value_of(r#"r'a\"b'"#), r#"a\"b"#);
+        assert_eq!(value_of(r#"*"a\"b""#), "a\"b");
+        assert_eq!(value_of(r#"*'a\'b'"#), "a'b");
+        assert_eq!(value_of(r#"*'a\"b'"#), r#"a\"b"#);
     }
 
     #[test]
@@ -389,8 +395,8 @@ mod tests {
     fn empty_strings() {
         assert_eq!(value_of(r#""""#), "");
         assert_eq!(value_of("''"), "");
-        assert_eq!(value_of(r#"r"""#), "");
-        assert_eq!(value_of("r''"), "");
+        assert_eq!(value_of(r#"*"""#), "");
+        assert_eq!(value_of("*''"), "");
     }
 
     // -----------------------------------------------------------------------

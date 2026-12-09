@@ -394,6 +394,115 @@ fn unary_ops() {
     assert_eq!(lua("let a = ~b;"), "local a = ~b\n");
 }
 
+// ---------------------------------------------------------------------------
+// 字符串
+// ---------------------------------------------------------------------------
+
+/// 原始字符串用 `*` 前缀（`*"…"` / `*'…'`）：反斜杠**不成对**，`\n` 就是两个字符。
+#[test]
+fn raw_string_literals_keep_backslashes() {
+    // `\` 在生成出来的 Lua 里要再转义一次，所以字面量写成 `\\`
+    assert_eq!(lua(r#"let s = *"a\nb";"#), "local s = \"a\\\\nb\"\n");
+    // 顺手验值：`*'…'` 的点号和普通字符串一样
+    if let Some(stdout) = run(r#"print(*"a\nb");"#) {
+        assert_eq!(stdout, r"a\nb");
+    }
+}
+
+/// 没有插值的模板就是普通字符串字面量，唯一的区别是转义集多了 `` \` `` / `\$` / `\}`。
+#[test]
+fn template_without_interpolation() {
+    assert_eq!(lua("let s = `abc`;"), "local s = \"abc\"\n");
+    assert_eq!(lua("let s = ``;"), "local s = \"\"\n");
+    assert_eq!(lua(r"let s = `a\nb`;"), "local s = \"a\\nb\"\n");
+    // 模板可以跨行（短字符串不行）
+    assert_eq!(lua("let s = `a\nb`;"), "local s = \"a\\nb\"\n");
+    // 转义掉的定界符回到普通字符
+    assert_eq!(lua(r"let s = `a\`b`;"), "local s = \"a`b\"\n");
+    assert_eq!(lua(r"let s = `\${x}`;"), "local s = \"${x}\"\n");
+}
+
+/// 插值一律过 `_G.tostring`：Lua 的 `..` 只认字符串和数字，`nil` / 表会直接报错。
+#[test]
+fn template_interpolates_with_tostring() {
+    assert_eq!(
+        lua("let s = `a${x}b`;"),
+        "local s = \"a\" .. _G.tostring(x) .. \"b\"\n"
+    );
+    // 表达式照样走自己的优先级，不用额外括号（调用本身最高）
+    assert_eq!(
+        lua("let s = `n=${n + 1}`;"),
+        "local s = \"n=\" .. _G.tostring(n + 1)\n"
+    );
+    // 裸写 `tostring` 会被用户的同名局部变量挡住，所以走 `_G`
+    if let Some(stdout) = run("let tostring = 7; print(`${tostring}`);") {
+        assert_eq!(stdout, "7");
+    }
+}
+
+/// 空文本段直接丢掉：`` `${a}${b}` `` 中间那段是空串，不该拼出 `.. "" ..`。
+#[test]
+fn template_drops_empty_segments() {
+    assert_eq!(
+        lua("let s = `${a}${b}`;"),
+        "local s = _G.tostring(a) .. _G.tostring(b)\n"
+    );
+    // 只有一段插值时连 `..` 都不用
+    assert_eq!(lua("let s = `${a}`;"), "local s = _G.tostring(a)\n");
+    // 结尾的空文本段同样丢掉
+    assert_eq!(lua("let s = `a${x}`;"), "local s = \"a\" .. _G.tostring(x)\n");
+}
+
+/// 原始模板 `*` + 反引号：普通转义不还原，但定界符相关的四个仍然要还原。
+#[test]
+fn raw_template_keeps_escapes() {
+    assert_eq!(
+        lua(r"let s = *`a\n${x}`;"),
+        "local s = \"a\\\\n\" .. _G.tostring(x)\n"
+    );
+    if let Some(stdout) = run(r#"print(*`a\n${1}`);"#) {
+        assert_eq!(stdout, r"a\n1");
+    }
+}
+
+/// 插值结束后文本里的裸 `}` 会被词法器当成插值边界，必须写成 `\}`。
+#[test]
+fn template_closing_brace_after_interpolation_needs_escape() {
+    assert_eq!(
+        lua(r"let s = `a${x}\}b`;"),
+        "local s = \"a\" .. _G.tostring(x) .. \"}b\"\n"
+    );
+    // 真正的表字面量在插值里不受影响（表字面量当下标前 Lua 要求加括号）
+    assert_eq!(
+        lua("let s = `${ {a = 1}.a }`;"),
+        "local s = _G.tostring(({a = 1}).a)\n"
+    );
+}
+
+/// 端到端：插值、多行、转义混在一起真跑一遍。
+#[test]
+fn template_runs() {
+    let src = "let name = \"world\";\nlet n = 2;\nprint(`hi ${name}, ${n + 1} times`);";
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "hi world, 3 times");
+    }
+}
+
+/// **已知漏洞（词法器）**：`TMPL_MIDDLE` / `TMPL_END` 以 `}` 开头，而 LALRPOP 的内置
+/// lexer 只做最长匹配——于是代码里任何一个 `}`，只要它到后面某个反引号之间没有
+/// `}` / `` ` `` / `$`，整段就会被吃成一个 `TMPL_END`。
+///
+/// 症状：``function a() { }\nfunction b() { print(`x`); }`` 报
+/// ``意外的 `}\nfunction b() { print(`` ``。
+#[test]
+#[ignore = "内置 lexer 只做最长匹配：`}` 会被吞成 TMPL_END；等词法器改成有状态的模板模式"]
+fn template_may_follow_code_with_a_brace() {
+    assert_eq!(
+        lua("if c { print(1); }\nprint(`x`);"),
+        "if c then\n    print(1)\nend\nprint(\"x\")\n"
+    );
+}
+
 #[test]
 fn ternary_becomes_iife() {
     // Lua 没有三元，展开成立即调用的闭包
@@ -456,6 +565,15 @@ f(1, 2);
 "#;
     if let Some(stdout) = run(src) {
         assert_eq!(stdout, "1\t2");
+    }
+}
+
+#[test]
+fn ternary_vararg_inside_template() {
+    // `uses_vararg` 得看进模板的插值段，否则展开出来的闭包拿不到 `...`
+    let src = "function f(...) { let s = `v=${...}` if true else \"0\"; print(s); }\nf(7);";
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "v=7");
     }
 }
 

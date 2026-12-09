@@ -4,7 +4,8 @@
 //!
 //! * **类型标注一律丢掉**（`let x: T`、`-> T`、`a: T`）——Lua 没有类型。
 //! * **语法糖就地展开**：`[...]` → `{...}`、`!` → `not`、`lenof` → `#`、
-//!   `**` → `^`、`//` → `//`、`&&` → `and`、`+=` → `x = x + ...`。
+//!   `**` → `^`、`//` → `//`、`&&` → `and`、`+=` → `x = x + ...`、
+//!   模板字符串 → 一串 `..`（插值过 `_G.tostring`，见 [`Lowerer::template`]）。
 //! * **装饰器变成重绑定**：`@a @b function f` → `local function f ... end`
 //!   外加逆序的 `f = b(f)`、`f = a(f)`（离函数最近的先套，同 Python）。
 //!   一条 Sun 语句因此可能对应多条 Lua 语句。
@@ -53,6 +54,16 @@ fn union(a: ir::Span, b: ir::Span) -> ir::Span {
         a.start.min(b.start) as usize,
         a.end.max(b.end) as usize,
     )
+}
+
+/// 模板字符串的文本段入列：**空的跳过**。
+///
+/// 模板被 `${…}` 切开后，开头/结尾/相邻插值之间都可能留下空段
+/// （`` `${a}${b}` `` 中间那段是空串），拼进 `..` 里只会多出 `"" ..`。
+fn push_text(pieces: &mut Vec<ir::Expr>, text: &ast::StringNode) {
+    if !text.node.is_empty() {
+        pieces.push(ir::Expr::string(text.node.clone(), sp(text.span)));
+    }
 }
 
 /// `try` 的块被 pcall 包成闭包以后，`return` / `break` / `continue` 都不能直接写
@@ -1736,9 +1747,56 @@ impl Lowerer {
                 then,
                 otherwise,
             } => self.ternary(cond, then, otherwise, span)?,
+
+            // 模板字符串：文本段 + 插值段拼成一串 `..`
+            ast::Expr::Tmpl { former, last } => self.template(former, last, span)?,
         };
 
         Ok(lowered)
+    }
+
+    /// 模板字符串 → 右结合的一串 `..`。
+    ///
+    /// `former` 的每一对是「一段文本 + 紧跟其后的插值」，`last` 是收尾的文本段
+    /// （`` `a${x}b` `` 是 `[("a", x)]` + `"b"`）。
+    ///
+    /// 文本段直接当字符串字面量；插值段一律过 `_G.tostring`——Lua 的 `..` 只认
+    /// 字符串和数字，`nil` / 表 / 布尔会**直接报错**，而模板的语义是「把值写成文本」。
+    /// 走 `_G` 而不是裸写 `tostring`：用户完全可以声明一个同名的局部变量。
+    ///
+    /// 空文本段直接丢掉（`` `a${x}` `` 的 `last` 就是空串，不需要 `.. ""`）；
+    /// 丢完一个不剩（`` `` ``）就是空字符串字面量。
+    fn template(
+        &mut self,
+        former: &[(ast::StringNode, ast::ExprNode)],
+        last: &ast::StringNode,
+        span: ir::Span,
+    ) -> Result<ir::Expr, Error> {
+        // 最多 `former.len() * 2 + 1` 段，实际会少（空文本被跳过）
+        let mut pieces: Vec<ir::Expr> = Vec::with_capacity(former.len() * 2 + 1);
+        for (text, interpolation) in former {
+            push_text(&mut pieces, text);
+            let value_span = sp(interpolation.span);
+            let value = self.expr(interpolation)?;
+            pieces.push(ir::Expr::call(
+                global("tostring", value_span),
+                ir::Args::Paren(vec![value]),
+                value_span,
+            ));
+        }
+        push_text(&mut pieces, last);
+
+        let mut iter = pieces.into_iter().rev();
+        let Some(mut acc) = iter.next() else {
+            // 没有任何段落（`` `` ``，或只有空文本）：空串
+            return Ok(ir::Expr::string(String::new(), span));
+        };
+        // `..` 在 Lua 里右结合，IR 也照着右结合建树，免得发射器补一堆括号
+        for piece in iter {
+            let piece_span = piece.span;
+            acc = ir::Expr::bin(ir::BinOp::Concat, piece, acc, piece_span);
+        }
+        Ok(acc)
     }
 
     /// 三元表达式 → `(function() if cond then return A else return B end end)()`。
@@ -2240,5 +2298,7 @@ fn uses_vararg(expr: &ast::ExprNode) -> bool {
             then,
             otherwise,
         } => uses_vararg(cond) || uses_vararg(then) || uses_vararg(otherwise),
+        // 模板的插值段是普通表达式；文本段里没有表达式
+        ast::Expr::Tmpl { former, .. } => former.iter().any(|(_, e)| uses_vararg(e)),
     }
 }
