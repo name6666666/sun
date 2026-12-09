@@ -574,3 +574,36 @@ impl UnOp {
         }
     }
 }
+
+/// Lua 的保留字。
+///
+/// Sun 的关键字表和它不是一套：`end` / `local` / `then` / `repeat` / `elseif` /
+/// `and` / `or` / `not` / `goto` 在 Sun 里都是合法标识符，落到 Lua 就不能直接写。
+/// 变量类名字要改名，字段类名字要写成 `["end"]`（见 [`crate::ir::is_dot_key`]）。
+pub fn is_lua_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "and"
+            | "break"
+            | "do"
+            | "else"
+            | "elseif"
+            | "end"
+            | "false"
+            | "for"
+            | "function"
+            | "goto"
+            | "if"
+            | "in"
+            | "local"
+            | "nil"
+            | "not"
+            | "or"
+            | "repeat"
+            | "return"
+            | "then"
+            | "true"
+            | "until"
+            | "while"
+    )
+}

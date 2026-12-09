@@ -92,8 +92,9 @@ fn position_helper(path: &str, rows: &[[u32; 8]], delta: u32) -> String {
     s.push_str("elseif sun_lines~=best_sun_lines then better=sun_lines<best_sun_lines else better=s[2]<best_col end;");
     s.push_str("if better then best=s;best_lua_lines,best_sun_lines=lua_lines,sun_lines;best_col=s[2] end ");
     s.push_str("end end;if best==nil then return nil end;return best[5] end;");
-    // debug 库被裁掉时静默跳过：这条路只给回溯用，不该让装载失败
-    s.push_str("local info=debug and debug.getinfo and debug.getinfo(1,\"S\");local file=info and info.source;");
+    // debug 库被裁掉时静默跳过：这条路只给回溯用，不该让装载失败。
+    // 走 `_G.debug`：用户可能声明了同名的局部 `debug`，裸写会拿到那个。
+    s.push_str("local info=_G.debug and _G.debug.getinfo and _G.debug.getinfo(1,\"S\");local file=info and info.source;");
     s.push_str(&format!(
         // 键是 source 原文（`@a.lua` / `=(command line)` / `[string "..."]` 都照抄）
         "if file~=nil then _G._sun[file]={{path={},transformLine=transformLine}} end end\n",
@@ -538,10 +539,30 @@ impl Emitter {
             }
 
             ExprKind::Method { obj, name, args } => {
-                self.prefix(obj);
-                self.write(":");
-                self.node(name.span, |me| me.write(&name.text));
-                self.args(args);
+                if is_dot_key(&name.text) {
+                    self.prefix(obj);
+                    self.write(":");
+                    self.node(name.span, |me| me.write(&name.text));
+                    self.args(args);
+                } else {
+                    // 关键字方法名写不出 `obj:end()`，退成 `obj["end"](obj, ...)`。
+                    // 代价是 `obj` 会求值两次——Sun 里方法名是关键字本来就极罕见。
+                    self.prefix(obj);
+                    self.write("[");
+                    self.node(name.span, |me| {
+                        let s = quote_str(&name.text);
+                        me.write(&s);
+                    });
+                    self.write("](");
+                    self.expr_ctx(obj, 0);
+                    if let Args::Paren(xs) = args {
+                        if !xs.is_empty() {
+                            self.write(", ");
+                        }
+                        self.expr_list(xs);
+                    }
+                    self.write(")");
+                }
             }
 
             ExprKind::Bin { op, lhs, rhs } => {
@@ -636,7 +657,17 @@ impl Emitter {
         self.node(f.span, |e| match &f.kind {
             FieldKind::Pos(v) => e.expr_ctx(v, 0),
             FieldKind::Named { name, value } => {
-                e.node(name.span, |me| me.write(&name.text));
+                // 字段名是字符串键：不是合法点号键（含 Lua 关键字）时写 `["end"]`
+                if is_dot_key(&name.text) {
+                    e.node(name.span, |me| me.write(&name.text));
+                } else {
+                    e.node(name.span, |me| {
+                        let s = quote_str(&name.text);
+                        me.write("[");
+                        me.write(&s);
+                        me.write("]");
+                    });
+                }
                 e.write(" = ");
                 e.expr_ctx(value, 0);
             }
@@ -714,32 +745,5 @@ fn is_dot_key(s: &str) -> bool {
         Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
         _ => return false,
     }
-    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return false;
-    }
-    !matches!(
-        s,
-        "and"
-            | "break"
-            | "do"
-            | "else"
-            | "elseif"
-            | "end"
-            | "false"
-            | "for"
-            | "function"
-            | "goto"
-            | "if"
-            | "in"
-            | "local"
-            | "nil"
-            | "not"
-            | "or"
-            | "repeat"
-            | "return"
-            | "then"
-            | "true"
-            | "until"
-            | "while"
-    )
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_') && !super::is_lua_keyword(s)
 }

@@ -12,7 +12,7 @@
 //!   Sun 的优先级和 Lua 不完全一样（`..` 在 Sun 里和 `+` 同级、`&&`/`||` 同级），
 //!   但因为 IR 保住了**树形**，printer 该加括号的地方自己会加，语义不会跑偏。
 //! * **`continue` 用 `goto` 展开**：循环体里出现过 `continue` 才在末尾补
-//!   `::__continueN::`，标签名带序号，不会和用户标识符撞。
+//!   `::{prefix}continueN::`，标签名带序号，不会和用户标识符撞。
 //! * **`try` 的受保护块进闭包**：`pcall`/`xpcall` 只吃函数，所以 `try { ... }`
 //!   的块被包成 `function() end`。闭包会把 `return` / `break` / `continue` 截住，
 //!   于是这三个跳转改成「置逃逸标志 + `return`」，由 try 语句后面的收尾代码落实
@@ -32,6 +32,15 @@ fn sp(s: (usize, usize)) -> ir::Span {
 
 fn name_of(n: &ast::StringNode) -> ir::Name {
     ir::Name::new(n.node.clone(), sp(n.span))
+}
+
+/// `_G.<name>`——生成代码里访问 Lua 全局函数一律走 `_G`。
+///
+/// 用户完全可以声明一个同名的局部变量（`let error = ...`、`let require = ...`、
+/// `let pcall = ...`），裸写 `error(...)` / `require(...)` 就会调到用户那个东西上。
+/// `_G` 本身在**局部作用域之外**，只要用户没显式改写 `_G`，拿到的就是真正的全局函数。
+fn global(name: &str, span: ir::Span) -> ir::Expr {
+    ir::Expr::dot(ir::Expr::name("_G", span), name, span)
 }
 
 /// 覆盖两个 span 的最小边界（复合赋值、表字段这类合成节点用）。
@@ -76,9 +85,9 @@ enum EscapeKind {
 impl EscapeKind {
     fn var(self) -> &'static str {
         match self {
-            EscapeKind::Return => "__sun_ret",
-            EscapeKind::Break => "__sun_brk",
-            EscapeKind::Continue => "__sun_cont",
+            EscapeKind::Return => "ret",
+            EscapeKind::Break => "brk",
+            EscapeKind::Continue => "cont",
         }
     }
 }
@@ -98,7 +107,7 @@ pub struct Lowerer {
     continue_stack: Vec<ir::Name>,
     /// 每层循环是否真的用到了 `continue`（没用到就不插标签）
     continue_used: Vec<bool>,
-    /// `__continueN` 的计数器
+    /// `{prefix}continueN` 的计数器
     label_counter: usize,
     /// 当前函数是不是可变参数（`...` 是否可用）——三元表达式要靠它决定闭包形态
     vararg_ok: bool,
@@ -106,12 +115,17 @@ pub struct Lowerer {
     boundaries: Vec<Boundary>,
     /// 逃逸标志栈：每个函数体一层
     escapes: Vec<Escapes>,
-    /// `import ... -> a, b` 用的临时变量计数器（`__sun_import1` …）
+    /// `import ... -> a, b` 用的临时变量计数器（`…import1` …）
     import_counter: usize,
+    /// 内部标识符前缀（`__sun_internal_` 之类）。
+    ///
+    /// 由 [`crate::semantics::internal_prefix`] 在降级前按源码挑一个**源码里没出现过**
+    /// 的：用户哪怕写了个 `__sun_internal_ret`，也不会和逃逸标志撞上。
+    prefix: String,
 }
 
 impl Lowerer {
-    pub fn new(opts: &Options) -> Self {
+    pub fn new(opts: &Options, prefix: String) -> Self {
         Lowerer {
             opts: *opts,
             scopes: Vec::new(),
@@ -123,6 +137,7 @@ impl Lowerer {
             boundaries: Vec::new(),
             escapes: Vec::new(),
             import_counter: 0,
+            prefix,
         }
     }
 
@@ -316,7 +331,7 @@ impl Lowerer {
                 if let Some(o) = offset {
                     args.push(self.expr(o)?);
                 }
-                let error = ir::Expr::dot(ir::Expr::name("_G", span), "error", span);
+                let error = global("error", span);
                 ir::Stmt::call(ir::Expr::call(error, ir::Args::list(args), span), span)
             }
 
@@ -587,7 +602,7 @@ impl Lowerer {
     /// ```lua
     /// import a.b.c;              -- local c = require("a.b.c")
     /// import a.b.c as m;         -- local m = require("a.b.c")
-    /// import a.b.c -> x, y as z; -- local x, z = __sun_import1.x, __sun_import1.y
+    /// import a.b.c -> x, y as z; -- local x, z = {prefix}import1.x, {prefix}import1.y
     /// ```
     ///
     /// `->` 后面的每一项都是模块表的字段：第一个名字是字段名，`as` 后面是本地名
@@ -606,7 +621,7 @@ impl Lowerer {
             .collect::<Vec<_>>()
             .join(".");
         let req = ir::Expr::call(
-            ir::Expr::name("require", span),
+            global("require", span),
             ir::Args::list(vec![ir::Expr::string(module, span)]),
             span,
         );
@@ -634,7 +649,7 @@ impl Lowerer {
             }
             None => {
                 self.import_counter += 1;
-                ir::Name::new(format!("__sun_import{}", self.import_counter), span)
+                self.internal(&format!("import{}", self.import_counter), span)
             }
         };
 
@@ -665,8 +680,8 @@ impl Lowerer {
     /// 展开只有三块：
     ///
     /// ```lua
-    /// local __sun_ok, __sun_err = pcall(function() B end)   -- 有 by 就是 xpcall(fn, h)
-    /// if not __sun_ok then local e = __sun_err; C end
+    /// local {prefix}ok, {prefix}err = pcall(function() B end)   -- 有 by 就是 xpcall(fn, h)
+    /// if not {prefix}ok then local e = {prefix}err; C end
     /// -- 收尾：把 B 里逃出去的 return / break / continue 落实
     /// ```
     ///
@@ -681,8 +696,8 @@ impl Lowerer {
         by: Option<&ast::ExprNode>,
         catch_body: &ast::BlockNode,
     ) -> Result<Vec<ir::Stmt>, Error> {
-        let ok = ir::Name::new("__sun_ok", span);
-        let err = ir::Name::new("__sun_err", span);
+        let ok = self.internal("ok", span);
+        let err = self.internal("err", span);
 
         // 1) 受保护的块
         let body_vararg = block_uses_vararg(try_body);
@@ -700,7 +715,7 @@ impl Lowerer {
             let handler = self.expr(h)?;
             args.insert(1, handler);
         }
-        let call = ir::Expr::call(ir::Expr::name(callee, span), ir::Args::list(args), span);
+        let call = ir::Expr::call(global(callee, span), ir::Args::list(args), span);
 
         let mut out = vec![ir::Stmt::local(
             vec![
@@ -721,7 +736,7 @@ impl Lowerer {
         Ok(out)
     }
 
-    /// catch 块：`local e = __sun_err` + 用户代码。`e` 在块内可赋值（不是常量）。
+    /// catch 块：`local e = {prefix}err` + 用户代码。`e` 在块内可赋值（不是常量）。
     fn catch_body_block(
         &mut self,
         catch: &ast::StringNode,
@@ -765,8 +780,14 @@ impl Lowerer {
         result
     }
 
+    /// 生成一个内部标识符：`{prefix}{base}`。
+    fn internal(&self, base: &str, span: ir::Span) -> ir::Name {
+        ir::Name::new(format!("{}{}", self.prefix, base), span)
+    }
+
     /// 取（必要时新建）当前函数的逃逸标志变量。
     fn escape_flag(&mut self, kind: EscapeKind, span: ir::Span) -> ir::Name {
+        let text = format!("{}{}", self.prefix, kind.var());
         let esc = self
             .escapes
             .last_mut()
@@ -776,8 +797,7 @@ impl Lowerer {
             EscapeKind::Break => &mut esc.brk,
             EscapeKind::Continue => &mut esc.cont,
         };
-        slot.get_or_insert_with(|| ir::Name::new(kind.var(), span))
-            .clone()
+        slot.get_or_insert_with(|| ir::Name::new(text, span)).clone()
     }
 
     /// 这次跳转能不能就地写成 Lua 语句（目标在闭包里面），还是得靠标志逃逸。
@@ -790,7 +810,7 @@ impl Lowerer {
         }
     }
 
-    /// try 语句的收尾：把 `__sun_ret` / `__sun_brk` / `__sun_cont` 变成真正的跳转。
+    /// try 语句的收尾：把 `{prefix}ret` / `{prefix}brk` / `{prefix}cont` 变成真正的跳转。
     ///
     /// 如果此刻还在**另一层** try 闭包里，说明还得往外送一层，那就只写 `return`，
     /// 由外面那层的收尾接着处理（逐层递归，最终落在目标所在的层上）。
@@ -811,12 +831,12 @@ impl Lowerer {
             let body = if inner.is_some() {
                 plain_return()
             } else {
-                // return (table.unpack or unpack)(__sun_ret, 1, __sun_ret.n)
+                // return (_G.table.unpack or _G.unpack)({prefix}ret, 1, {prefix}ret.n)
                 // 5.1/LuaJIT 只有全局 `unpack`，5.3+ 只在 `table` 里，两个都试一下
                 let unpack = ir::Expr::bin(
                     ir::BinOp::Or,
-                    ir::Expr::dot(ir::Expr::name("table", span), "unpack", span),
-                    ir::Expr::name("unpack", span),
+                    ir::Expr::dot(global("table", span), "unpack", span),
+                    global("unpack", span),
                     span,
                 );
                 let args = ir::Args::list(vec![
@@ -990,7 +1010,7 @@ impl Lowerer {
     /// `vars` 是这层循环引入的变量（`for i` / `for k, v in`），它们在新作用域里
     /// 登记成非 `const`，免得把外层的同名 `const` 误判进来。
     fn loop_body(&mut self, body: &ast::BlockNode, vars: &[ir::Name]) -> Result<ir::Block, Error> {
-        let label = ir::Name::new(format!("__continue{}", self.label_counter), ir::Span::DUMMY);
+        let label = self.internal(&format!("continue{}", self.label_counter), ir::Span::DUMMY);
         self.label_counter += 1;
 
         self.continue_stack.push(label.clone());
@@ -1234,7 +1254,7 @@ fn packed_return(values: Vec<ir::Expr>, span: ir::Span) -> ir::Expr {
     if values.last().map_or(false, is_multi_value) {
         let pack = ir::Expr::bin(
             ir::BinOp::Or,
-            ir::Expr::dot(ir::Expr::name("table", span), "pack", span),
+            ir::Expr::dot(global("table", span), "pack", span),
             ir::Expr::function(
                 ir::FuncBody {
                     params: Vec::new(),
@@ -1274,7 +1294,7 @@ fn pack_fallback(span: ir::Span) -> ir::Expr {
                 kind: ir::FieldKind::Named {
                     name: ir::Name::new("n", span),
                     value: ir::Expr::call(
-                        ir::Expr::name("select", span),
+                        global("select", span),
                         ir::Args::list(vec![ir::Expr::string("#", span), ir::Expr::vararg(span)]),
                         span,
                     ),
@@ -1328,7 +1348,7 @@ fn closure_expr(body: ir::Block, vararg: bool, span: ir::Span) -> ir::Expr {
     )
 }
 
-/// 把 `local __sun_ret` / `local __sun_brk` / `local __sun_cont` 插到函数体最前面。
+/// 把 `local {prefix}ret` / `local {prefix}brk` / `local {prefix}cont` 插到函数体最前面。
 ///
 /// 声明必须在最前面：try 生成的闭包要先把它们当上值捕获，后面赋值才写得进去。
 fn prepend_escape_locals(block: &mut ir::Block, esc: &Escapes) {

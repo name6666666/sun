@@ -84,7 +84,26 @@ pub fn lower(source: &str) -> Result<ir::Block, Error> {
 /// 同 [`lower`]，但可以指定 [`Options`]。
 pub fn lower_with(source: &str, opts: &Options) -> Result<ir::Block, Error> {
     let sun = ast::parse(source)?;
-    Lowerer::new(opts).lower(&sun)
+    let prefix = internal_prefix(source);
+    let mut block = Lowerer::new(opts, prefix.clone()).lower(&sun)?;
+    // 用户可能拿 Lua 关键字当标识符（`let end = 1`），这里统一改名
+    ir::rename_lua_keywords(&mut block, &prefix);
+    Ok(block)
+}
+
+/// 生成代码里内部标识符用的前缀（逃逸标志、`pcall` 的两个返回值、import 临时名……）。
+///
+/// 挑一个**源码里没出现过**的：用户就算手写了 `__sun_internal_ret`，内部名也不会
+/// 和它撞。候选都撞上是理论情况（源码里同时出现十种前缀），再退到带长度的那种。
+fn internal_prefix(source: &str) -> String {
+    let candidates = std::iter::once("__sun_internal_".to_string())
+        .chain((2..10).map(|n| format!("__sun{n}_internal_")));
+    for p in candidates {
+        if !source.contains(&p) {
+            return p;
+        }
+    }
+    format!("__sun{}_internal_", source.len())
 }
 
 // ---------------------------------------------------------------------------

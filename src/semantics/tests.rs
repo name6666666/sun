@@ -189,17 +189,17 @@ fn break_and_continue() {
     // continue 展开成 goto + 块尾标签
     assert_eq!(
         lua("while a { continue; }"),
-        "while a do\n    goto __continue0\n    ::__continue0::\nend\n"
+        "while a do\n    goto __sun_internal_continue0\n    ::__sun_internal_continue0::\nend\n"
     );
 
     // 嵌套循环各用各的标签
     assert_eq!(
         lua("while a { while b { continue; } continue; }"),
-        "while a do\n    while b do\n        goto __continue1\n        ::__continue1::\n    end\n    goto __continue0\n    ::__continue0::\nend\n"
+        "while a do\n    while b do\n        goto __sun_internal_continue1\n        ::__sun_internal_continue1::\n    end\n    goto __sun_internal_continue0\n    ::__sun_internal_continue0::\nend\n"
     );
 
     // 没用到 continue 就不插标签
-    assert!(!lua("while a { b(); }").contains("__continue"));
+    assert!(!lua("while a { b(); }").contains("__sun_internal_continue"));
 }
 
 #[test]
@@ -849,17 +849,17 @@ print(n);
 fn try_catch_shape() {
     let out = lua(r#"try { boom("x"); } catch e { print(e); }"#);
     assert!(
-        out.contains("local __sun_ok, __sun_err = pcall(function()"),
+        out.contains("local __sun_internal_ok, __sun_internal_err = _G.pcall(function()"),
         "{}",
         out
     );
-    assert!(out.contains("if not __sun_ok then"), "{}", out);
-    assert!(out.contains("local e = __sun_err"), "{}", out);
+    assert!(out.contains("if not __sun_internal_ok then"), "{}", out);
+    assert!(out.contains("local e = __sun_internal_err"), "{}", out);
     // 只有 B 进闭包；C 内联，所以整体只有一处 `function()`
     assert_eq!(out.matches("function()").count(), 1, "{}", out);
     // 没有 finally，也就没有守卫 pcall 和重抛
-    assert!(!out.contains("__sun_ok2"), "{}", out);
-    assert!(!out.contains("error(__sun_err"), "{}", out);
+    assert!(!out.contains("__sun_internal_ok2"), "{}", out);
+    assert!(!out.contains("error(__sun_internal_err"), "{}", out);
 }
 
 /// B 不抛错时 C 不跑（JS 同理）。
@@ -881,7 +881,7 @@ print("d");
 #[test]
 fn try_with_by_uses_xpcall() {
     let out = lua("try { f(); } catch e by h { print(e); }");
-    assert!(out.contains("xpcall(function()"), "{}", out);
+    assert!(out.contains("_G.xpcall(function()"), "{}", out);
     assert!(out.contains("end, h)"), "{}", out);
 }
 
@@ -905,8 +905,8 @@ print("done");
     }
     let out = lua(src);
     // C 里的跳转不再置标志（只有 B 这种在闭包里的才需要）
-    assert!(!out.contains("__sun_brk"), "{}", out);
-    assert!(!out.contains("__sun_cont"), "{}", out);
+    assert!(!out.contains("__sun_internal_brk"), "{}", out);
+    assert!(!out.contains("__sun_internal_cont ="), "{}", out);
     // 整段 try 只有 B 那一处 `function()`
     assert_eq!(out.matches("function()").count(), 1, "{}", out);
 }
@@ -923,10 +923,10 @@ function f() {
 }
 "#);
     // 闭包里的 `return` 只能退回闭包，所以要存表 + 在外面重新返回
-    assert!(out.contains("local __sun_ret"), "{}", out);
-    assert!(out.contains("__sun_ret = {n = 2, 1, 2}"), "{}", out);
+    assert!(out.contains("local __sun_internal_ret"), "{}", out);
+    assert!(out.contains("__sun_internal_ret = {n = 2, 1, 2}"), "{}", out);
     assert!(
-        out.contains("return (table.unpack or unpack)(__sun_ret, 1, __sun_ret.n)"),
+        out.contains("return (_G.table.unpack or _G.unpack)(__sun_internal_ret, 1, __sun_internal_ret.n)"),
         "{}",
         out
     );
@@ -951,7 +951,7 @@ print("after");
 }
 
 /// C 自己抛的错原样往外冒：不包装、不添位置（旧版有 finally 时这里是
-/// `error(__sun_err2, 0)` 重抛，traceback 会丢）。
+/// `error(__sun_internal_err2, 0)` 重抛，traceback 会丢）。
 #[test]
 fn error_in_catch_propagates_unwrapped() {
     let src = r#"
@@ -973,7 +973,7 @@ print("after");
         assert_eq!(lines[1], "after");
     }
     let out = lua(src);
-    assert!(!out.contains("error(__sun_err"), "{}", out);
+    assert!(!out.contains("error(__sun_internal_err"), "{}", out);
 }
 
 /// 抛出的值原样传给 `e`：和 `pcall` 的第二个返回值**逐位相等**，try/catch 不加工。
@@ -1010,7 +1010,7 @@ print(e);
         assert_eq!(stdout, "inner\nouter");
     }
     let out = lua(src);
-    assert!(out.contains("local e = __sun_err"), "{}", out);
+    assert!(out.contains("local e = __sun_internal_err"), "{}", out);
     assert!(out.contains("local e = \"outer\""), "{}", out);
 }
 
@@ -1088,7 +1088,7 @@ try {
     }
     let out = lua(r#"try { f(); } catch e by h { print(e); }"#);
     // handler 就是 xpcall 的第二个参数，原样传进去；C 仍然内联
-    assert!(out.contains("xpcall(function()"), "{}", out);
+    assert!(out.contains("_G.xpcall(function()"), "{}", out);
     assert_eq!(out.matches("function()").count(), 1, "{}", out);
 }
 
@@ -1120,8 +1120,8 @@ print(h());
     }
 }
 
-/// 假值也能被捕获：判断只看 `__sun_ok`，不看错误值本身（`error(false)` / `error(nil)`
-/// 都会让 `__sun_err` 是假值，靠它判断会漏）。
+/// 假值也能被捕获：判断只看 `__sun_internal_ok`，不看错误值本身（`error(false)` / `error(nil)`
+/// 都会让 `__sun_internal_err` 是假值，靠它判断会漏）。
 #[test]
 fn falsy_error_values_are_caught() {
     let src = r#"
@@ -1388,7 +1388,7 @@ print(f(1, 2));
     }
     let out = lua(src);
     // 闭包要可变参数，调用处把 `...` 透传进去
-    assert!(out.contains("pcall(function(...)"), "{}", out);
+    assert!(out.contains("_G.pcall(function(...)"), "{}", out);
     assert!(out.contains("end, ...)"), "{}", out);
 }
 
@@ -1399,7 +1399,7 @@ fn catch_variable_is_a_normal_local() {
         r#"let const c = 1;
 try { error("x"); } catch c { c = c .. "!"; print(c); }"#,
     );
-    assert!(out.contains("local c = __sun_err"), "{}", out);
+    assert!(out.contains("local c = __sun_internal_err"), "{}", out);
 }
 
 // ---------------------------------------------------------------------------
@@ -1456,13 +1456,13 @@ print(ok, err == t);
 /// 没写 `->` 时绑到路径最后一段。
 #[test]
 fn import_binds_last_path_segment() {
-    assert_eq!(lua("import a.b.c;"), "local c = require(\"a.b.c\")\n");
-    assert_eq!(lua("import utils;"), "local utils = require(\"utils\")\n");
+    assert_eq!(lua("import a.b.c;"), "local c = _G.require(\"a.b.c\")\n");
+    assert_eq!(lua("import utils;"), "local utils = _G.require(\"utils\")\n");
 }
 
 #[test]
 fn import_as_renames() {
-    assert_eq!(lua("import a.b.c as m;"), "local m = require(\"a.b.c\")\n");
+    assert_eq!(lua("import a.b.c as m;"), "local m = _G.require(\"a.b.c\")\n");
 }
 
 /// 带 `->`：模块只取一次，各项按字段名取出来。
@@ -1470,12 +1470,12 @@ fn import_as_renames() {
 fn import_items_destructure() {
     let out = lua("import a.b.c -> x, y as z;");
     assert!(
-        out.contains("local __sun_import1 = require(\"a.b.c\")"),
+        out.contains("local __sun_internal_import1 = _G.require(\"a.b.c\")"),
         "{}",
         out
     );
     assert!(
-        out.contains("local x, z = __sun_import1.x, __sun_import1.y"),
+        out.contains("local x, z = __sun_internal_import1.x, __sun_internal_import1.y"),
         "{}",
         out
     );
@@ -1496,7 +1496,7 @@ print(x, z);
     // 把 require 换成查表，别依赖真实文件
     let prog = format!(
         "local __mods = {{['a.b.c'] = {{x = 1, y = 2}}}}\n\
-         local require = function(n) return __mods[n] end\n{}\n",
+         _G.require = function(n) return __mods[n] end\n{}\n",
         out.code
     );
     if let Some(r) = luajit(&prog) {
@@ -1550,7 +1550,7 @@ f();
         r#"try { try { throw "a"; } catch e { throw "b"; } } catch e2 { print(e2); }"#,
     );
     // 两层 try = 两个 pcall，不是三层
-    assert_eq!(out.matches("pcall(").count(), 2, "{}", out);
+    assert_eq!(out.matches("_G.pcall(").count(), 2, "{}", out);
 }
 
 /// 偏移可以是运行期表达式，原样当 `error` 的第二个实参。
@@ -1590,12 +1590,12 @@ f("v1", "v2");
         assert!(stdout.ends_with("v1"), "{}", stdout);
     }
     let out = lua(src);
-    assert!(out.contains("pcall(function(...)"), "{}", out);
+    assert!(out.contains("_G.pcall(function(...)"), "{}", out);
     assert!(out.contains("end, ...)"), "{}", out);
     assert!(out.contains("_G.error((...))"), "{}", out);
 }
 
-/// 抛 `nil` 也能捕获：判断只看 `__sun_ok`，不看抛出的值。
+/// 抛 `nil` 也能捕获：判断只看 `__sun_internal_ok`，不看抛出的值。
 #[test]
 fn throw_nil_is_caught() {
     let src = r#"
@@ -1612,7 +1612,7 @@ print("after");
 fn import_every_item_can_be_renamed() {
     let out = lua("import a.b -> y as p, z as q;");
     assert!(
-        out.contains("local p, q = __sun_import1.y, __sun_import1.z"),
+        out.contains("local p, q = __sun_internal_import1.y, __sun_internal_import1.z"),
         "{}",
         out
     );
@@ -1623,17 +1623,17 @@ fn import_every_item_can_be_renamed() {
 fn import_temp_names_are_unique() {
     let out = lua("import a -> x; import b -> y;");
     assert!(
-        out.contains("local __sun_import1 = require(\"a\")"),
+        out.contains("local __sun_internal_import1 = _G.require(\"a\")"),
         "{}",
         out
     );
     assert!(
-        out.contains("local __sun_import2 = require(\"b\")"),
+        out.contains("local __sun_internal_import2 = _G.require(\"b\")"),
         "{}",
         out
     );
-    assert!(out.contains("local x = __sun_import1.x"), "{}", out);
-    assert!(out.contains("local y = __sun_import2.y"), "{}", out);
+    assert!(out.contains("local x = __sun_internal_import1.x"), "{}", out);
+    assert!(out.contains("local y = __sun_internal_import2.y"), "{}", out);
 }
 
 /// 拿多个项时 `require` 只调一次（模块返回 `nil` 时多次调会重复执行）。
@@ -1646,7 +1646,7 @@ print(x, z);
     let out = emit(src, "").unwrap();
     let prog = format!(
         "local __calls = 0\n\
-         local require = function(n) __calls = __calls + 1; return {{x = 1, y = 2}} end\n\
+         _G.require = function(n) __calls = __calls + 1; return {{x = 1, y = 2}} end\n\
          {}\n\
          print(__calls)\n",
         out.code
@@ -1663,7 +1663,7 @@ print(x, z);
 fn import_name_shadows_outer_const() {
     // 函数里的 `c` 是 import 带来的新局部，可以赋值
     let out = lua_no_attrs("let const c = 1; function f() { import a.b.c; c = 2; }");
-    assert!(out.contains("local c = require(\"a.b.c\")"), "{}", out);
+    assert!(out.contains("local c = _G.require(\"a.b.c\")"), "{}", out);
     // 顶层 import 来的 `c` 同样是普通局部，赋值不该被 `const` 检查拦
     let _ = lua_no_attrs("import a.b.c; c = 2;");
 }
@@ -1672,10 +1672,10 @@ fn import_name_shadows_outer_const() {
 #[test]
 fn import_inside_function_is_local() {
     let out = lua("function g() { import a.b.c; return c; }");
-    assert!(out.contains("local c = require(\"a.b.c\")"), "{}", out);
+    assert!(out.contains("local c = _G.require(\"a.b.c\")"), "{}", out);
     // 只有函数里那一处声明，顶层没有再冒一个出来
     assert_eq!(
-        out.matches("local c = require").count(),
+        out.matches("local c = _G.require").count(),
         1,
         "{}",
         out
@@ -1707,5 +1707,72 @@ fn throw_position_maps_back_to_sun() {
         );
         // 第二行是翻回 Sun 的：`throw` 在 Sun 第 2 行
         assert_eq!(lines[1], "a.sun:2");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lua 关键字 / 内部命名空间
+// ---------------------------------------------------------------------------
+
+/// Sun 允许用 Lua 的关键字当标识符，落下去要改名。
+#[test]
+fn lua_keywords_are_renamed() {
+    let out = lua("let end = 1; print(end);");
+    assert!(out.contains("local __sun_internal_kw_end = 1"), "{}", out);
+    assert!(out.contains("print(__sun_internal_kw_end)"), "{}", out);
+    if let Some(stdout) = run("let local = 4; print(local);") {
+        assert_eq!(stdout, "4");
+    }
+}
+
+/// 字段是**字符串键**，不改名，只把 `a.end` / `{end = 1}` 写成方括号。
+#[test]
+fn keyword_fields_use_brackets() {
+    let out = lua("let t = {end = 1, local = 2}; print(t.end);");
+    assert!(out.contains("{[\"end\"] = 1, [\"local\"] = 2}"), "{}", out);
+    assert!(out.contains("t[\"end\"]"), "{}", out);
+    assert!(!out.contains("t.end"), "{}", out);
+}
+
+/// 方法名是关键字时写不出 `obj:end()`，退成 `obj["end"](obj)`。
+#[test]
+fn keyword_method_falls_back_to_bracket_call() {
+    let src = "let o = {end = function(self) { return 9; }}; print(o:end());";
+    let out = lua(src);
+    assert!(out.contains("o[\"end\"](o)"), "{}", out);
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "9");
+    }
+}
+
+/// 生成了 `_G.pcall` / `_G.error` / `_G.require`：用户声明同名局部也挡不住。
+#[test]
+fn global_functions_survive_shadowing() {
+    let src = r#"
+let pcall = 1;
+let error = 2;
+let require = 3;
+try { throw "boom"; } catch e { print("caught"); }
+import a.b;
+print(pcall, error, require);
+"#;
+    let out = lua(src);
+    assert!(out.contains("_G.pcall(function()"), "{}", out);
+    assert!(out.contains("_G.error(\"boom\")"), "{}", out);
+    assert!(out.contains("_G.require(\"a.b\")"), "{}", out);
+    // 注入的位置表也不吃局部的 `debug`
+    let injected = emit(src, "a.sun").unwrap().code;
+    assert!(injected.contains("_G.debug.getinfo"), "{}", injected);
+}
+
+/// 用户手写了内部名的字面量，前缀要自动换一个，不能撞。
+#[test]
+fn internal_prefix_avoids_user_identifiers() {
+    let src = "let __sun_internal_ret = 5;\nfunction f() { try { return 1; } catch e { return 2; } }\nprint(f(), __sun_internal_ret);\n";
+    let out = lua(src);
+    assert!(out.contains("__sun2_internal_ret"), "{}", out);
+    assert!(out.contains("__sun_internal_ret = 5"), "{}", out);
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "1\t5");
     }
 }
