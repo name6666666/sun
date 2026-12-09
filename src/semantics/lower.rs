@@ -268,6 +268,13 @@ impl Lowerer {
                 return Ok(out);
             }
 
+            ast::Top::Enum { name, members } => {
+                // 枚举和类一样是一次声明：遮蔽外层同名 `const`，自己不是常量
+                // （生成出来的是张普通表，用户可以继续往上加东西）。
+                self.declare_all([(name.node.as_str(), false)]);
+                return self.enum_stmt(span, name, members);
+            }
+
             ast::Top::Let { vars, values } => {
                 let mut names = Vec::with_capacity(vars.len());
                 let mut declared = Vec::with_capacity(vars.len());
@@ -799,6 +806,84 @@ impl Lowerer {
         }
 
         Ok(out)
+    }
+
+    /// `enum Name { A, B = 2, C }` —— 一张双向映射表：
+    ///
+    /// ```lua
+    /// local Name = {A = 0, B = 2, C = 3, [0] = "A", [2] = "B", [3] = "C"}
+    /// ```
+    ///
+    /// 几处刻意的选择：
+    ///
+    /// * **隐式的值在编译期算好**。表构造器里没法引用前面的字段：`{A = 0, B = A + 1}`
+    ///   里的 `A` 是**全局变量**，根本不是这张表的 `A`；所以只能编译器自己数。
+    ///   第一个成员是 0，之后每个隐式成员是「上一个成员的值 + 1」——显式值会重置这个
+    ///   序列（`B = 2` 后面的 `C` 就是 3）。
+    /// * **反向表写在成员后面**，顺序和源码一致。重复的值只留**最后一个**成员
+    ///   （TS 的枚举也是后写的覆盖前面的反向映射；而 Lua 表构造器里重复键的先后
+    ///   是未定义的，索性只写一个）。
+    /// * **值保持整数/浮点的区别**：`A = 1.5` 后面的成员是 `2.5` 而不是 `2`，
+    ///   打印出来也带 `.0`（`1.0` 和 `1` 在 Lua 里是同一个键，但字面量该长什么样就长什么样）。
+    /// * 成员名是 Lua 关键字也照样能用：正向上字段键走 `["end"] = 0` 的方括号写法，
+    ///   反向上的值只是个字符串。
+    fn enum_stmt(
+        &mut self,
+        span: ir::Span,
+        name: &ast::StringNode,
+        members: &[(ast::StringNode, Option<ast::StringNode>)],
+    ) -> Result<Vec<ir::Stmt>, Error> {
+        let mut fields: Vec<ir::Field> = Vec::with_capacity(members.len() * 2);
+        // 反向表：(值, 生成位置, 成员名)。同值的旧项会被后写的顶掉。
+        let mut reverse: Vec<(EnumValue, ir::Span, &str)> = Vec::new();
+        let mut seen: Vec<&str> = Vec::new();
+        let mut prev: Option<EnumValue> = None;
+
+        for (member, explicit) in members {
+            if seen.contains(&member.node.as_str()) {
+                return Err(Error::new(
+                    format!("枚举 `{}` 里成员 `{}` 出现了两次", name.node, member.node),
+                    sp(member.span),
+                ));
+            }
+            seen.push(member.node.as_str());
+
+            let value = match explicit {
+                Some(num) => EnumValue::parse(&num.node, sp(num.span))?,
+                None => match prev {
+                    Some(p) => p.succ(sp(member.span))?,
+                    None => EnumValue::Int(0),
+                },
+            };
+
+            fields.push(ir::Field {
+                kind: ir::FieldKind::Named {
+                    name: name_of(member),
+                    value: value.expr(sp(member.span)),
+                },
+                span: sp(member.span),
+            });
+
+            reverse.retain(|(old, _, _)| !old.same(value));
+            reverse.push((value, sp(member.span), member.node.as_str()));
+            prev = Some(value);
+        }
+
+        for (value, vspan, member) in reverse {
+            fields.push(ir::Field {
+                kind: ir::FieldKind::Computed {
+                    key: value.expr(vspan),
+                    value: ir::Expr::string(member, vspan),
+                },
+                span: vspan,
+            });
+        }
+
+        Ok(vec![ir::Stmt::local(
+            vec![ir::LocalName::plain(name_of(name))],
+            vec![ir::Expr::table(fields, span)],
+            span,
+        )])
     }
 
     /// 赋值：`=` 直通，`+=` 之类展开成 `目标 = 目标 op 值`。
@@ -1573,6 +1658,63 @@ fn set_field(obj: ir::Expr, field: &str, value: ir::Expr, span: ir::Span) -> ir:
     ir::Stmt::assign(vec![ir::Expr::dot(obj, field, span)], vec![value], span)
 }
 
+/// 枚举成员的值：编译期就算好的数字。
+///
+/// Sun 的数字字面量只有 `[0-9]+(\.[0-9]+)?` 两种形状（见 lexer 的 `NUMBER`），
+/// 所以这里只有整数/浮点两条路，不用管十六进制和指数写法。
+#[derive(Clone, Copy, Debug)]
+enum EnumValue {
+    Int(i64),
+    Float(f64),
+}
+
+impl EnumValue {
+    fn parse(text: &str, span: ir::Span) -> Result<Self, Error> {
+        if text.contains('.') {
+            text.parse::<f64>()
+                .map(EnumValue::Float)
+                .map_err(|_| Error::new(format!("枚举值 `{}` 不是合法的数字", text), span))
+        } else {
+            text.parse::<i64>().map(EnumValue::Int).map_err(|_| {
+                Error::new(format!("枚举值 `{}` 超出 64 位整数范围", text), span)
+            })
+        }
+    }
+
+    /// 下一个隐式成员的值：整数加 1 保持整数，浮点加 1 保持浮点。
+    fn succ(self, span: ir::Span) -> Result<Self, Error> {
+        match self {
+            EnumValue::Int(v) => v
+                .checked_add(1)
+                .map(EnumValue::Int)
+                .ok_or_else(|| Error::new("枚举的隐式值超出 64 位整数范围", span)),
+            EnumValue::Float(v) => Ok(EnumValue::Float(v + 1.0)),
+        }
+    }
+
+    /// 反向表的两个键在 Lua 里是不是同一个（`1` 和 `1.0` 是同一个键）。
+    fn same(self, other: EnumValue) -> bool {
+        match (self, other) {
+            (EnumValue::Int(a), EnumValue::Int(b)) => a == b,
+            (a, b) => a.to_f64() == b.to_f64(),
+        }
+    }
+
+    fn to_f64(self) -> f64 {
+        match self {
+            EnumValue::Int(v) => v as f64,
+            EnumValue::Float(v) => v,
+        }
+    }
+
+    fn expr(self, span: ir::Span) -> ir::Expr {
+        match self {
+            EnumValue::Int(v) => ir::Expr::int(v, span),
+            EnumValue::Float(v) => ir::Expr::float(v, span),
+        }
+    }
+}
+
 /// 类成员不能占用的两个名字：`new`（编译器生成的构造入口）和 `__index`
 /// （类表到实例的索引链，占了它整个类的方法就都找不到了）。
 fn check_member_name(name: &ast::StringNode) -> Result<(), Error> {
@@ -1795,6 +1937,8 @@ fn top_uses_vararg(top: &ast::TopNode) -> bool {
                     _ => false,
                 })
         }
+        // `enum` 的成员只有名字和数字字面量，碰不到 `...`
+        ast::Top::Enum { .. } => false,
     }
 }
 

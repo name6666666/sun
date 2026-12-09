@@ -2017,3 +2017,105 @@ print(Inner);
         assert_eq!(stdout, "7\t42\n5\n1\nnil");
     }
 }
+
+// ---------------------------------------------------------------------------
+// enum
+// ---------------------------------------------------------------------------
+
+/// 枚举就落成一张双向表：名字 → 值、值 → 名字，隐式的值在编译期数好。
+#[test]
+fn enum_lowers_to_two_way_table() {
+    assert_eq!(
+        lua("enum Test { A, B = 2, C }"),
+        "local Test = {A = 0, B = 2, C = 3, [0] = \"A\", [2] = \"B\", [3] = \"C\"}\n"
+    );
+    // 空枚举就是空表
+    assert_eq!(lua("enum Empty {}"), "local Empty = {}\n");
+    // 显式值会重置隐式序列
+    assert_eq!(
+        lua("enum E { A = 5, B, C = 1.5, D }"),
+        "local E = {A = 5, B = 6, C = 1.5, D = 2.5, [5] = \"A\", [6] = \"B\", [1.5] = \"C\", [2.5] = \"D\"}\n"
+    );
+}
+
+/// 用户给的例子原样跑：正反两向都对上，中间没定义的值是 nil。
+#[test]
+fn enum_matches_the_intended_structure_at_runtime() {
+    let src = r#"
+enum Test {
+    A, B = 2, C
+}
+print(Test.A, Test.B, Test.C);
+print(Test[0], Test[2], Test[3]);
+print(Test[1]);
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "0\t2\t3\nA\tB\tC\nnil");
+    }
+}
+
+/// 同值成员只留最后一个做反向映射（TS 的枚举也是后写的覆盖前面的）。
+#[test]
+fn enum_duplicate_values_keep_the_last_member() {
+    assert_eq!(
+        lua("enum E { A = 1, B = 1 }"),
+        "local E = {A = 1, B = 1, [1] = \"B\"}\n"
+    );
+    let src = r#"
+enum E { A = 1, B = 1 }
+print(E.A, E.B, E[1]);
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "1\t1\tB");
+    }
+}
+
+/// 成员名可以是 Lua 关键字：正向上退成方括号键，反向的值只是个字符串。
+#[test]
+fn enum_keyword_members_use_brackets() {
+    let src = r#"
+enum K {
+    end, local = 3
+}
+print(K["end"], K["local"], K[0], K[3]);
+"#;
+    let out = lua(src);
+    assert!(
+        out.contains(r#"local K = {["end"] = 0, ["local"] = 3, [0] = "end", [3] = "local"}"#),
+        "{}",
+        out
+    );
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "0\t3\tend\tlocal");
+    }
+}
+
+/// 枚举是一次声明，不是常量：可以重新赋值；也可以在块里定义，出了块就没了。
+#[test]
+fn enum_is_a_block_statement() {
+    let src = r#"
+enum E { A }
+E = nil;
+do {
+    enum Inner { X, Y }
+    print(Inner.X, Inner.Y, Inner[1]);
+}
+print(Inner);
+"#;
+    if let Some(stdout) = run(src) {
+        // `Inner[1]` 是第二个成员的名字
+        assert_eq!(stdout, "0\t1\tY\nnil");
+    }
+    // 同名 `const` 被这次声明遮蔽，不算改常量
+    lua_no_attrs("let const E = 1; enum E { A }");
+}
+
+/// 成员重名、值越界都要在编译期说清楚。
+#[test]
+fn enum_rejects_duplicate_names_and_overflow() {
+    assert!(err("enum E { A, A }").contains("出现了两次"));
+    // 字面量本身就超出 i64
+    assert!(err("enum E { A = 9223372036854775808 }").contains("64 位"));
+    // 隐式加 1 溢出
+    assert!(err("enum E { A = 9223372036854775807, B }").contains("64 位"));
+}
