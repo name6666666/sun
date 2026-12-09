@@ -2124,22 +2124,22 @@ fn enum_rejects_duplicate_names_and_overflow() {
 // 标签
 // ---------------------------------------------------------------------------
 
-/// 带标签的循环：`break $L` 落在循环**后面**，`continue $L` 落在循环体**末尾**，
+/// 带标签的循环：`break L` 落在循环**后面**，`continue L` 落在循环体**末尾**，
 /// 两者都是 `goto`，所以从内层循环跳出去也不用一层层 `break`。
 #[test]
 fn labeled_loops_jump_to_their_own_labels() {
     let src = r#"
-$outer: for i = 0 -> 2 {
+label outer: for i = 0 -> 2 {
     for j = 0 -> 2 {
-        if j == 1 { continue $outer; }
+        if j == 1 { continue outer; }
         print("a", i, j);
     }
 }
 print("mid");
-$L: while true {
+label L: while true {
     try {
         print("b");
-        break $L;
+        break L;
     } catch e { }
     print("never");
 }
@@ -2160,10 +2160,10 @@ print("end");
 #[test]
 fn labeled_block_only_breaks() {
     let src = r#"
-$L: do {
+label L: do {
     print("in");
     try {
-        break $L;
+        break L;
     } catch e { }
     print("never");
 }
@@ -2174,10 +2174,10 @@ print("after");
     if let Some(stdout) = run(src) {
         assert_eq!(stdout, "in\nafter");
     }
-    let msg = err("$L: do { continue $L; }");
-    // 提示里两边都带上 `$`，用户照着抄就能用
-    assert!(msg.contains("只能 `break $L`"), "实际消息：{}", msg);
-    assert!(msg.contains("不能 `continue $L`"), "实际消息：{}", msg);
+    let msg = err("label L: do { continue L; }");
+    // 提示里两边都带上单引号，用户照着抄就能用
+    assert!(msg.contains("只能 `break L`"), "实际消息：{}", msg);
+    assert!(msg.contains("不能 `continue L`"), "实际消息：{}", msg);
 }
 
 /// 不带标签的 `break` 仍然只认循环：中间的 `do` 块不算，直接跳出最内层循环。
@@ -2187,7 +2187,7 @@ fn unlabeled_break_skips_do_blocks() {
 let n = 0;
 while n < 3 {
     n += 1;
-    $L: do {
+    label L: do {
         if n == 2 { break; }
         print("n", n);
     }
@@ -2195,7 +2195,7 @@ while n < 3 {
 }
 "#;
     let out = lua(src);
-    // 这层 `do` 块没有任何 `break $L`，就不该生成落点标签
+    // 这层 `do` 块没有任何 `break L`，就不该生成落点标签
     assert!(!out.contains("__sun_internal_done"), "{}", out);
     if let Some(stdout) = run(src) {
         assert_eq!(stdout, "n\t1\nbody\t1");
@@ -2207,28 +2207,28 @@ while n < 3 {
 #[test]
 fn labels_escape_try_closures() {
     let src = r#"
-$A: while true {
+label A: while true {
     try {
         try {
-            break $A;
+            break A;
         } catch e { print("inner"); }
     } catch e2 { print("outer"); }
     print("never2");
 }
 print("ok");
-$M: for i = 0 -> 2 {
+label M: for i = 0 -> 2 {
     for j = 0 -> 2 {
         try {
-            if j == 1 { continue $M; }
+            if j == 1 { continue M; }
             print("m", i, j);
         } catch e { }
     }
 }
 print("end");
 try {
-    $L: do {
+    label L: do {
         print("in");
-        break $L;
+        break L;
         print("never");
     }
 } catch e { }
@@ -2247,12 +2247,12 @@ try {
 #[test]
 fn labels_shadow_by_innermost() {
     let src = r#"
-$A: while true {
-    $A: while true {
-        break $A;
+label A: while true {
+    label A: while true {
+        break A;
     }
     print("inner done");
-    break $A;
+    break A;
 }
 print("shadow ok");
 "#;
@@ -2266,9 +2266,9 @@ print("shadow ok");
 fn labeled_repeat_until_continues_to_condition() {
     let src = r#"
 let n = 0;
-$R: do {
+label R: do {
     n += 1;
-    if n == 2 { continue $R; }
+    if n == 2 { continue R; }
     print("r", n);
 } until n >= 3;
 "#;
@@ -2280,15 +2280,15 @@ $R: do {
 /// 标签不跨函数：函数体里跳外层标签是编译错误（帧栈在函数边界清空）。
 #[test]
 fn labels_do_not_cross_functions() {
-    assert!(err("$L: while true { function f() { break $L; } }").contains("找不到标签"));
-    assert!(err("$L: do { function f() { break $L; } }").contains("找不到标签"));
-    assert!(err("$L: do { function f() { break; } }").contains("只能出现在循环里"));
-    let msg = err("break $nope;");
-    assert!(msg.contains("找不到标签 `$nope`"), "实际消息：{}", msg);
-    // 顺带提示标签在哪儿写
-    assert!(msg.contains("`$nope:`"), "实际消息：{}", msg);
+    assert!(err("label L: while true { function f() { break L; } }").contains("找不到标签"));
+    assert!(err("label L: do { function f() { break L; } }").contains("找不到标签"));
+    assert!(err("label L: do { function f() { break; } }").contains("只能出现在循环里"));
+    let msg = err("break nope;");
+    assert!(msg.contains("找不到标签 `nope`"), "实际消息：{}", msg);
+    // 顺带提示标签在哪儿写（声明处要带 `label`）
+    assert!(msg.contains("`label nope:`"), "实际消息：{}", msg);
     // 有带标签的 `do` 块时，裸 `break` 报错会提示写法
-    assert!(err("$L: do { break; }").contains("`break $L`"));
+    assert!(err("label L: do { break; }").contains("`break L`"));
 }
 
 /// `repeat` 里的标签跳转（含穿出 try 闭包）：`continue` 回到 `until` 之前，
@@ -2297,11 +2297,11 @@ fn labels_do_not_cross_functions() {
 fn labels_work_in_repeat_with_try() {
     let src = r#"
 let n = 0;
-$R: do {
+label R: do {
     n += 1;
     try {
-        if n == 2 { continue $R; }
-        if n == 4 { break $R; }
+        if n == 2 { continue R; }
+        if n == 4 { break R; }
     } catch e { }
     print("r", n);
 } until n >= 5;
@@ -2332,21 +2332,27 @@ print(i);
     }
 }
 
-/// 标签必须带 `$`：没有 `$` 的 `L:` 会被当成方法调用语句的开头，`break L;` 也不是
-/// 「跳到标签 L」——两者都是解析错误，正好不会有歧义。
+/// 标签声明必须带 `label` 关键字：没有它的 `L:` 会被当成方法调用语句的开头。
+/// `break L;` 里的 `L` 不需要关键字（`break` 后面的 `IDENT` 没有别的解释）。
 #[test]
-fn label_syntax_requires_dollar() {
-    assert!(err("$L: do { break L; }").contains("意外的"));
-    assert!(err("L: do { break $L; }").contains("意外的"));
+fn label_syntax_requires_keyword() {
+    // 合法写法：声明处带 `label`，引用处只写名字
+    lua_no_attrs("label L: do { break L; }");
+    // 漏掉 `label`：`L:` 被当成方法调用语句开头，后面跟着关键字 `do` → 解析错误
+    let msg = err("L: do { break L; }");
+    assert!(msg.contains("意外的"), "实际消息：{}", msg);
+    // 引用侧不需要关键字，但名字必须在外层有声明
+    let msg = err("break nope;");
+    assert!(msg.contains("找不到标签 `nope`"), "实际消息：{}", msg);
 }
 
-/// 标签名不参与变量重命名，所以 Lua 关键字也能当标签名（用反引号标识符写就行）。
+/// 标签名不参与变量重命名，所以 Lua 关键字也能当标签名（用 `#` 前缀的任意标识符写就行）。
 #[test]
 fn label_names_may_be_a_keyword() {
     let src = r#"
-$`end`: do {
+label #end: do {
     print("in");
-    break $`end`;
+    break #end;
     print("never");
 }
 print("after");
@@ -2356,4 +2362,75 @@ print("after");
     if let Some(stdout) = run(src) {
         assert_eq!(stdout, "in\nafter");
     }
+}
+
+// ---------------------------------------------------------------------------
+// 词汇：`#名字` 任意标识符、`--` 行注释、块注释
+// ---------------------------------------------------------------------------
+
+/// `#名字` 是「任意标识符」：`#` 只是解码时剥掉的前缀，Sun 关键字、Lua 关键字
+/// 都能当变量名、表键、函数名，落到 Lua 侧再统一改名／改方括号键。
+#[test]
+fn hash_prefix_marks_any_identifier() {
+    let src = r#"
+let #end = 1;
+let #local = 2;
+let #if = 3;
+let t = {#end = 10, #local = 20};
+print(#end + #local + #if, t.end, t.local);
+function #do() { return 4; }
+class K { #local() { return 5; } }
+print(#do(), K.new():#local());
+"#;
+    let out = lua(src);
+    // 变量类（含函数名）：Lua 关键字改名，前缀统一是内部命名空间
+    assert!(out.contains("local __sun_internal_kw_end = 1"), "{}", out);
+    assert!(out.contains("local __sun_internal_kw_local = 2"), "{}", out);
+    assert!(out.contains("function __sun_internal_kw_do()"), "{}", out);
+    // 字段类、方法类：关键字退成方括号键
+    assert!(out.contains(r#"{["end"] = 10, ["local"] = 20}"#), "{}", out);
+    assert!(out.contains(r#"K["local"] = function(self)"#), "{}", out);
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "6\t10\t20\n4\t5");
+    }
+}
+
+/// `--` 到行尾是注释；块注释里可以随便写 `*`（`/* **/` 这种也要过）。
+#[test]
+fn dash_comments_and_star_block_comments() {
+    let src = r#"
+-- 行注释：一直到换行
+let x = 1; -- 行尾注释
+/* 2 * 3 ** 4 */
+let y = 2 * 3; /* 夹在中间 */ print(x + y);
+/**/
+/* 单独一颗星 * 后面还有字 */
+print("done");
+"#;
+    let out = lua(src);
+    // 注释内容不该有一星半点漏进生成代码
+    assert!(!out.contains("行注释"), "{}", out);
+    assert!(!out.contains("2 * 3 ** 4"), "{}", out);
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "7\ndone");
+    }
+}
+
+/// `--` 是注释，但 `-=`、单个 `-` 仍是运算符：最长匹配不会把 `a -= 1` 吃掉。
+#[test]
+fn dash_does_not_eat_minus_operators() {
+    let src = "let a = 3;\na -= 1;\nprint(a - -1);\n";
+    let out = lua(src);
+    assert!(out.contains("a = a - 1"), "{}", out);
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "3");
+    }
+}
+
+/// `#` 不再是注释：单独一个 `#` 只能报词法错误，`#名字` 才是标识符。
+#[test]
+fn hash_alone_is_not_a_comment() {
+    assert!(err("# 注释\nlet x = 1;").contains("词法错误"));
+    // 反过来，`a--1` 里 `--1` 是注释，表达式就此断掉（和 Lua 一样，减负数要空格）
+    assert!(err("let a = 3;\nlet b = a--1;\n").contains("源码意外结束"));
 }

@@ -12,10 +12,10 @@
 //!   Sun 的优先级和 Lua 不完全一样（`..` 在 Sun 里和 `+` 同级、`&&`/`||` 同级），
 //!   但因为 IR 保住了**树形**，printer 该加括号的地方自己会加，语义不会跑偏。
 //! * **`continue` / 带标签的跳转用 `goto` 展开**：每层循环、每个带标签的 `do` 块
-//!   （源码写法 `$L: while ...` / `$L: do ...`，跳出时写 `break $L;`、跨越到下一轮
-//!   写 `continue $L;`）都是一个跳转目标，各有两个落点——`break $L` 落在构造**后面**，
-//!   `continue $L` 落在循环体**末尾**。落点标签按需生成（没人跳过来就不插），名字带
-//!   编号不会和用户标识符撞。
+//!   （源码写法 `label L: while ...` / `label L: do ...`，跳出时写 `break L;`、跨越
+//!   到下一轮写 `continue L;`）都是一个跳转目标，各有两个落点——`break L` 落在构造
+//!   **后面**，`continue L` 落在循环体**末尾**。落点标签按需生成（没人跳过来就不插），
+//!   名字带编号不会和用户标识符撞。
 //! * **`try` 的受保护块进闭包**：`pcall`/`xpcall` 只吃函数，所以 `try { ... }`
 //!   的块被包成 `function() end`。闭包会把 `return` / `break` / `continue` 截住，
 //!   于是 `return` 改成「存表 + 置标志 + `return`」，`break` / `continue` 改成
@@ -74,13 +74,13 @@ struct Escapes {
 
 /// 一层可以当跳转目标的构造：循环，或者带标签的 `do` 块。
 ///
-/// Sun 的标签（`$L:`）只服务于 `break $L` / `continue $L`，所以每层只需要两个落点：
-/// `break $L` 落在构造**后面**，`continue $L` 落在循环体**末尾**。两个落点都按需生成
+/// Sun 的标签（`label L:`）只服务于 `break L` / `continue L`，所以每层只需要两个落点：
+/// `break L` 落在构造**后面**，`continue L` 落在循环体**末尾**。两个落点都按需生成
 /// （没人跳过来就不插，生成代码保持干净）。
 struct Frame {
     /// 是不是循环。`do` 块只能 `break`，不能 `continue`。
     is_loop: bool,
-    /// 源码里 `$L:` 写的标签名（不带 `$`；不带标签的循环这里是 `None`）
+    /// 源码里 `label L:` 写的标签名（`label` 后面那个；不带标签的循环这里是 `None`）
     name: Option<String>,
     /// 建这层时的 try 闭包深度：跳到这里要穿过几层 `pcall` 闭包
     boundary: usize,
@@ -412,7 +412,7 @@ impl Lowerer {
                     let inner = self.scoped_block(&body.node, span, &[])?;
                     return Ok(vec![ir::Stmt::new(ir::StmtKind::Do(inner), span)]);
                 };
-                // 带标签的块：`break $标签` 落在块后面（`continue $标签` 不行，见 `resolve_jump`）
+                // 带标签的块：`break 标签` 落在块后面（`continue 标签` 不行，见 `resolve_jump`）
                 let index = self.push_frame(Some(label), false, span);
                 let inner = self.scoped_block(&body.node, span, &[]);
                 let frame = self.pop_frame(index);
@@ -1005,14 +1005,14 @@ impl Lowerer {
                         let name = f.name.as_deref().unwrap_or("");
                         Error::new(
                             format!(
-                                "`break` 只能跳出循环；要跳出带标签的 `do` 块请写 `break ${name}`"
+                                "`break` 只能跳出循环；要跳出带标签的 `do` 块请写 `break {name}`"
                             ),
                             span,
                         )
                     }
                     // `continue` 走到这儿说明栈里根本没有循环（有循环的话上面的
                     // `rposition` 早就找到了）；此时旁边的标签只可能标在 `do` 块上，
-                    // 提示 `continue $名` 反而是误导，所以只报「不在循环里」。
+                    // 提示 `continue 名` 反而是误导，所以只报「不在循环里」。
                     _ => Error::new(format!("`{}` 只能出现在循环里", kind.verb()), span),
                 }
             });
@@ -1029,7 +1029,7 @@ impl Lowerer {
                 let name = &label.node;
                 Err(Error::new(
                     format!(
-                        "标签 `${name}` 标的是 `do` 块：只能 `break ${name}`，不能 `continue ${name}`（`do` 块没有下一轮）"
+                        "标签 `{name}` 标的是 `do` 块：只能 `break {name}`，不能 `continue {name}`（`do` 块没有下一轮）"
                     ),
                     sp(label.span),
                 ))
@@ -1039,7 +1039,7 @@ impl Lowerer {
                 let (name, verb) = (label.node.as_str(), kind.verb());
                 Err(Error::new(
                     format!(
-                        "找不到标签 `${name}`：`{verb} ${name}` 只能跳到外层同名标签上（标签在声明处写 `${name}:`）"
+                        "找不到标签 `{name}`：`{verb} {name}` 只能跳到外层同名标签上（标签在声明处写 `label {name}:`）"
                     ),
                     sp(label.span),
                 ))

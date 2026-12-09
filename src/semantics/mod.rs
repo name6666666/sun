@@ -25,8 +25,8 @@
 //! `enum` 也是一张普通表，只不过同时带正反两向：`{A = 0, [0] = "A"}`，
 //! 隐式的值在编译期数好（详见 [`lower`]）。
 //!
-//! 标签（`$L: while ...`，引用时写 `break $L` / `continue $L`）只服务于这两个跳转：
-//! `break $L` 落在构造**后面**，`continue $L` 落在循环体**末尾**，都落成 `goto`
+//! 标签（`label L: while ...`，引用时写 `break L` / `continue L`）只服务于这两个跳转：
+//! `break L` 落在构造**后面**，`continue L` 落在循环体**末尾**，都落成 `goto`
 //! （`do` 块只能 `break`——它没有「下一轮」）。要穿出 `try` 的 `pcall` 闭包时，
 //! 目标编号先存进 `{prefix}esc`，由那层 try 的收尾代码按编号派发（详见 [`lower`]）。
 //!

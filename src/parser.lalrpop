@@ -8,9 +8,9 @@ match {
     "function", "return", "let", "break", "continue", "in", "do",
     "true", "false", "nil", "lenof", "for", "while", "if", "else",
     "until", "const", "defer", "try", "catch", "by", "class", "throw",
-    "import", "extends", "as", "static", "enum",
+    "import", "extends", "as", "static", "enum", "label",
     "+=", "-=", "*=", "/=", "//=", "..=", "%=", "&=", "|=", "^=", ">>=", "<<=", "//",
-    "&&=", "||=", "**=", "@", "$",
+    "&&=", "||=", "**=", "@",
     "...", "..", ":", ",", ";", "==", "=", ".", "!=", "->",
     "!", "~", "+", "-", "**", "*", "/", "%", ">=", "<=", "||", "&&", "|", "&",
     "^", ">>", "<<", "<", ">", "?",
@@ -18,15 +18,15 @@ match {
     "[", "]",
     "{", "}",
     r"[0-9]+(\.[0-9]+)?" => NUMBER,
-    r"`(\p{XID_Start}|_)\p{XID_Continue}*`" => ARBITRARY_IDENT,
+    r"#(\p{XID_Start}|_)\p{XID_Continue}*" => ARBITRARY_IDENT,
     r"(\p{XID_Start}|_)\p{XID_Continue}*" => IDENT,
     r#""([^"\\]|\\.)*""# => DOUBLE_STR,
     r#"'([^'\\]|\\.)*'"# => SINGLE_STR,
     r#"r"([^"\\]|\\.)*""# => R_DOUBLE_STR,
     r#"r'([^'\\]|\\.)*'"# => R_SINGLE_STR,
     r"\s" => {},
-    r"#[^\n]*" => {},
-    r"/\*[^*]*\*/" => {}
+    r"--[^\n]*" => {},
+    r"/\*([^*]|\*+[^*/])*\*+/" => {},
 }
 
 Node<T>: Node<T> = {
@@ -70,7 +70,7 @@ BraceSeq<T>: Vec<T> = {
 
 _Ident: String = {
     IDENT => <>.to_string(),
-    <s:ARBITRARY_IDENT> => s.get(1..s.len().saturating_sub(1)).unwrap_or("").to_string()
+    <s:ARBITRARY_IDENT> => s.get(1..s.len()).unwrap_or("").to_string()
 }
 Ident = Node<_Ident>;
 
@@ -250,9 +250,9 @@ _Top: Top = {
     },
     <targets:Seq<AssignTarget>> <op:AssignOp> <values:Seq<Expr>> ";" => Top::Assign{targets, op, values},
     "return" <Seq<Expr>> ";" => Top::Return{values: <>},
-    "break" <("$" <Ident>)?> ";" => Top::Break(<>),
-    "continue" <("$" <Ident>)?> ";" => Top::Continue(<>),
-    <label:("$" <Ident> ":")?> "do" <body:Block> <until:("until" <Expr> ";")?> => match until {
+    "break" <Ident?> ";" => Top::Break(<>),
+    "continue" <Ident?> ";" => Top::Continue(<>),
+    <label:("label" <Ident> ":")?> "do" <body:Block> <until:("until" <Expr> ";")?> => match until {
         None => Top::Block{label, body},
         Some(expr) => Top::RepeatUntil{label, body, cond: expr}
     },
@@ -264,9 +264,9 @@ _Top: Top = {
         },
         r#else
     },
-    <label:("$" <Ident> ":")?> "while" <cond:Expr> <body:Block> => Top::While{label, cond, body},
-    <label:("$" <Ident> ":")?> "for" <vars:Seq<(Ident (":" <OpExpr3>)?)>> "in" <values:Seq<Expr>> <body:Block> => Top::ForIn{label, vars, values, body},
-    <label:("$" <Ident> ":")?> "for" <var:Ident> "=" <start:Expr> "->" <end:Expr> <step:("by" <Expr>)?> <body:Block> => Top::For{
+    <label:("label" <Ident> ":")?> "while" <cond:Expr> <body:Block> => Top::While{label, cond, body},
+    <label:("label" <Ident> ":")?> "for" <vars:Seq<(Ident (":" <OpExpr3>)?)>> "in" <values:Seq<Expr>> <body:Block> => Top::ForIn{label, vars, values, body},
+    <label:("label" <Ident> ":")?> "for" <var:Ident> "=" <start:Expr> "->" <end:Expr> <step:("by" <Expr>)?> <body:Block> => Top::For{
         label, var, start, end, step, body
     },
     <target:Atom> <args:ParenSeq<Expr>> ";" => Top::Call{target, args},
