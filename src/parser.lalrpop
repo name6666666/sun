@@ -7,8 +7,8 @@ grammar;
 match {
     "function", "return", "let", "break", "continue", "in", "do",
     "true", "false", "nil", "lenof", "for", "while", "if", "else",
-    "until", "const", "defer", "try", "catch", "by", "class", "finally",
-    "async", "throw", "yield",
+    "until", "const", "defer", "try", "catch", "by", "class", "throw",
+    "import", "extends",
     "+=", "-=", "*=", "/=", "//=", "..=", "%=", "&=", "|=", "^=", ">>=", "<<=", "//",
     "&&=", "||=", "**=", "@",
     "...", "..", ":", ",", ";", "==", "=", ".", "!=", "->",
@@ -269,6 +269,15 @@ _Top: Top = {
     <target:Atom> ":" <name:Ident> <args:ParenSeq<Expr>> ";" => Top::MethodCall{target, name, args},
     "try" <try_body:Block> "catch" <catch:Ident> <by:("by" <Expr>)?> <catch_body:Block> => Top::Try{
         try_body, catch, by, catch_body
+    },
+    "throw" <value:Expr> <offset:("->" <Expr>)?> ";" => Top::Throw{value, offset},
+    "import" <first:Ident> <rest:("." <Ident>)*> <items:("->" Seq<Ident>)?> => Top::Import{
+        path: {
+            let mut vec = vec![first];
+            vec.extend(rest);
+            vec
+        },
+        items
     }
 }
 Top = Node<_Top>;
