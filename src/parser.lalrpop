@@ -267,8 +267,8 @@ _Top: Top = {
     },
     <target:Atom> <args:ParenSeq<Expr>> ";" => Top::Call{target, args},
     <target:Atom> ":" <name:Ident> <args:ParenSeq<Expr>> ";" => Top::MethodCall{target, name, args},
-    "try" <try_body:Block> "catch" <catch:Ident> <by:("by" <Expr>)?> <catch_body:Block> <finally:("finally" <Block>)?> => Top::Try{
-        try_body, catch, by, catch_body, finally
+    "try" <try_body:Block> "catch" <catch:Ident> <by:("by" <Expr>)?> <catch_body:Block> => Top::Try{
+        try_body, catch, by, catch_body
     }
 }
 Top = Node<_Top>;

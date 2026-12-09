@@ -149,7 +149,7 @@ pub enum Top {
     },
     Call{target: ExprNode, args: Vec<ExprNode>},
     MethodCall{target: ExprNode, name: StringNode, args: Vec<ExprNode>},
-    Try{try_body: BlockNode, catch: StringNode, by: Option<ExprNode>, catch_body: BlockNode, finally: Option<BlockNode>}
+    Try{try_body: BlockNode, catch: StringNode, by: Option<ExprNode>, catch_body: BlockNode}
 }
 
 pub type Block = Vec<TopNode>;

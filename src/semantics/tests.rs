@@ -743,6 +743,15 @@ fn luajit(code: &str) -> Option<std::process::Output> {
         .ok()
 }
 
+/// 跑一段 JS，用来把 try/catch 的行为和 JS 对照；没装 node 时返回 None。
+fn node(js: &str) -> Option<std::process::Output> {
+    std::process::Command::new("node")
+        .arg("-e")
+        .arg(js)
+        .output()
+        .ok()
+}
+
 /// 生成 + 执行，返回标准输出；没装 luajit 时返回 None。
 fn run(src: &str) -> Option<String> {
     let out = emit(src, "").unwrap();
@@ -822,7 +831,18 @@ print(n);
 
 
 // ---------------------------------------------------------------------------
-// try / catch / finally
+// try / catch [by h]
+//
+// 语义**以 JS 的 `try { B } catch (e) { C }` 为准**，逐条对：
+//   1. B 正常结束 → C 不跑
+//   2. B 抛错 → C 拿到 e；C 正常结束 → 错被吞掉，继续往下
+//   3. C 自己抛错 → 原样往外冒（不重抛、不额外套位置）
+//   4. B 里 return/break/continue → C 不跑，跳转落在外层
+//   5. C 里 return/break/continue → 原生跳转，落在外层（C 不进闭包）
+//   6. e 只活在 C 里，且可赋值
+//   7. 非字符串的抛出值（表、数字、nil）原样传递
+//   8. 嵌套 try：内层 C 抛的错被外层 catch 接住
+// `by h` 是 Sun 自己的（= xpcall 的第二个参数），h 的返回值成为 C 里的 e。
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -835,8 +855,27 @@ fn try_catch_shape() {
     );
     assert!(out.contains("if not __sun_ok then"), "{}", out);
     assert!(out.contains("local e = __sun_err"), "{}", out);
-    // 没有 finally 就不需要第二层守卫
+    // 只有 B 进闭包；C 内联，所以整体只有一处 `function()`
+    assert_eq!(out.matches("function()").count(), 1, "{}", out);
+    // 没有 finally，也就没有守卫 pcall 和重抛
     assert!(!out.contains("__sun_ok2"), "{}", out);
+    assert!(!out.contains("error(__sun_err"), "{}", out);
+}
+
+/// B 不抛错时 C 不跑（JS 同理）。
+#[test]
+fn catch_is_skipped_without_error() {
+    let src = r#"
+try {
+    print("b");
+} catch e {
+    print("c");
+}
+print("d");
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "b\nd");
+    }
 }
 
 #[test]
@@ -846,18 +885,30 @@ fn try_with_by_uses_xpcall() {
     assert!(out.contains("end, h)"), "{}", out);
 }
 
+/// C 内联：里面的 `break` / `continue` 是原生跳转，不经过逃逸标志。
 #[test]
-fn finally_guards_the_catch() {
-    let out = lua("try { f(); } catch e { g(); } finally { h(); }");
-    // catch 被再包一层 pcall，finally 之后重抛
-    assert!(
-        out.contains("local __sun_ok2, __sun_err2 = pcall(function()"),
-        "{}",
-        out
-    );
-    assert!(out.contains("error(__sun_err2, 0)"), "{}", out);
-    // finally 自成一层作用域
-    assert!(out.contains("do\n    h()\nend"), "{}", out);
+fn catch_body_jumps_are_native() {
+    let src = r#"
+for i = 0 -> 4 {
+    try {
+        error("x");
+    } catch e {
+        if i == 1 { continue; }
+        if i == 3 { break; }
+        print("c", i);
+    }
+}
+print("done");
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "c\t0\nc\t2\ndone");
+    }
+    let out = lua(src);
+    // C 里的跳转不再置标志（只有 B 这种在闭包里的才需要）
+    assert!(!out.contains("__sun_brk"), "{}", out);
+    assert!(!out.contains("__sun_cont"), "{}", out);
+    // 整段 try 只有 B 那一处 `function()`
+    assert_eq!(out.matches("function()").count(), 1, "{}", out);
 }
 
 #[test]
@@ -881,47 +932,86 @@ function f() {
     );
 }
 
+/// B 抛错、C 正常结束 → 错被吞掉，后面的代码继续跑（JS 同理）。
 #[test]
-fn try_catch_finally_runs() {
+fn catch_swallows_and_flow_continues() {
     let src = r#"
 function boom(m) { error(m); }
-try { boom("a"); } catch e { print("c1"); }
-try { print("b"); } catch e { print("c2"); } finally { print("f2"); }
-try { boom("c"); } catch e { print("c3"); } finally { print("f3"); }
-function f() {
-    try {
-        return "ret";
-    } catch e {
-        return "caught";
-    } finally {
-        print("f4");
-    }
+try {
+    boom("a");
+    print("never");
+} catch e {
+    print("c1");
 }
-print(f());
+print("after");
 "#;
     if let Some(stdout) = run(src) {
-        assert_eq!(stdout, "c1\nb\nf2\nc3\nf3\nf4\nret");
+        assert_eq!(stdout, "c1\nafter");
     }
 }
 
-/// 返回值里带 `nil` 时不能丢个数（`{n = 2, nil, 2}` 靠 `n` 记长度）。
+/// C 自己抛的错原样往外冒：不包装、不添位置（旧版有 finally 时这里是
+/// `error(__sun_err2, 0)` 重抛，traceback 会丢）。
 #[test]
-fn return_through_finally_keeps_values() {
+fn error_in_catch_propagates_unwrapped() {
     let src = r#"
-function g() {
+try {
     try {
-        return nil, 2, nil;
+        error("inner");
     } catch e {
-        return "caught";
-    } finally {
-        print("fin");
+        error("second");
     }
+} catch e2 {
+    print(e2);
 }
-print(g());
+print("after");
 "#;
     if let Some(stdout) = run(src) {
-        assert_eq!(stdout, "fin\nnil\t2\tnil");
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 2, "{}", stdout);
+        assert!(lines[0].ends_with(": second"), "{}", lines[0]);
+        assert_eq!(lines[1], "after");
     }
+    let out = lua(src);
+    assert!(!out.contains("error(__sun_err"), "{}", out);
+}
+
+/// 抛出的值原样传给 `e`：和 `pcall` 的第二个返回值**逐位相等**，try/catch 不加工。
+///
+/// 不直接断言 `e == 42` 是因为 `error` 对非字符串值的处理随 Lua 版本变：5.1/LuaJIT
+/// 会 `tostring` 后拼上位置（变成字符串），5.2+ 才原样保留。这属于 `error` 的行为，
+/// 不是 try/catch 的；这里要锁的是「C 拿到的就是 pcall 交出来的那个值」。
+#[test]
+fn thrown_values_are_pcall_values_verbatim() {
+    let src = r#"
+function boom(m) { error(m); }
+let t = {k = 7};
+let ok1, err1 = pcall(boom, 42);
+try { boom(42); } catch e { print(e == err1); }
+let ok2, err2 = pcall(boom, t);
+try { boom(t); } catch e { print(e == err2); }
+let ok3, err3 = pcall(boom, nil);
+try { boom(nil); } catch e { print(e == err3, e == nil); }
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "true\ntrue\ntrue\ttrue");
+    }
+}
+
+/// `e` 只活在 C 里：C 里改它不影响外层同名变量。
+#[test]
+fn catch_binding_is_scoped_to_catch() {
+    let src = r#"
+let e = "outer";
+try { error("boom"); } catch e { e = "inner"; print(e); }
+print(e);
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "inner\nouter");
+    }
+    let out = lua(src);
+    assert!(out.contains("local e = __sun_err"), "{}", out);
+    assert!(out.contains("local e = \"outer\""), "{}", out);
 }
 
 /// `return f()` / `return ...` 在 try 里也要原样带出全部值。
@@ -981,67 +1071,254 @@ print(f());
     }
 }
 
-/// catch / finally 里的 `return` / `break` / `continue` 也归外层：catch 有 finally
-/// 时会被包进守卫闭包（为了兜住 C 自己抛的错），跳转同样得穿出去。
+/// `by h`：handler 的返回值成为 C 里的 `e`（JS 没有对应语法，这是 Sun 的扩展）。
 #[test]
-fn jumps_in_catch_and_finally_act_on_the_outer_loop() {
+fn by_handler_transforms_the_error() {
     let src = r#"
-function a() {
-    for i = 0 -> 4 {
-        try {
-            error("x");
-        } catch e {
-            if i == 1 { continue; }
-            if i == 3 { break; }
-            print("ca", i);
-        }
-    }
-    return "a-ok";
+function h(e) { print(e != nil); return "handled"; }
+try {
+    error("x");
+} catch e by h {
+    print(e);
 }
-print(a());
-function b() {
-    for i = 0 -> 4 {
-        try {
-            error("x");
-        } catch e {
-            if i == 1 { continue; }
-            if i == 3 { break; }
-            print("cb", i);
-        } finally {
-            print("fin", i);
-        }
-    }
-    return "b-ok";
-}
-print(b());
-function c() {
-    for i = 0 -> 4 {
-        try {
-            error("x" .. i);
-        } catch e {
-            if i == 2 { return "ret" .. i; }
-            print("cc", i);
-        } finally {
-            print("finc", i);
-        }
-    }
-    return "c-ok";
-}
-print(c());
 "#;
     if let Some(stdout) = run(src) {
-        // 没有 finally：continue 直接跳到循环末尾，break 直接跳出
-        // 有 finally：跳转先记标志，finally 照跑，收尾处再落实
+        // handler 拿到原始错误（非 nil），它的返回值成为 `e`
+        assert_eq!(stdout, "true\nhandled");
+    }
+    let out = lua(r#"try { f(); } catch e by h { print(e); }"#);
+    // handler 就是 xpcall 的第二个参数，原样传进去；C 仍然内联
+    assert!(out.contains("xpcall(function()"), "{}", out);
+    assert_eq!(out.matches("function()").count(), 1, "{}", out);
+}
+
+/// `return` 的**值**也是在 try 里求值的：`return f()` 里 `f` 抛错要被同一个 catch 接住
+/// （JS 同理——表达式属于 try 块的完成过程）。
+#[test]
+fn return_value_evaluation_happens_inside_try() {
+    let src = r#"
+function f() { error("boom"); }
+function g() {
+    try {
+        return f();
+    } catch e {
+        return "caught";
+    }
+}
+print(g());
+function h() {
+    try {
+        return 1, f();
+    } catch e {
+        return "caught2";
+    }
+}
+print(h());
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "caught\ncaught2");
+    }
+}
+
+/// 假值也能被捕获：判断只看 `__sun_ok`，不看错误值本身（`error(false)` / `error(nil)`
+/// 都会让 `__sun_err` 是假值，靠它判断会漏）。
+#[test]
+fn falsy_error_values_are_caught() {
+    let src = r#"
+try { error(false); } catch e { print("caught-false"); }
+try { error(nil); } catch e { print("caught-nil"); }
+print("done");
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "caught-false\ncaught-nil\ndone");
+    }
+}
+
+/// catch 内联，所以 `...` 直接就是外层函数的可变参数（不必再往里透传一层）。
+#[test]
+fn vararg_is_visible_in_catch() {
+    let src = r#"
+function f(...) {
+    try {
+        error("x");
+    } catch e {
+        print("in-catch", ...);
+    }
+}
+f(1, 2, 3);
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "in-catch\t1\t2\t3");
+    }
+}
+
+/// try 是函数（或 chunk）的最后一条语句时，收尾的 `return` 仍然合法；
+/// B 里 `return` 之后的代码永远不会跑（JS 的 unreachable 同理）。
+#[test]
+fn try_as_last_statement_returns_values() {
+    let src = r#"
+function g() {
+    try {
+        return "r";
+        print("unreachable-in-B");
+    } catch e {
+        print("never-catch");
+    }
+}
+print(g());
+function last() {
+    try { return 1, 2; } catch e { return 3, 4; }
+}
+print(last());
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "r\n1\t2");
+    }
+}
+
+/// `by` 的 handler 自己抛错：走 Lua 的 xpcall 规则——handler 挂掉后
+/// catch 拿到的是 `error in error handling`，而不是原来的错。
+#[test]
+fn erroring_by_handler_yields_error_in_error_handling() {
+    let src = r#"
+function h(e) { error("handler-boom"); }
+try { error("orig"); } catch e by h { print(e); }
+print("done");
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "error in error handling\ndone");
+    }
+}
+
+/// 多层块（`do` / `while` / `for` / `do..until`）里的 try：跳转落在各自的目标层，
+/// 不会多跳一层也不会少跳一层。
+#[test]
+fn jumps_target_the_right_loop_layer() {
+    let src = r#"
+function a() {
+    do {
+        for i = 0 -> 3 {
+            try {
+                if i == 1 { return "a-ret"; }
+            } catch e {
+            }
+        }
+    }
+    return "a-no";
+}
+print(a());
+let n = 0;
+while n < 5 {
+    n += 1;
+    do {
+        try {
+            if n == 3 { break; }
+            if n == 2 { continue; }
+            print("n", n);
+        } catch e {
+        }
+    }
+    print("tail", n);
+}
+print("end", n);
+let k = 0;
+do {
+    k += 1;
+    try {
+        if k == 2 { continue; }
+        if k == 4 { break; }
+        print("k", k);
+    } catch e {
+    }
+} until k > 10;
+print("kd", k);
+"#;
+    if let Some(stdout) = run(src) {
         assert_eq!(
             stdout,
-            "ca\t0\nca\t2\na-ok\n\
-             cb\t0\nfin\t0\nfin\t1\ncb\t2\nfin\t2\nfin\t3\nb-ok\n\
-             cc\t0\nfinc\t0\ncc\t1\nfinc\t1\nfinc\t2\nret2"
+            "a-ret\nn\t1\ntail\t1\nend\t3\nk\t1\nk\t3\nkd\t4"
         );
     }
 }
 
-/// try 在循环里：`break` / `continue` 得穿出闭包，finally 每次都跑。
+/// 把同一串控制流交给 JS 跑一遍，逐行比对输出。
+///
+/// 覆盖的是 try/catch 的完成状态（completion）：B 正常、B 抛、C 抛、B 返回、
+/// C 返回、B 里 break/continue、C 里 break/continue、内层吞掉外层不跑。
+/// 两边只打印标记，不打印错误对象本身（Lua 的 error 消息带 `文件:行` 前缀，
+/// 这是 `error` 的差异，不是 try 的）。
+#[test]
+fn matches_js_completion_semantics() {
+    let sun_src = r#"
+function boom(m) { error(m); }
+function push(v) { print(v); }
+try { push("1b"); } catch e { push("1c"); }
+try { boom("x"); push("2never"); } catch e { push("2c"); }
+push("2after");
+try {
+    try { boom("x"); } catch e { boom("y"); }
+} catch e2 { push("3outer"); }
+function f1() {
+    try { return "4ret"; } catch e { return "4c"; }
+}
+push(f1());
+function f2() {
+    try { boom("x"); } catch e { return "5c"; }
+}
+push(f2());
+for i = 0 -> 4 {
+    try {
+        if i == 1 { continue; }
+        if i == 3 { break; }
+        push("6" .. i);
+    } catch e { push("6c"); }
+}
+for i = 0 -> 4 {
+    try { error("x"); } catch e {
+        if i == 1 { continue; }
+        if i == 3 { break; }
+        push("7" .. i);
+    }
+}
+try {
+    try { boom("x"); } catch e { push("8inner"); }
+    push("8after-inner");
+} catch e2 { push("8outer"); }
+"#;
+    let js_src = r#"
+function boom(m) { throw m; }
+function push(v) { console.log(v); }
+try { push("1b"); } catch (e) { push("1c"); }
+try { boom("x"); push("2never"); } catch (e) { push("2c"); }
+push("2after");
+try { try { boom("x"); } catch (e) { boom("y"); } } catch (e2) { push("3outer"); }
+function f1() { try { return "4ret"; } catch (e) { return "4c"; } }
+push(f1());
+function f2() { try { boom("x"); } catch (e) { return "5c"; } }
+push(f2());
+for (let i = 0; i < 4; i++) {
+    try { if (i === 1) continue; if (i === 3) break; push("6" + i); } catch (e) { push("6c"); }
+}
+for (let i = 0; i < 4; i++) {
+    try { boom("x"); } catch (e) { if (i === 1) continue; if (i === 3) break; push("7" + i); }
+}
+try { try { boom("x"); } catch (e) { push("8inner"); } push("8after-inner"); } catch (e2) { push("8outer"); }
+"#;
+    let Some(r) = node(js_src) else {
+        eprintln!("跳过：没找到 node");
+        return;
+    };
+    assert!(
+        r.status.success(),
+        "--- node stderr ---\n{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    let js = String::from_utf8_lossy(&r.stdout).replace("\r\n", "\n").trim().to_string();
+    let Some(sun) = run(sun_src) else { return };
+    assert_eq!(sun, js, "\n--- Sun ---\n{}\n--- JS ---\n{}", sun, js);
+}
+
+/// try 在循环里：B 里的 `break` / `continue` 得穿出闭包，C 不跑。
 #[test]
 fn break_and_continue_escape_try() {
     let src = r#"
@@ -1052,14 +1329,12 @@ for i = 0 -> 4 {
         print("i", i);
     } catch e {
         print("ce");
-    } finally {
-        print("f", i);
     }
 }
 print("done");
 "#;
     if let Some(stdout) = run(src) {
-        assert_eq!(stdout, "i\t0\nf\t0\nf\t1\ni\t2\nf\t2\nf\t3\ndone");
+        assert_eq!(stdout, "i\t0\ni\t2\ndone");
     }
 }
 

@@ -13,10 +13,12 @@
 //!   但因为 IR 保住了**树形**，printer 该加括号的地方自己会加，语义不会跑偏。
 //! * **`continue` 用 `goto` 展开**：循环体里出现过 `continue` 才在末尾补
 //!   `::__continueN::`，标签名带序号，不会和用户标识符撞。
-//! * **`try` 的块进闭包**：`pcall`/`xpcall` 只吃函数，所以受保护的块（以及有
-//!   `finally` 时的 catch）都被包成 `function() end`。闭包会把 `return` /
-//!   `break` / `continue` 截住，于是这三个跳转改成「置逃逸标志 + `return`」，
-//!   由 try 语句后面的收尾代码落实（标志是每个函数一份的局部变量，用前清零）。
+//! * **`try` 的受保护块进闭包**：`pcall`/`xpcall` 只吃函数，所以 `try { ... }`
+//!   的块被包成 `function() end`。闭包会把 `return` / `break` / `continue` 截住，
+//!   于是这三个跳转改成「置逃逸标志 + `return`」，由 try 语句后面的收尾代码落实
+//!   （标志是每个函数一份的局部变量，落实前清零）。
+//!   **catch 块不进闭包**：它内联在 `if not ok then ... end` 里，跳转和抛错都是
+//!   原生行为，和 JS 的 catch 块一致。
 
 use std::collections::HashMap;
 
@@ -422,16 +424,8 @@ impl Lowerer {
                 catch,
                 by,
                 catch_body,
-                finally,
             } => {
-                return self.try_stmt(
-                    span,
-                    try_body,
-                    catch,
-                    by.as_ref(),
-                    catch_body,
-                    finally.as_ref(),
-                );
+                return self.try_stmt(span, try_body, catch, by.as_ref(), catch_body);
             }
         };
 
@@ -551,28 +545,22 @@ impl Lowerer {
     }
 
     // -----------------------------------------------------------------
-    // try / catch / finally
+    // try / catch
     // -----------------------------------------------------------------
 
-    /// `try { B } catch e [by h] { C } [finally { F }]`
+    /// `try { B } catch e [by h] { C }`。
     ///
-    /// 展开成（没有 finally 时只有前两段）：
+    /// 展开只有三块：
     ///
     /// ```lua
-    /// local __sun_ok, __sun_err = pcall(function() B end)              -- 或 xpcall(fn, h)
-    /// local __sun_ok2, __sun_err2 = pcall(function()                   -- 只为兜住 C 里的错
-    ///     if not __sun_ok then
-    ///         local e = __sun_err
-    ///         C
-    ///     end
-    /// end)
-    /// do F end
-    /// if not __sun_ok2 then error(__sun_err2, 0) end
+    /// local __sun_ok, __sun_err = pcall(function() B end)   -- 有 by 就是 xpcall(fn, h)
+    /// if not __sun_ok then local e = __sun_err; C end
+    /// -- 收尾：把 B 里逃出去的 return / break / continue 落实
     /// ```
     ///
-    /// 为什么 catch 要再包一层 pcall：不包的话 C 自己抛错会直接冲出这个函数，
-    /// F 就来不及跑。包了以后「B 错 → C 处理」和「C 也错」两条路都会经过 F，
-    /// 后者在 F 之后再原样重抛（`error(e, 0)` 不添位置，保留原始报错位置）。
+    /// **C 是内联的**（不在闭包里）：这样 catch 里的 `return` / `break` / `continue`
+    /// 就是原生跳转，C 自己抛的错也原样往上冒（traceback 完整），行为和 JS 的
+    /// catch 块一致；只有 B 因为必须进 `pcall` 才需要逃逸标志。
     fn try_stmt(
         &mut self,
         span: ir::Span,
@@ -580,7 +568,6 @@ impl Lowerer {
         catch: &ast::StringNode,
         by: Option<&ast::ExprNode>,
         catch_body: &ast::BlockNode,
-        finally: Option<&ast::BlockNode>,
     ) -> Result<Vec<ir::Stmt>, Error> {
         let ok = ir::Name::new("__sun_ok", span);
         let err = ir::Name::new("__sun_err", span);
@@ -613,67 +600,9 @@ impl Lowerer {
         )];
 
         // 2) catch：`if not ok then local e = err; C end`
-        let catch_vararg = block_uses_vararg(catch_body);
-        let guarded = finally.is_some();
-        let catch_code = if guarded {
-            // 有 finally 时 C 跑在守卫闭包里（多一层运行时边界）
-            self.in_try_closure(catch_vararg, span, |me| {
-                me.catch_body_block(catch, catch_body, &err)
-            })?
-        } else {
-            self.catch_body_block(catch, catch_body, &err)?
-        };
+        let catch_code = self.catch_body_block(catch, catch_body, &err)?;
         let cond = ir::Expr::un(ir::UnOp::Not, ir::Expr::name(ok.text.clone(), span), span);
-        let catch_if = if_block(cond, catch_code, span);
-
-        match finally {
-            None => out.push(catch_if),
-            Some(f) => {
-                let ok2 = ir::Name::new("__sun_ok2", span);
-                let err2 = ir::Name::new("__sun_err2", span);
-
-                let guard_fn = closure_expr(
-                    ir::Block::new(vec![catch_if], span),
-                    catch_vararg,
-                    span,
-                );
-                let mut gargs = vec![guard_fn];
-                if catch_vararg {
-                    gargs.push(ir::Expr::vararg(span));
-                }
-                let gcall =
-                    ir::Expr::call(ir::Expr::name("pcall", span), ir::Args::list(gargs), span);
-                out.push(ir::Stmt::local(
-                    vec![
-                        ir::LocalName::plain(ok2.clone()),
-                        ir::LocalName::plain(err2.clone()),
-                    ],
-                    vec![gcall],
-                    span,
-                ));
-
-                // finally 本体自成一层 `do ... end`：它自己的局部不外泄，
-                // 也不会和上面那两个 `__sun_ok` 打架
-                let fin = self.block(f)?;
-                out.push(ir::Stmt::new(ir::StmtKind::Do(fin), sp(f.span)));
-
-                // catch 里抛的错，等 finally 跑完再原样重抛
-                let rethrow = ir::Stmt::call(
-                    ir::Expr::call(
-                        ir::Expr::name("error", span),
-                        ir::Args::list(vec![
-                            ir::Expr::name(err2.text.clone(), span),
-                            ir::Expr::int(0, span),
-                        ]),
-                        span,
-                    ),
-                    span,
-                );
-                let cond2 =
-                    ir::Expr::un(ir::UnOp::Not, ir::Expr::name(ok2.text.clone(), span), span);
-                out.push(if_block(cond2, ir::Block::new(vec![rethrow], span), span));
-            }
-        }
+        out.push(if_block(cond, catch_code, span));
 
         // 3) 收尾：把逃出去的 `return` / `break` / `continue` 落实
         out.extend(self.escape_tail(span));
@@ -1353,16 +1282,13 @@ fn top_uses_vararg(top: &ast::TopNode) -> bool {
         ast::Top::MethodCall { target, args, .. } => {
             uses_vararg(target) || args.iter().any(uses_vararg)
         }
-        // 嵌套的 try 会自己再包一层闭包，但它也靠外层把 `...` 透传下来
         ast::Top::Try {
             try_body,
             catch_body,
-            finally,
             ..
         } => {
-            block_uses_vararg(try_body)
-                || block_uses_vararg(catch_body)
-                || finally.as_ref().map_or(false, block_uses_vararg)
+            // 嵌套的 try 会自己再包一层闭包，但它也靠外层把 `...` 透传下来
+            block_uses_vararg(try_body) || block_uses_vararg(catch_body)
         }
     }
 }
