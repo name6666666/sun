@@ -47,7 +47,8 @@ pub enum Expr {
     Var(String),
     Vararg,
     MethodCall{target: ExprBox, name: StringNode, args: Vec<ExprNode>},
-    IfExpr{cond: ExprBox, then: ExprBox, otherwise: ExprBox}
+    IfExpr{cond: ExprBox, then: ExprBox, otherwise: ExprBox},
+    Tmpl{first: ExprBox, rest: ExprBox}
 }
 
 impl Expr {
