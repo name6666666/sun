@@ -102,6 +102,7 @@ pub type TopNode = Node<Top>;
 #[derive(Debug, Clone)]
 pub enum Top {
     Function {
+        decorators: Vec<ExprNode>,
         name: StringNode,
         args: Vec<ArgNode>,
         ret: Option<ExprNode>,

@@ -302,6 +302,72 @@ print(even(10), odd(10));
 }
 
 // ---------------------------------------------------------------------------
+// 装饰器
+// ---------------------------------------------------------------------------
+
+#[test]
+fn decorator_rebinds_after_definition() {
+    // 先定义局部函数，再重绑定：`local function f` 保证递归和局部性都还在
+    assert_eq!(
+        lua("@dec function f() {}"),
+        "local function f()\nend\nf = dec(f)\n"
+    );
+    // 装饰器本身可以是调用、取值链
+    assert_eq!(
+        lua("@wrap(1) function f() {}"),
+        "local function f()\nend\nf = wrap(1)(f)\n"
+    );
+    assert_eq!(
+        lua("@a.b.c function f(x) {}"),
+        "local function f(x)\nend\nf = a.b.c(f)\n"
+    );
+}
+
+/// 和 Python 一样从内往外套：离 `function` 最近的那个先进。
+#[test]
+fn decorators_apply_from_the_inside_out() {
+    assert_eq!(
+        lua("@a\n@b\nfunction f() {}"),
+        "local function f()\nend\nf = b(f)\nf = a(f)\n"
+    );
+}
+
+/// 装饰过的函数仍然是局部函数，且自递归走的是**装饰后**的那个（和 Python 一致）。
+#[test]
+fn decorated_function_stays_local_and_recursive() {
+    let src = r#"
+function memo(f) {
+    let calls = 0;
+    return function(...) { calls += 1; return f(...); };
+}
+
+@memo
+function fact(n) {
+    if n < 2 { return 1; }
+    return n * fact(n - 1);
+}
+
+print(fact(5), type(_G.fact));
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "120\tnil");
+    }
+}
+
+/// 装饰器那条重绑定语句的 span 落在装饰器表达式（`@` 后面那截）上，
+/// 运行时装饰器挂掉能指回原行。
+#[test]
+fn decorator_statement_maps_to_the_at_line() {
+    let src = "@dec\nfunction f() {}\n";
+    let out = emit(src, "").unwrap();
+    let (line, col) = lua_pos(&out.code, "dec(f)");
+    let span = out.map.lookup(line, col).expect("没查到映射");
+    assert_eq!(&src[span.start as usize..span.end as usize], "dec");
+    // 落在源码第 1 行（`@dec` 那行）
+    assert_eq!(src[..span.start as usize].matches('\n').count() + 1, 1);
+}
+
+// ---------------------------------------------------------------------------
 // 表达式
 // ---------------------------------------------------------------------------
 
@@ -435,7 +501,7 @@ fn mapping_points_back_to_sun() {
 }
 
 // ---------------------------------------------------------------------------
-// 文件路径 / 注入的 _sun_file + _transformLine
+// 文件路径 / 注入的 _sun 表（path + transformLine）
 // ---------------------------------------------------------------------------
 
 /// 某个子串在生成的 Lua 里的 `(行, 列)`，都 1 基。
@@ -477,10 +543,11 @@ fn injects_transform_line() {
     let src = "let x = 12345;\n";
     let out = emit(src, "a.sun").unwrap();
 
-    // 是模块级局部变量/函数，且路径写死在里面
+    // 是模块级局部表，且路径写死在里面
     assert!(out.code.starts_with("-- sun:"), "{}", out.code);
-    assert!(out.code.contains("local function _transformLine(line)"));
-    assert!(out.code.contains("local _sun_file = \"a.sun\""));
+    assert!(out.code.contains("local _sun = {}"), "{}", out.code);
+    assert!(out.code.contains("function _sun.transformLine(line)"), "{}", out.code);
+    assert!(out.code.contains("_sun.path = \"a.sun\""), "{}", out.code);
 
     // 注入把代码顶下去了，映射表也同步下移：查到的是 Sun 里 12345 的区间
     let (line, col) = lua_pos(&out.code, "12345");
@@ -493,7 +560,7 @@ fn injects_transform_line() {
     );
 
     let prog = format!(
-        "{}\nprint(_transformLine(1))\nprint(_transformLine({}))\nprint(_sun_file)",
+        "{}\nprint(_sun.transformLine(1))\nprint(_sun.transformLine({}))\nprint(_sun.path)",
         out.code, line
     );
     if let Some(r) = luajit(&prog) {
@@ -518,7 +585,7 @@ let s = add(1, 2);
 "#;
     let out = emit(src, "lib/sun/add.sun").unwrap();
     let (line, _) = lua_pos(&out.code, "a + b");
-    let prog = format!("{}\nprint(_transformLine({}))", out.code, line);
+    let prog = format!("{}\nprint(_sun.transformLine({}))", out.code, line);
     if let Some(r) = luajit(&prog) {
         assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
         let stdout = String::from_utf8_lossy(&r.stdout).replace("\r\n", "\n");
@@ -543,7 +610,7 @@ fn windows_path_is_escaped() {
     let src = "let x = 1;\n";
     let out = emit(src, r"src\main.sun").unwrap();
     assert!(
-        out.code.contains(r#"local _sun_file = "src\\main.sun""#),
+        out.code.contains(r#"_sun.path = "src\\main.sun""#),
         "{}",
         out.code
     );
@@ -553,10 +620,10 @@ fn windows_path_is_escaped() {
         out.map_json(src)
     );
 
-    // 转义对了才跑得起来：`_sun_file` 拼回来必须和原路径一致
+    // 转义对了才跑得起来：`_sun.path` 拼回来必须和原路径一致
     let (line, _) = lua_pos(&out.code, "local x");
     let prog = format!(
-        "{}\nprint(_sun_file)\nprint(_transformLine({}))",
+        "{}\nprint(_sun.path)\nprint(_sun.transformLine({}))",
         out.code, line
     );
     if let Some(r) = luajit(&prog) {
@@ -578,7 +645,7 @@ fn runtime_error_maps_back_to_sun() {
     let (line, _) = lua_pos(&out.code, "t.x");
 
     let prog = format!(
-        "{}\nlocal ok, msg = pcall(boom, nil)\nprint(msg)\nprint(_sun_file .. \":\" .. _transformLine({}))",
+        "{}\nlocal ok, msg = pcall(boom, nil)\nprint(msg)\nprint(_sun.path .. \":\" .. _sun.transformLine({}))",
         out.code, line
     );
     if let Some(r) = luajit(&prog) {
@@ -590,7 +657,7 @@ fn runtime_error_maps_back_to_sun() {
             "报错行没落在预期位置：{}",
             lines[0]
         );
-        // 报错行在 Sun 第 2 行，路径从 _sun_file 来
+        // 报错行在 Sun 第 2 行，路径从 _sun.path 来
         assert_eq!(lines[1], "a.sun:2");
     }
 }

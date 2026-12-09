@@ -23,10 +23,10 @@ impl Output {
         self.map.to_json_with_source(&super::SourceIndex::new(src))
     }
 
-    /// 在生成的 Lua **顶部**注入 `local _sun_file` 和 `_transformLine`，登记 Sun 文件路径。
+    /// 在生成的 Lua **顶部**注入模块级局部表 `_sun`，登记 Sun 文件路径。
     ///
-    /// 两个符号都是模块级 `local`：`_sun_file` 是 Sun 源文件路径，
-    /// `_transformLine(lua_line)` 返回这个 Lua 行对应的 Sun 行号（查不到返回 `nil`）。
+    /// 表里只有两项：`_sun.path` 是 Sun 源文件路径，
+    /// `_sun.transformLine(lua_line)` 返回这个 Lua 行对应的 Sun 行号（查不到返回 `nil`）。
     /// 运行时栈回溯（`debug.traceback` / `xpcall`）和 Lua 5.1/LuaJIT 的
     /// `debug.getinfo(2, 'l')` 都只给行号、拿不到列，所以这里只做行号翻译。
     ///
@@ -49,15 +49,16 @@ impl Output {
     }
 }
 
-/// 生成注入到 Lua 的 `local _sun_file` 和 `local function _transformLine`。
+/// 生成注入到 Lua 的 `_sun` 表（`path` + `transformLine`）。
 ///
 /// `delta`：这些源码本身会占掉多少行（表里记录的行号要加上它，才是最终文件的行号）。
 fn position_helper(path: &str, rows: &[[u32; 8]], delta: u32) -> String {
     let mut s = String::new();
     s.push_str("-- sun: 把本 Lua 文件的行号换算回 Sun 源文件（编译器自动注入）\n");
-    s.push_str("-- 用法：local line = _transformLine(lua_line)；查不到返回 nil。源码路径在 _sun_file\n");
-    s.push_str(&format!("local _sun_file = {}\n", lua_str(path)));
-    s.push_str("local function _transformLine(line)\n");
+    s.push_str("-- 用法：local line = _sun.transformLine(lua_line)；查不到返回 nil。源码路径在 _sun.path\n");
+    s.push_str("local _sun = {}\n");
+    s.push_str(&format!("_sun.path = {}\n", lua_str(path)));
+    s.push_str("function _sun.transformLine(line)\n");
     if rows.is_empty() {
         s.push_str("    local segs = {}\n");
     } else {

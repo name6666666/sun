@@ -5,6 +5,9 @@
 //! * **类型标注一律丢掉**（`let x: T`、`-> T`、`a: T`）——Lua 没有类型。
 //! * **语法糖就地展开**：`[...]` → `{...}`、`!` → `not`、`lenof` → `#`、
 //!   `**` → `^`、`//` → `//`、`&&` → `and`、`+=` → `x = x + ...`。
+//! * **装饰器变成重绑定**：`@a @b function f` → `local function f ... end`
+//!   外加逆序的 `f = b(f)`、`f = a(f)`（离函数最近的先套，同 Python）。
+//!   一条 Sun 语句因此可能对应多条 Lua 语句。
 //! * **括号不在这里加**：IR 里没有 `Paren` 节点，printer 按 Lua 优先级表补。
 //!   Sun 的优先级和 Lua 不完全一样（`..` 在 Sun 里和 `+` 同级、`&&`/`||` 同级），
 //!   但因为 IR 保住了**树形**，printer 该加括号的地方自己会加，语义不会跑偏。
@@ -130,7 +133,7 @@ impl Lowerer {
     fn stmts(&mut self, tops: &[ast::TopNode]) -> Result<Vec<ir::Stmt>, Error> {
         let mut out = Vec::with_capacity(tops.len());
         for top in tops {
-            out.push(self.top(top)?);
+            out.extend(self.top(top)?);
         }
         Ok(out)
     }
@@ -139,24 +142,35 @@ impl Lowerer {
     // 语句
     // -----------------------------------------------------------------
 
-    fn top(&mut self, top: &ast::TopNode) -> Result<ir::Stmt, Error> {
+    /// 一条 Sun 语句 → 一条或几条 Lua 语句。
+    ///
+    /// 只有带装饰器的函数声明会变成多条（定义 + 若干次重绑定），其余都是 1:1。
+    fn top(&mut self, top: &ast::TopNode) -> Result<Vec<ir::Stmt>, Error> {
         let span = sp(top.span);
 
         let stmt = match &top.node {
             // 函数声明一律是**局部函数**（等价 Lua 的 `local function`）：
             // 不污染 `_G`，且 `local function f` 在 Lua 里先绑定名字再执行函数体，
             // 所以 `function f() { f(); }` 这样的递归天然可用。
-            ast::Top::Function { name, args, body, .. } => {
+            ast::Top::Function {
+                decorators,
+                name,
+                args,
+                body,
+                ..
+            } => {
                 // `local function f` 同样是一次声明：它遮蔽外层同名 `const`，
                 // 自己不是常量（否则 `let const f = 1; function f() {} f = 2;` 会误报）。
                 self.declare_all([(name.node.as_str(), false)]);
-                ir::Stmt::new(
+                let mut out = vec![ir::Stmt::new(
                     ir::StmtKind::LocalFunction {
                         name: name_of(name),
                         body: self.func_body(args, body)?,
                     },
                     span,
-                )
+                )];
+                out.extend(self.decorators(decorators, name)?);
+                return Ok(out);
             }
 
             ast::Top::Let { vars, values } => {
@@ -317,7 +331,35 @@ impl Lowerer {
             }
         };
 
-        Ok(stmt)
+        Ok(vec![stmt])
+    }
+
+    /// 装饰器：`@a @b function f() {}` → 定义之后再逆序重绑定。
+    ///
+    /// 顺序和 Python 一致——离函数最近的那个先套：`f = b(f); f = a(f)`。
+    /// 不走 `local f = dec(function ... end)` 是因为那样函数体里的 `f` 看不见自己
+    /// （递归断掉），而 `local function` + 重新赋值两全。
+    ///
+    /// 每次重绑定都单算一条语句、span 取「装饰器 … 函数名」的并集，所以报错定位
+    /// 会落回到那行 `@dec` 上。
+    fn decorators(
+        &mut self,
+        decorators: &[ast::ExprNode],
+        name: &ast::StringNode,
+    ) -> Result<Vec<ir::Stmt>, Error> {
+        let mut out = Vec::with_capacity(decorators.len());
+        for dec in decorators.iter().rev() {
+            let dec_span = sp(dec.span);
+            let func = self.expr(dec)?;
+            let target = ir::Expr::name(name.node.clone(), sp(name.span));
+            let call = ir::Expr::call(func, ir::Args::list(vec![target.clone()]), dec_span);
+            out.push(ir::Stmt::assign(
+                vec![target],
+                vec![call],
+                union(dec_span, sp(name.span)),
+            ));
+        }
+        Ok(out)
     }
 
     /// 赋值：`=` 直通，`+=` 之类展开成 `目标 = 目标 op 值`。
