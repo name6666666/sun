@@ -70,7 +70,7 @@ BraceSeq<T>: Vec<T> = {
 
 _Ident: String = {
     IDENT => <>.to_string(),
-    ARBITRARY_IDENT => <>.get(1..<>.len().saturating_sub(1)).unwrap_or("").to_string()
+    <s:ARBITRARY_IDENT> => s.get(1..s.len().saturating_sub(1)).unwrap_or("").to_string()
 }
 Ident = Node<_Ident>;
 
@@ -286,7 +286,10 @@ _Top: Top = {
     },
     <decorators:("@"<Expr>)*> "class" <name:Ident> <extends:("extends" <Expr>)?> "{" <members:Member*> "}" => Top::Class{
         decorators, name, extends, members
-    }
+    },
+    "enum" <name:Ident> <members:BraceSeq<(<Ident> <("=" <@L> <NUMBER> <@R>)?>)>> => Top::Enum{name, members: members.into_iter().map(|x| {
+        (x.0, x.1.map(|s| Node{node: s.1.into(), span: (s.0, s.2)}))
+    }).collect()}
 }
 Top = Node<_Top>;
 

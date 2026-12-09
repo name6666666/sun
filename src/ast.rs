@@ -152,7 +152,8 @@ pub enum Top {
     Try{try_body: BlockNode, catch: StringNode, by: Option<ExprNode>, catch_body: BlockNode},
     Throw{value: ExprNode, offset: Option<ExprNode>},
     Import{path: Vec<StringNode>, r#as: Option<StringNode>, items: Option<Vec<(StringNode, Option<StringNode>)>>},
-    Class{decorators: Vec<ExprNode>, name: StringNode, extends: Option<ExprNode>, members: Vec<MemberNode>}
+    Class{decorators: Vec<ExprNode>, name: StringNode, extends: Option<ExprNode>, members: Vec<MemberNode>},
+    Enum{name: StringNode, members: Vec<(StringNode, Option<StringNode>)>}
 }
 
 pub type MemberNode = Node<Member>;
