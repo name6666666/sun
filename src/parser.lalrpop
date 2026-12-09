@@ -7,7 +7,8 @@ grammar;
 match {
     "function", "return", "let", "break", "continue", "in", "do",
     "true", "false", "nil", "lenof", "for", "while", "if", "else",
-    "until", "const", "defer",
+    "until", "const", "defer", "try", "catch", "class", "async",
+    "throw", "yield",
     "+=", "-=", "*=", "/=", "//=", "..=", "%=", "&=", "|=", "^=", ">>=", "<<=", "//",
     "&&=", "||=", "**=", "@",
     "...", "..", ":", ",", ";", "==", "=", ".", "!=", "->",

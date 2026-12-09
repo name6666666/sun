@@ -23,12 +23,15 @@ impl Output {
         self.map.to_json_with_source(&super::SourceIndex::new(src))
     }
 
-    /// 在生成的 Lua **顶部**注入模块级局部表 `_sun`，登记 Sun 文件路径。
+    /// 在生成的 Lua **顶部**注入全局表 `_G._sun` 的登记代码。
     ///
-    /// 表里只有两项：`_sun.path` 是 Sun 源文件路径，
-    /// `_sun.transformLine(lua_line)` 返回这个 Lua 行对应的 Sun 行号（查不到返回 `nil`）。
+    /// `_sun` 是「Lua 文件路径 → 条目」的全局表：条目里 `path` 是 Sun 源文件路径，
+    /// `transformLine(lua_line)` 返回这个 Lua 行对应的 Sun 行号（查不到返回 `nil`）。
     /// 运行时栈回溯（`debug.traceback` / `xpcall`）和 Lua 5.1/LuaJIT 的
     /// `debug.getinfo(2, 'l')` 都只给行号、拿不到列，所以这里只做行号翻译。
+    ///
+    /// 键取自 `debug.getinfo(1, "S").source`（去掉 `@` 前缀），所以同一个 Lua 状态里
+    /// 装载多少个编译产物都不会互相覆盖；`_sun` 已存在就往里插，不存在才新建。
     ///
     /// `path` 为空表示不注入——内存里编译、只看代码时用。
     pub fn inject_position_map(mut self, src: &str, path: &str) -> Self {
@@ -49,23 +52,26 @@ impl Output {
     }
 }
 
-/// 生成注入到 Lua 的 `_sun` 表（`path` + `transformLine`）。
+/// 生成注入到 Lua 的 `_sun` 登记代码（按 Lua 文件路径索引，值是 `path` + `transformLine`）。
 ///
 /// `delta`：这些源码本身会占掉多少行（表里记录的行号要加上它，才是最终文件的行号）。
 fn position_helper(path: &str, rows: &[[u32; 8]], delta: u32) -> String {
     let mut s = String::new();
-    s.push_str("-- sun: 把本 Lua 文件的行号换算回 Sun 源文件（编译器自动注入）\n");
-    s.push_str("-- 用法：local line = _sun.transformLine(lua_line)；查不到返回 nil。源码路径在 _sun.path\n");
-    s.push_str("local _sun = {}\n");
-    s.push_str(&format!("_sun.path = {}\n", lua_str(path)));
-    s.push_str("function _sun.transformLine(line)\n");
+    s.push_str("-- sun: 运行时行号回溯表（编译器自动注入）\n");
+    s.push_str("-- 用法：local e = _sun[lua文件路径]；e.path 是 Sun 源文件，e.transformLine(lua行) 返回 Sun 行号（查不到 nil）\n");
+    s.push_str("-- 键取自 debug.getinfo(1, \"S\").source 去掉 `@` 前缀，同一个 Lua 状态里多个编译产物互不覆盖\n");
+    s.push_str("if _G._sun == nil then\n");
+    s.push_str("    _G._sun = {}\n");
+    s.push_str("end\n");
+    s.push_str("do\n");
+    s.push_str("    local function transformLine(line)\n");
     if rows.is_empty() {
-        s.push_str("    local segs = {}\n");
+        s.push_str("        local segs = {}\n");
     } else {
-        s.push_str("    local segs = {\n");
+        s.push_str("        local segs = {\n");
         // 一行塞 4 条，输出不至于膨胀成几百行
         for chunk in rows.chunks(4) {
-            s.push_str("        ");
+            s.push_str("            ");
             for r in chunk {
                 s.push_str(&format!(
                     "{{{},{},{},{},{},{},{},{}}},",
@@ -81,7 +87,7 @@ fn position_helper(path: &str, rows: &[[u32; 8]], delta: u32) -> String {
             }
             s.push('\n');
         }
-        s.push_str("    }\n");
+        s.push_str("        }\n");
     }
     // 只有行号可用（Lua 的 `xpcall` / `debug.getinfo` 都不给列），所以只按行区间
     // `[起行, 止行]` 判断是否命中。
@@ -90,36 +96,49 @@ fn position_helper(path: &str, rows: &[[u32; 8]], delta: u32) -> String {
     // 取「最内层」——同一行上每段都算"最内层"。于是按「Lua 行数最少（本行独占的段
     // 优先）→ Sun 行数最少 → 最靠左」排序，落到这条 Lua 语句在 Sun 里的起始行。
     s.push_str(
-        r#"    local best, best_lua_lines, best_sun_lines, best_col
-    for i = 1, #segs do
-        local s = segs[i]
-        if line >= s[1] and line <= s[3] then
-            local lua_lines = s[3] - s[1]
-            local sun_lines = s[7] - s[5]
-            local better
-            if best == nil then
-                better = true
-            elseif lua_lines ~= best_lua_lines then
-                better = lua_lines < best_lua_lines
-            elseif sun_lines ~= best_sun_lines then
-                better = sun_lines < best_sun_lines
-            else
-                better = s[2] < best_col
-            end
-            if better then
-                best = s
-                best_lua_lines, best_sun_lines = lua_lines, sun_lines
-                best_col = s[2]
+        r#"        local best, best_lua_lines, best_sun_lines, best_col
+        for i = 1, #segs do
+            local s = segs[i]
+            if line >= s[1] and line <= s[3] then
+                local lua_lines = s[3] - s[1]
+                local sun_lines = s[7] - s[5]
+                local better
+                if best == nil then
+                    better = true
+                elseif lua_lines ~= best_lua_lines then
+                    better = lua_lines < best_lua_lines
+                elseif sun_lines ~= best_sun_lines then
+                    better = sun_lines < best_sun_lines
+                else
+                    better = s[2] < best_col
+                end
+                if better then
+                    best = s
+                    best_lua_lines, best_sun_lines = lua_lines, sun_lines
+                    best_col = s[2]
+                end
             end
         end
+        if best == nil then
+            return nil
+        end
+        return best[5]
     end
-    if best == nil then
-        return nil
-    end
-    return best[5]
-end
+    -- debug 库被裁掉时静默跳过：这条路只给回溯用，不该让装载失败
+    local info = debug and debug.getinfo and debug.getinfo(1, "S")
+    local file = info and info.source
+    if file ~= nil then
+        -- `@` 表示「这个 chunk 来自文件」，去掉它才是路径；`=xxx` / `[string ...]` 原样当键
+        if file:sub(1, 1) == "@" then
+            file = file:sub(2)
+        end
 "#,
     );
+    s.push_str(&format!(
+        "        _G._sun[file] = {{\n            path = {},\n            transformLine = transformLine,\n        }}\n",
+        lua_str(path)
+    ));
+    s.push_str("    end\nend\n");
     s
 }
 

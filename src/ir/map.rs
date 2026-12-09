@@ -31,7 +31,7 @@ impl Seg {
 #[derive(Clone, Debug, Default)]
 pub struct Mapping {
     segs: Vec<Seg>,
-    /// Sun 源文件路径（注入 `_sun.path` 时登记，JSON 里也带上）
+    /// Sun 源文件路径（登记 `_sun[文件].path` 时也用它，JSON 里也带上）
     file: Option<String>,
 }
 
@@ -160,7 +160,7 @@ impl Mapping {
     /// 注入到 Lua 里的紧凑行：`[gl, gc, gel, gec, sl, sc, el, ec]`。
     ///
     /// 只服务于 [`super::Output::inject_position_map`]：那边要把这些数字塞进
-    /// 生成的 `_sun.transformLine`，所以不能带任何多余字段。
+    /// 生成的 `_sun[文件].transformLine`，所以不能带任何多余字段。
     pub fn to_rows(&self, src: &SourceIndex<'_>) -> Vec<[u32; 8]> {
         self.segs
             .iter()

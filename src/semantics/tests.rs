@@ -538,16 +538,32 @@ fn error_carries_file_path() {
     assert!(e2.render(src).starts_with("1:"), "{}", e2.render(src));
 }
 
+/// 运行期取出「当前 chunk 在 `_sun` 里的条目」：键和注入代码一样从 `debug` 推。
+///
+/// `luajit -e` 的 source 是 `=(command line)`，所以这里不能写死路径。
+fn sun_entry() -> &'static str {
+    r#"local _key = debug.getinfo(1, "S").source
+if _key:sub(1, 1) == "@" then _key = _key:sub(2) end
+local _e = assert(_sun[_key], "_sun 里没有当前文件")"#
+}
+
 #[test]
 fn injects_transform_line() {
     let src = "let x = 12345;\n";
     let out = emit(src, "a.sun").unwrap();
 
-    // 是模块级局部表，且路径写死在里面
+    // 全局表按需新建，条目里是 path + transformLine
     assert!(out.code.starts_with("-- sun:"), "{}", out.code);
-    assert!(out.code.contains("local _sun = {}"), "{}", out.code);
-    assert!(out.code.contains("function _sun.transformLine(line)"), "{}", out.code);
-    assert!(out.code.contains("_sun.path = \"a.sun\""), "{}", out.code);
+    assert!(out.code.contains("if _G._sun == nil then"), "{}", out.code);
+    assert!(out.code.contains("_G._sun[file] = {"), "{}", out.code);
+    assert!(out.code.contains("path = \"a.sun\""), "{}", out.code);
+    assert!(out.code.contains("transformLine = transformLine"), "{}", out.code);
+    // 键来自 debug 库
+    assert!(
+        out.code.contains(r#"debug.getinfo(1, "S").source"#),
+        "{}",
+        out.code
+    );
 
     // 注入把代码顶下去了，映射表也同步下移：查到的是 Sun 里 12345 的区间
     let (line, col) = lua_pos(&out.code, "12345");
@@ -560,8 +576,10 @@ fn injects_transform_line() {
     );
 
     let prog = format!(
-        "{}\nprint(_sun.transformLine(1))\nprint(_sun.transformLine({}))\nprint(_sun.path)",
-        out.code, line
+        "{}\n{}\nprint(_e.transformLine(1))\nprint(_e.transformLine({}))\nprint(_e.path)",
+        out.code,
+        sun_entry(),
+        line
     );
     if let Some(r) = luajit(&prog) {
         assert!(
@@ -575,6 +593,35 @@ fn injects_transform_line() {
     }
 }
 
+/// 同一个 Lua 状态里编译产物不止一个：`_sun` 只建一次，各文件按自己的路径插进去。
+#[test]
+fn sun_table_keeps_every_file() {
+    let dir = std::env::temp_dir().join(format!("sun-sun-table-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a.lua");
+    let b = dir.join("b.lua");
+    std::fs::write(&a, emit("let x = 1;\n", "a.sun").unwrap().code).unwrap();
+    std::fs::write(&b, emit("let y = 2;\n", "b.sun").unwrap().code).unwrap();
+
+    let prog = format!(
+        "dofile({a:?})\ndofile({b:?})\n\
+         print(_sun[{a:?}].path, _sun[{b:?}].path)\n\
+         local n = 0\nfor _ in pairs(_sun) do n = n + 1 end\nprint(n)",
+        a = a,
+        b = b
+    );
+    if let Some(r) = luajit(&prog) {
+        assert!(
+            r.status.success(),
+            "--- stderr ---\n{}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&r.stdout).replace("\r\n", "\n");
+        assert_eq!(stdout.trim(), "a.sun\tb.sun\n2");
+    }
+    let _ = std::fs::remove_dir(&dir);
+}
+
 #[test]
 fn transform_line_on_multi_line_program() {
     let src = r#"
@@ -585,7 +632,7 @@ let s = add(1, 2);
 "#;
     let out = emit(src, "lib/sun/add.sun").unwrap();
     let (line, _) = lua_pos(&out.code, "a + b");
-    let prog = format!("{}\nprint(_sun.transformLine({}))", out.code, line);
+    let prog = format!("{}\n{}\nprint(_e.transformLine({}))", out.code, sun_entry(), line);
     if let Some(r) = luajit(&prog) {
         assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
         let stdout = String::from_utf8_lossy(&r.stdout).replace("\r\n", "\n");
@@ -610,7 +657,7 @@ fn windows_path_is_escaped() {
     let src = "let x = 1;\n";
     let out = emit(src, r"src\main.sun").unwrap();
     assert!(
-        out.code.contains(r#"_sun.path = "src\\main.sun""#),
+        out.code.contains(r#"path = "src\\main.sun""#),
         "{}",
         out.code
     );
@@ -620,11 +667,13 @@ fn windows_path_is_escaped() {
         out.map_json(src)
     );
 
-    // 转义对了才跑得起来：`_sun.path` 拼回来必须和原路径一致
+    // 转义对了才跑得起来：条目里的 `path` 必须和原路径一致
     let (line, _) = lua_pos(&out.code, "local x");
     let prog = format!(
-        "{}\nprint(_sun.path)\nprint(_sun.transformLine({}))",
-        out.code, line
+        "{}\n{}\nprint(_e.path)\nprint(_e.transformLine({}))",
+        out.code,
+        sun_entry(),
+        line
     );
     if let Some(r) = luajit(&prog) {
         assert!(
@@ -637,7 +686,7 @@ fn windows_path_is_escaped() {
     }
 }
 
-/// 端到端：真跑挂了，把 Lua 报错行翻译回 Sun 的 `文件:行:列`。
+/// 端到端：真跑挂了，把 Lua 报错行翻译回 Sun 的 `文件:行`。
 #[test]
 fn runtime_error_maps_back_to_sun() {
     let src = "function boom(t) {\n    return t.x;\n}\n";
@@ -645,8 +694,10 @@ fn runtime_error_maps_back_to_sun() {
     let (line, _) = lua_pos(&out.code, "t.x");
 
     let prog = format!(
-        "{}\nlocal ok, msg = pcall(boom, nil)\nprint(msg)\nprint(_sun.path .. \":\" .. _sun.transformLine({}))",
-        out.code, line
+        "{}\n{}\nlocal ok, msg = pcall(boom, nil)\nprint(msg)\nprint(_e.path .. \":\" .. _e.transformLine({}))",
+        out.code,
+        sun_entry(),
+        line
     );
     if let Some(r) = luajit(&prog) {
         assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
@@ -657,7 +708,7 @@ fn runtime_error_maps_back_to_sun() {
             "报错行没落在预期位置：{}",
             lines[0]
         );
-        // 报错行在 Sun 第 2 行，路径从 _sun.path 来
+        // 报错行在 Sun 第 2 行，路径从 `_sun[文件].path` 来
         assert_eq!(lines[1], "a.sun:2");
     }
 }
