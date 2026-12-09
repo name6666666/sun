@@ -1,4 +1,5 @@
 use crate::ast::*;
+use crate::solve_str::*;
 
 
 grammar;
@@ -23,8 +24,6 @@ match {
     /* 一大坨正则表达式由AI负责 */
     r#""([^"\\]|\\[\S\s])*""# => DOUBLE_STR,
     r#"'([^'\\]|\\[\S\s])*'"# => SINGLE_STR,
-    r#"r"([^"\\]|\\[\S\s])*""# => R_DOUBLE_STR,
-    r#"r'([^'\\]|\\[\S\s])*'"# => R_SINGLE_STR,
     r"`([^`\\$]|\$(\\[\S\s]|[^{])|\\[\S\s])*\$\{"     => TMPL_BEGIN,
     r"\}([^`\\$}]|\$(\\[\S\s]|[^{}])|\\[\S\s])*\$\{"  => TMPL_MIDDLE,
     r"\}([^`\\$}]|\$(\\[\S\s]|[^{}])|\\[\S\s])*\$?`" => TMPL_END,
@@ -132,9 +131,9 @@ OpExpr5 = Node<_OpExpr5>;
 
 _String: Expr = {
     SINGLE_STR => Expr::solve_single_str(<>),
-    R_SINGLE_STR => Expr::solve_r_single_str(<>),
+    "*" <SINGLE_STR> => Expr::solve_r_single_str(<>),
     DOUBLE_STR => Expr::solve_double_str(<>),
-    R_DOUBLE_STR => Expr::solve_r_double_str(<>)
+    "*" <DOUBLE_STR> => Expr::solve_r_double_str(<>)
 }
 
 _Pair: (Node<Expr>, Node<Expr>) = {
@@ -164,9 +163,58 @@ _Atom: Expr = {
     Ident => Expr::Var(<>.node.into()),
     "..." => Expr::Vararg,
     <target:Atom> <args:ParenSeq<Expr>> => Expr::Call{target: target.into(), args},
-    <target:Atom> ":" <name:Ident> <args:ParenSeq<Expr>> => Expr::MethodCall{target: target.into(), name, args}
+    <target:Atom> ":" <name:Ident> <args:ParenSeq<Expr>> => Expr::MethodCall{target: target.into(), name, args},
+    <t:Tmpl> => Expr::Tmpl{former: vec![], last: t},
+    "*" <t:RTmpl> => Expr::Tmpl{former: vec![], last: t},
+    <begin:TmplBegin> <first:Expr> <rest:(<TmplMiddle> <Expr>)*> <last:TmplEnd> => Expr::Tmpl{
+        former: {
+            let mut vec = vec![(begin, first)];
+            vec.extend(rest);
+            vec
+        }, last
+    },
+    "*" <begin:RTmplBegin> <first:Expr> <rest:(<RTmplMiddle> <Expr>)*> <last:RTmplEnd> => Expr::Tmpl{
+        former: {
+            let mut vec = vec![(begin, first)];
+            vec.extend(rest);
+            vec
+        }, last
+    },
 }
 Atom = Node<_Atom>;
+
+_Tmpl: String = {
+    TMPL => solve_tmpl(<>, TmplPart::Whole)
+}
+Tmpl = Node<_Tmpl>;
+_TmplBegin: String = {
+    TMPL_BEGIN => solve_tmpl(<>, TmplPart::Begin)
+}
+TmplBegin = Node<_TmplBegin>;
+_TmplMiddle: String = {
+    TMPL_MIDDLE => solve_tmpl(<>, TmplPart::Middle)
+}
+TmplMiddle = Node<_TmplMiddle>;
+_TmplEnd: String = {
+    TMPL_END => solve_tmpl(<>, TmplPart::End)
+}
+TmplEnd = Node<_TmplEnd>;
+_RTmpl: String = {
+    TMPL => solve_r_tmpl(<>, TmplPart::Whole)
+}
+RTmpl = Node<_RTmpl>;
+_RTmplBegin: String = {
+    TMPL_BEGIN => solve_r_tmpl(<>, TmplPart::Begin)
+}
+RTmplBegin = Node<_RTmplBegin>;
+_RTmplMiddle: String = {
+    TMPL_MIDDLE => solve_r_tmpl(<>, TmplPart::Middle)
+}
+RTmplMiddle = Node<_RTmplMiddle>;
+_RTmplEnd: String = {
+    TMPL_END => solve_r_tmpl(<>, TmplPart::End)
+}
+RTmplEnd = Node<_RTmplEnd>;
 
 _PrefixOrAtom: Expr = {
     "!" <PrefixOrAtom> => Expr::Not(<>.into()),

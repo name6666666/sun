@@ -38,6 +38,139 @@ pub fn inner(s: &str, prefix: usize) -> &str {
     s.get(prefix..s.len().saturating_sub(1)).unwrap_or("")
 }
 
+// ---------------------------------------------------------------------------
+// 模板字符串（`` `…` ``）
+// ---------------------------------------------------------------------------
+
+/// 模板字符串的四种**片段**，与词法器的四个 token 一一对应。
+///
+/// 模板被 `${ … }` 切成若干文本段，词法器没法把「文本」和「插值结束」分开，
+/// 于是把边界固定绑在 token 两端：
+///
+/// | 片段 | token | 形状 |
+/// |---|---|---|
+/// | [`Whole`](TmplPart::Whole) | `TMPL` | `` `…` `` |
+/// | [`Begin`](TmplPart::Begin) | `TMPL_BEGIN` | `` `…${ `` |
+/// | [`Middle`](TmplPart::Middle) | `TMPL_MIDDLE` | `}…${` |
+/// | [`End`](TmplPart::End) | `TMPL_END` | `}…`` ` `` |
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TmplPart {
+    /// 整条没有插值：`` `text` ``
+    Whole,
+    /// 开头到第一个 `${`：`` `text${ ``
+    Begin,
+    /// 一个插值结束到下一个 `${`：`}text${`
+    Middle,
+    /// 最后一个插值结束到模板结尾：`}text`` ``
+    End,
+}
+
+impl TmplPart {
+    /// 片段两端定界符的字节数：`(前缀, 后缀)`。
+    ///
+    /// 前缀一律 1 字节（`` ` `` 或 `}`），后缀是 `` ` ``（1）或 `${`（2）。
+    /// 都是 ASCII，所以按字节切一定落在字符边界上。
+    pub const fn bounds(self) -> (usize, usize) {
+        match self {
+            TmplPart::Whole => (1, 1),
+            TmplPart::Begin => (1, 2),
+            TmplPart::Middle => (1, 2),
+            TmplPart::End => (1, 1),
+        }
+    }
+}
+
+/// 非原始模板片段的文本：剥掉两端的定界符，再按转义规则解码。
+///
+/// 转义集是短字符串那一套（`\n`、`\xXX`、`\u{…}`、`\ddd`、`\z`…），另加三个
+/// 模板专用的：
+///
+/// * `` \` `` → `` ` ``：文本里的反引号（否则会提前结束模板）；
+/// * `\$` → `$`：文本里的 `${`，防止被当成插值；
+/// * `\}` → `}`：插值之后文本里的 `}`（词法器把它留给语法层配平，所以必须转义）。
+///
+/// 不识别的转义（`\q`）原样保留，和 [`solve_str`] 一致。
+#[allow(dead_code)] // parser 的模板产生式接上后就会用到
+pub fn solve_tmpl(s: &str, part: TmplPart) -> String {
+    unescape_tmpl(strip_tmpl(s, part))
+}
+
+/// 原始模板片段的文本：剥掉定界符，**不做普通转义**。
+///
+/// `\n` 就是反斜杠加 `n`（和 [`solve_r_str`] 一样）。但下面四个仍然要还原，
+/// 因为它们参与词法分组，不还原的话文本里根本写不出这些字符：
+///
+/// * `` \` `` → `` ` ``、`\$` → `$`、`\}` → `}`、`\\` → `\`。
+#[allow(dead_code)] // parser 的模板产生式接上后就会用到
+pub fn solve_r_tmpl(s: &str, part: TmplPart) -> String {
+    raw_tmpl(strip_tmpl(s, part))
+}
+
+/// 同 [`solve_tmpl`]，但直接包成带 span 的 `StringNode`。
+///
+/// span 会往内收：前缀吃掉 [`TmplPart::bounds`] 的前半，后缀吃掉后半，
+/// 让节点的位置正好落在**内容**上（报错/高亮不会框住反引号和 `${`）。
+#[allow(dead_code)] // parser 的模板产生式接上后就会用到
+pub fn solve_tmpl_node(s: &str, part: TmplPart, span: (usize, usize)) -> StringNode {
+    let (pre, suf) = part.bounds();
+    StringNode {
+        node: solve_tmpl(s, part),
+        span: (span.0 + pre, span.1.saturating_sub(suf)),
+    }
+}
+
+/// 同 [`solve_r_tmpl`]，带 span 的版本。
+#[allow(dead_code)] // parser 的模板产生式接上后就会用到
+pub fn solve_r_tmpl_node(s: &str, part: TmplPart, span: (usize, usize)) -> StringNode {
+    let (pre, suf) = part.bounds();
+    StringNode {
+        node: solve_r_tmpl(s, part),
+        span: (span.0 + pre, span.1.saturating_sub(suf)),
+    }
+}
+
+/// 剥掉模板片段两端的定界符，留下纯文本（还没解码）。
+fn strip_tmpl(s: &str, part: TmplPart) -> &str {
+    let (pre, suf) = part.bounds();
+    match s.len().checked_sub(suf) {
+        Some(end) if end >= pre => s.get(pre..end).unwrap_or(""),
+        // 词法器不会给出这种 token；真给了也当空文本，而不是 panic
+        _ => "",
+    }
+}
+
+/// 模板文本的解码：短字符串的转义集 + `` \` ``、`\$`、`\}`。
+fn unescape_tmpl(s: &str) -> String {
+    unescape_with(s, "`$}")
+}
+
+/// 原始模板文本：只还原 `` \` ``、`\$`、`\}`、`\\`，其余原样。
+fn raw_tmpl(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek().copied() {
+            // 定界符相关：必须还原，否则文本里写不出这些字符
+            Some(next) if matches!(next, '`' | '$' | '}' | '\\') => {
+                chars.next();
+                out.push(next);
+            }
+            // 其余 `\x` 两个字符都留着（原始字符串不认转义）
+            Some(next) => {
+                chars.next();
+                out.push('\\');
+                out.push(next);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 /// 短字符串的单趟反转义（Lua 5.4 的转义集）。
 ///
 /// 认：`\a \b \f \n \r \t \v \\ \" \'`、`\ddd`（最多三位十进制，≤255）、
@@ -49,6 +182,13 @@ pub fn inner(s: &str, prefix: usize) -> &str {
 /// 因为这两个函数拿不到错误通道（`-> Expr`），宁可在生成时看得见
 /// `"\q"` 也不静默改值。要报错得把签名改成 `Result` 并让语法侧走 `=>?`。
 fn unescape(s: &str) -> String {
+    unescape_with(s, "")
+}
+
+/// 反转义的实体。`extra` 是「按普通转义之外还要认的字符」：模板片段传
+/// `` `$} ``，短字符串传空串——这样 `"\$"` 在短字符串里仍然保留成 `\$`，
+/// 不会因为模板的规则被悄悄改掉。
+fn unescape_with(s: &str, extra: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
     while i < s.len() {
@@ -123,6 +263,11 @@ fn unescape(s: &str) -> String {
                         i += 1;
                     }
                 }
+            }
+            // 模板片段额外认的定界符转义：`` \` ``、`\$`、`\}`
+            c if extra.contains(c) => {
+                out.push(c);
+                i += 1 + c.len_utf8();
             }
             // 未知转义原样保留（反斜杠 + 字符）
             other => {
@@ -246,5 +391,77 @@ mod tests {
         assert_eq!(value_of("''"), "");
         assert_eq!(value_of(r#"r"""#), "");
         assert_eq!(value_of("r''"), "");
+    }
+
+    // -----------------------------------------------------------------------
+    // 模板字符串
+    // -----------------------------------------------------------------------
+
+    /// 四种片段的定界符都剥干净（前缀 1 字节；后缀是 `` ` `` 或 `${`）。
+    #[test]
+    fn tmpl_parts_strip_their_boundaries() {
+        assert_eq!(solve_tmpl("`abc`", TmplPart::Whole), "abc");
+        assert_eq!(solve_tmpl("`abc${", TmplPart::Begin), "abc");
+        assert_eq!(solve_tmpl("}abc${", TmplPart::Middle), "abc");
+        assert_eq!(solve_tmpl("}abc`", TmplPart::End), "abc");
+
+        // 空文本
+        assert_eq!(solve_tmpl("``", TmplPart::Whole), "");
+        assert_eq!(solve_tmpl("`${", TmplPart::Begin), "");
+        assert_eq!(solve_tmpl("}${", TmplPart::Middle), "");
+        assert_eq!(solve_tmpl("}`", TmplPart::End), "");
+
+        // 尾部落单的 `$`（正则里 `\$?` 那一支）属于内容
+        assert_eq!(solve_tmpl("`a$`", TmplPart::Whole), "a$");
+        assert_eq!(solve_tmpl("}a$`", TmplPart::End), "a$");
+    }
+
+    /// 非原始模板：短字符串的转义集照用，另认 `` \` ``、`\$`、`\}`。
+    #[test]
+    fn tmpl_unescapes_lua_set_and_delimiters() {
+        assert_eq!(solve_tmpl(r"`a\nb${", TmplPart::Begin), "a\nb");
+        assert_eq!(solve_tmpl(r"`\65\x41${", TmplPart::Begin), "AA");
+        assert_eq!(solve_tmpl(r"`\u{4F60}${", TmplPart::Begin), "你");
+        // 模板专用三个
+        assert_eq!(solve_tmpl(r"`a\`b${", TmplPart::Begin), "a`b");
+        assert_eq!(solve_tmpl(r"`\${x}`", TmplPart::Whole), "${x}");
+        assert_eq!(solve_tmpl(r"}a\}b${", TmplPart::Middle), "a}b");
+        // `\\` 先配对，后面的 `n` 不会被当转义
+        assert_eq!(solve_tmpl(r"`a\\nb${", TmplPart::Begin), r"a\nb");
+        // 不认识的照旧原样
+        assert_eq!(solve_tmpl(r"`a\qb${", TmplPart::Begin), r"a\qb");
+        // 裸换行保留（模板可以跨行）
+        assert_eq!(solve_tmpl("`a\nb${", TmplPart::Begin), "a\nb");
+    }
+
+    /// 原始模板：普通转义不还原，但定界符相关的四个必须还原。
+    #[test]
+    fn raw_tmpl_keeps_escapes_but_strips_delimiters() {
+        assert_eq!(solve_r_tmpl(r"`a\nb${", TmplPart::Begin), r"a\nb");
+        assert_eq!(solve_r_tmpl(r"`\u{4F60}${", TmplPart::Begin), r"\u{4F60}");
+        assert_eq!(solve_r_tmpl(r"`a\`b${", TmplPart::Begin), "a`b");
+        assert_eq!(solve_r_tmpl(r"`a\$b${", TmplPart::Begin), "a$b");
+        assert_eq!(solve_r_tmpl(r"}a\}b${", TmplPart::Middle), "a}b");
+        // `\\` 还原成一个反斜杠（不还原的话文本里写不出单个 `\`）
+        assert_eq!(solve_r_tmpl(r"`a\\b${", TmplPart::Begin), r"a\b");
+    }
+
+    /// span 收进内容边界：前缀 1 字节，后缀 1 或 2 字节。
+    #[test]
+    fn tmpl_node_spans_cover_content_only() {
+        let begin = solve_tmpl_node("`abc${", TmplPart::Begin, (10, 16));
+        assert_eq!(begin.node, "abc");
+        assert_eq!(begin.span, (11, 14));
+
+        let whole = solve_r_tmpl_node("`abc`", TmplPart::Whole, (0, 5));
+        assert_eq!(whole.node, "abc");
+        assert_eq!(whole.span, (1, 4));
+    }
+
+    /// 模板额外的转义不会污染短字符串：`"\$"` / `"\}"` 仍然原样保留。
+    #[test]
+    fn template_escapes_do_not_leak_into_short_strings() {
+        assert_eq!(value_of(r#""\$""#), r"\$");
+        assert_eq!(value_of(r#""\}""#), r"\}");
     }
 }

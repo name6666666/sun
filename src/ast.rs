@@ -48,7 +48,7 @@ pub enum Expr {
     Vararg,
     MethodCall{target: ExprBox, name: StringNode, args: Vec<ExprNode>},
     IfExpr{cond: ExprBox, then: ExprBox, otherwise: ExprBox},
-    Tmpl{first: ExprBox, rest: ExprBox}
+    Tmpl{former: Vec<(StringNode, ExprNode)>, last: StringNode}
 }
 
 impl Expr {
@@ -56,13 +56,13 @@ impl Expr {
         solve_str(inner(s, 1))
     }
     fn solve_r_single_str(s: &str) -> Self {
-        solve_r_str(inner(s, 2), '\'')
+        solve_r_str(inner(s, 1), '\'')
     }
     fn solve_double_str(s: &str) -> Self {
         solve_str(inner(s, 1))
     }
     fn solve_r_double_str(s: &str) -> Self {
-        solve_r_str(inner(s, 2), '"')
+        solve_r_str(inner(s, 1), '"')
     }
 }
 
