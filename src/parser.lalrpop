@@ -7,8 +7,8 @@ grammar;
 match {
     "function", "return", "let", "break", "continue", "in", "do",
     "true", "false", "nil", "lenof", "for", "while", "if", "else",
-    "until", "const", "defer", "try", "catch", "class", "async",
-    "throw", "yield",
+    "until", "const", "defer", "try", "catch", "by", "class", "finally",
+    "async", "throw", "yield",
     "+=", "-=", "*=", "/=", "//=", "..=", "%=", "&=", "|=", "^=", ">>=", "<<=", "//",
     "&&=", "||=", "**=", "@",
     "...", "..", ":", ",", ";", "==", "=", ".", "!=", "->",
@@ -262,11 +262,14 @@ _Top: Top = {
     },
     "while" <cond:Expr> <body:Block> => Top::While{cond, body},
     "for" <vars:Seq<(Ident (":" <OpExpr3>)?)>> "in" <values:Seq<Expr>> <body:Block> => Top::ForIn{vars, values, body},
-    "for" <var:Ident> "=" <start:Expr> "->" <end:Expr> <step:("," <Expr>)?> <body:Block> => Top::For{
+    "for" <var:Ident> "=" <start:Expr> "->" <end:Expr> <step:("by" <Expr>)?> <body:Block> => Top::For{
         var, start, end, step, body
     },
     <target:Atom> <args:ParenSeq<Expr>> ";" => Top::Call{target, args},
-    <target:Atom> ":" <name:Ident> <args:ParenSeq<Expr>> ";" => Top::MethodCall{target, name, args}
+    <target:Atom> ":" <name:Ident> <args:ParenSeq<Expr>> ";" => Top::MethodCall{target, name, args},
+    "try" <try_body:Block> "catch" <catch:Ident> <by:("by" <Expr>)?> <catch_body:Block> <finally:("finally" <Block>)?> => Top::Try{
+        try_body, catch, by, catch_body, finally
+    }
 }
 Top = Node<_Top>;
 

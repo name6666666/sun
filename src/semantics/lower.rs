@@ -13,6 +13,10 @@
 //!   但因为 IR 保住了**树形**，printer 该加括号的地方自己会加，语义不会跑偏。
 //! * **`continue` 用 `goto` 展开**：循环体里出现过 `continue` 才在末尾补
 //!   `::__continueN::`，标签名带序号，不会和用户标识符撞。
+//! * **`try` 的块进闭包**：`pcall`/`xpcall` 只吃函数，所以受保护的块（以及有
+//!   `finally` 时的 catch）都被包成 `function() end`。闭包会把 `return` /
+//!   `break` / `continue` 截住，于是这三个跳转改成「置逃逸标志 + `return`」，
+//!   由 try 语句后面的收尾代码落实（标志是每个函数一份的局部变量，用前清零）。
 
 use std::collections::HashMap;
 
@@ -36,6 +40,47 @@ fn union(a: ir::Span, b: ir::Span) -> ir::Span {
     )
 }
 
+/// `try` 的块被 pcall 包成闭包以后，`return` / `break` / `continue` 都不能直接写
+/// （闭包会把它们截住），只能「置标志 + `return`」，由 try 语句后面的收尾代码接管。
+///
+/// 这三个标志是**每个函数一份**的局部变量：逃逸一次就会中断控制流，所以同一个函数
+/// 里所有 try 共用一组合并没问题，嵌套函数各有一份（内层同名声明自然遮蔽外层）。
+#[derive(Clone, Default)]
+struct Escapes {
+    /// 装返回值的表 `{n = 个数, v1, v2, ...}`
+    ret: Option<ir::Name>,
+    /// 要跳出的循环（`break`）
+    brk: Option<ir::Name>,
+    /// 要跳到的 `continue` 落点
+    cont: Option<ir::Name>,
+}
+
+/// 一层 try 闭包的边界。用来判断 `break` / `continue` 的目标循环是在闭包里面
+/// （直接写就行）还是外面（得逃逸）。
+struct Boundary {
+    /// 建闭包时的循环深度
+    loop_depth: usize,
+    /// 建闭包时的 continue 栈深度
+    continue_depth: usize,
+}
+
+#[derive(Clone, Copy)]
+enum EscapeKind {
+    Return,
+    Break,
+    Continue,
+}
+
+impl EscapeKind {
+    fn var(self) -> &'static str {
+        match self {
+            EscapeKind::Return => "__sun_ret",
+            EscapeKind::Break => "__sun_brk",
+            EscapeKind::Continue => "__sun_cont",
+        }
+    }
+}
+
 /// Sun AST → Lua IR。
 pub struct Lowerer {
     /// 编译选项。`var_attrs` 决定 `const` / `defer` 怎么落。
@@ -55,6 +100,10 @@ pub struct Lowerer {
     label_counter: usize,
     /// 当前函数是不是可变参数（`...` 是否可用）——三元表达式要靠它决定闭包形态
     vararg_ok: bool,
+    /// 当前所在的 try 闭包边界栈（空的表示就在本函数体里，没跨闭包）
+    boundaries: Vec<Boundary>,
+    /// 逃逸标志栈：每个函数体一层
+    escapes: Vec<Escapes>,
 }
 
 impl Lowerer {
@@ -67,11 +116,19 @@ impl Lowerer {
             continue_used: Vec::new(),
             label_counter: 0,
             vararg_ok: false,
+            boundaries: Vec::new(),
+            escapes: Vec::new(),
         }
     }
 
     pub fn lower(&mut self, block: &ast::BlockNode) -> Result<ir::Block, Error> {
-        self.block(block)
+        // 顶层 chunk 也是一个函数：try 里的 `return` 要能落到它身上
+        self.escapes.push(Escapes::default());
+        let lowered = self.block(block);
+        let escapes = self.escapes.pop().unwrap_or_default();
+        let mut block = lowered?;
+        prepend_escape_locals(&mut block, &escapes);
+        Ok(block)
     }
 
     // -----------------------------------------------------------------
@@ -235,18 +292,59 @@ impl Lowerer {
                 self.assign(targets, &op.node, values, span)?
             }
 
-            ast::Top::Return { values } => ir::Stmt::ret(self.exprs(values)?, span),
+            ast::Top::Return { values } => {
+                // 在 try 闭包里 `return` 只能退回闭包本身，所以改成「存表 + return」，
+                // 由 try 语句后面的收尾代码真正返回（多返回值靠表里的 `n` 记个数）。
+                if self.boundaries.is_empty() {
+                    ir::Stmt::ret(self.exprs(values)?, span)
+                } else {
+                    let values = self.exprs(values)?;
+                    let mut fields = Vec::with_capacity(values.len() + 1);
+                    fields.push(ir::Field {
+                        kind: ir::FieldKind::Named {
+                            name: ir::Name::new("n", span),
+                            value: ir::Expr::int(values.len() as i64, span),
+                        },
+                        span,
+                    });
+                    for v in values {
+                        fields.push(ir::Field::pos(v));
+                    }
+                    let flag = self.escape_flag(EscapeKind::Return, span);
+                    return Ok(vec![
+                        set_flag(flag, ir::Expr::table(fields, span), span),
+                        ir::Stmt::ret(Vec::new(), span),
+                    ]);
+                }
+            }
 
             ast::Top::Break => {
                 if self.loop_depth == 0 {
                     return Err(Error::new("`break` 只能出现在循环里", span));
                 }
-                ir::Stmt::brk(span)
+                if self.escape_local(EscapeKind::Break) {
+                    ir::Stmt::brk(span)
+                } else {
+                    let flag = self.escape_flag(EscapeKind::Break, span);
+                    return Ok(vec![
+                        set_flag(flag, ir::Expr::boolean(true, span), span),
+                        ir::Stmt::ret(Vec::new(), span),
+                    ]);
+                }
             }
 
             ast::Top::Continue => {
+                // 先取落点：既做「必须在循环里」的检查，也标记这层循环要用标签
                 let label = self.continue_label(span)?;
-                ir::Stmt::new(ir::StmtKind::Goto(label), span)
+                if self.escape_local(EscapeKind::Continue) {
+                    ir::Stmt::new(ir::StmtKind::Goto(label), span)
+                } else {
+                    let flag = self.escape_flag(EscapeKind::Continue, span);
+                    return Ok(vec![
+                        set_flag(flag, ir::Expr::boolean(true, span), span),
+                        ir::Stmt::ret(Vec::new(), span),
+                    ]);
+                }
             }
 
             ast::Top::Block(body) => {
@@ -328,6 +426,23 @@ impl Lowerer {
                 let obj = self.expr(target)?;
                 let args = ir::Args::Paren(self.exprs(args)?);
                 ir::Stmt::call(ir::Expr::method(obj, name_of(name), args, span), span)
+            }
+
+            ast::Top::Try {
+                try_body,
+                catch,
+                by,
+                catch_body,
+                finally,
+            } => {
+                return self.try_stmt(
+                    span,
+                    try_body,
+                    catch,
+                    by.as_ref(),
+                    catch_body,
+                    finally.as_ref(),
+                );
             }
         };
 
@@ -447,6 +562,297 @@ impl Lowerer {
     }
 
     // -----------------------------------------------------------------
+    // try / catch / finally
+    // -----------------------------------------------------------------
+
+    /// `try { B } catch e [by h] { C } [finally { F }]`
+    ///
+    /// 展开成（没有 finally 时只有前两段）：
+    ///
+    /// ```lua
+    /// local __sun_ok, __sun_err = pcall(function() B end)              -- 或 xpcall(fn, h)
+    /// local __sun_ok2, __sun_err2 = pcall(function()                   -- 只为兜住 C 里的错
+    ///     if not __sun_ok then
+    ///         local e = __sun_err
+    ///         C
+    ///     end
+    /// end)
+    /// do F end
+    /// if not __sun_ok2 then error(__sun_err2, 0) end
+    /// ```
+    ///
+    /// 为什么 catch 要再包一层 pcall：不包的话 C 自己抛错会直接冲出这个函数，
+    /// F 就来不及跑。包了以后「B 错 → C 处理」和「C 也错」两条路都会经过 F，
+    /// 后者在 F 之后再原样重抛（`error(e, 0)` 不添位置，保留原始报错位置）。
+    fn try_stmt(
+        &mut self,
+        span: ir::Span,
+        try_body: &ast::BlockNode,
+        catch: &ast::StringNode,
+        by: Option<&ast::ExprNode>,
+        catch_body: &ast::BlockNode,
+        finally: Option<&ast::BlockNode>,
+    ) -> Result<Vec<ir::Stmt>, Error> {
+        let ok = ir::Name::new("__sun_ok", span);
+        let err = ir::Name::new("__sun_err", span);
+
+        // 1) 受保护的块
+        let body_vararg = block_uses_vararg(try_body);
+        let body = self.in_try_closure(body_vararg, span, |me| me.block(try_body))?;
+        let body_fn = closure_expr(body, body_vararg, sp(try_body.span));
+
+        let mut args = vec![body_fn];
+        if body_vararg {
+            // 闭包要 `...`，就在调用处把本函数的 `...` 透传进去
+            args.push(ir::Expr::vararg(span));
+        }
+        let callee = if by.is_some() { "xpcall" } else { "pcall" };
+        if let Some(h) = by {
+            // `by` 后面那个表达式就是 xpcall 的第二个参数（在处理现场求值）
+            let handler = self.expr(h)?;
+            args.insert(1, handler);
+        }
+        let call = ir::Expr::call(ir::Expr::name(callee, span), ir::Args::list(args), span);
+
+        let mut out = vec![ir::Stmt::local(
+            vec![
+                ir::LocalName::plain(ok.clone()),
+                ir::LocalName::plain(err.clone()),
+            ],
+            vec![call],
+            span,
+        )];
+
+        // 2) catch：`if not ok then local e = err; C end`
+        let catch_vararg = block_uses_vararg(catch_body);
+        let guarded = finally.is_some();
+        let catch_code = if guarded {
+            // 有 finally 时 C 跑在守卫闭包里（多一层运行时边界）
+            self.in_try_closure(catch_vararg, span, |me| {
+                me.catch_body_block(catch, catch_body, &err)
+            })?
+        } else {
+            self.catch_body_block(catch, catch_body, &err)?
+        };
+        let cond = ir::Expr::un(ir::UnOp::Not, ir::Expr::name(ok.text.clone(), span), span);
+        let catch_if = if_block(cond, catch_code, span);
+
+        match finally {
+            None => out.push(catch_if),
+            Some(f) => {
+                let ok2 = ir::Name::new("__sun_ok2", span);
+                let err2 = ir::Name::new("__sun_err2", span);
+
+                let guard_fn = closure_expr(
+                    ir::Block::new(vec![catch_if], span),
+                    catch_vararg,
+                    span,
+                );
+                let mut gargs = vec![guard_fn];
+                if catch_vararg {
+                    gargs.push(ir::Expr::vararg(span));
+                }
+                let gcall =
+                    ir::Expr::call(ir::Expr::name("pcall", span), ir::Args::list(gargs), span);
+                out.push(ir::Stmt::local(
+                    vec![
+                        ir::LocalName::plain(ok2.clone()),
+                        ir::LocalName::plain(err2.clone()),
+                    ],
+                    vec![gcall],
+                    span,
+                ));
+
+                // finally 本体自成一层 `do ... end`：它自己的局部不外泄，
+                // 也不会和上面那两个 `__sun_ok` 打架
+                let fin = self.block(f)?;
+                out.push(ir::Stmt::new(ir::StmtKind::Do(fin), sp(f.span)));
+
+                // catch 里抛的错，等 finally 跑完再原样重抛
+                let rethrow = ir::Stmt::call(
+                    ir::Expr::call(
+                        ir::Expr::name("error", span),
+                        ir::Args::list(vec![
+                            ir::Expr::name(err2.text.clone(), span),
+                            ir::Expr::int(0, span),
+                        ]),
+                        span,
+                    ),
+                    span,
+                );
+                let cond2 =
+                    ir::Expr::un(ir::UnOp::Not, ir::Expr::name(ok2.text.clone(), span), span);
+                out.push(if_block(cond2, ir::Block::new(vec![rethrow], span), span));
+            }
+        }
+
+        // 3) 收尾：把逃出去的 `return` / `break` / `continue` 落实
+        out.extend(self.escape_tail(span));
+        Ok(out)
+    }
+
+    /// catch 块：`local e = __sun_err` + 用户代码。`e` 在块内可赋值（不是常量）。
+    fn catch_body_block(
+        &mut self,
+        catch: &ast::StringNode,
+        body: &ast::BlockNode,
+        err: &ir::Name,
+    ) -> Result<ir::Block, Error> {
+        let bind = ir::Stmt::local(
+            vec![ir::LocalName::plain(name_of(catch))],
+            vec![ir::Expr::name(err.text.clone(), sp(catch.span))],
+            sp(catch.span),
+        );
+        let mut block = self.block_named(body, &[catch.node.as_str()])?;
+        block.stmts.insert(0, bind);
+        Ok(block)
+    }
+
+    /// 进入一层 try 闭包：登记边界、接管 `...`，结束后原样恢复。
+    ///
+    /// 边界只影响「`break` / `continue` / `return` 怎么生成」，循环深度等状态保持
+    /// 不变——闭包在语义上是透明的，它只是运行时多一层函数调用。
+    fn in_try_closure<T>(
+        &mut self,
+        vararg: bool,
+        span: ir::Span,
+        f: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if vararg && !self.vararg_ok {
+            return Err(Error::new(
+                "`try` 的块里用到了 `...`，但外层函数不是可变参数",
+                span,
+            ));
+        }
+        self.boundaries.push(Boundary {
+            loop_depth: self.loop_depth,
+            continue_depth: self.continue_stack.len(),
+        });
+        let outer = std::mem::replace(&mut self.vararg_ok, vararg);
+        let result = f(self);
+        self.vararg_ok = outer;
+        self.boundaries.pop();
+        result
+    }
+
+    /// 取（必要时新建）当前函数的逃逸标志变量。
+    fn escape_flag(&mut self, kind: EscapeKind, span: ir::Span) -> ir::Name {
+        let esc = self
+            .escapes
+            .last_mut()
+            .expect("逃逸标志必须在函数层里分配");
+        let slot = match kind {
+            EscapeKind::Return => &mut esc.ret,
+            EscapeKind::Break => &mut esc.brk,
+            EscapeKind::Continue => &mut esc.cont,
+        };
+        slot.get_or_insert_with(|| ir::Name::new(kind.var(), span))
+            .clone()
+    }
+
+    /// 这次跳转能不能就地写成 Lua 语句（目标在闭包里面），还是得靠标志逃逸。
+    fn escape_local(&self, kind: EscapeKind) -> bool {
+        match (self.boundaries.last(), kind) {
+            (None, _) => true,
+            (Some(_), EscapeKind::Return) => false,
+            (Some(b), EscapeKind::Break) => self.loop_depth > b.loop_depth,
+            (Some(b), EscapeKind::Continue) => self.continue_stack.len() > b.continue_depth,
+        }
+    }
+
+    /// try 语句的收尾：把 `__sun_ret` / `__sun_brk` / `__sun_cont` 变成真正的跳转。
+    ///
+    /// 如果此刻还在**另一层** try 闭包里，说明还得往外送一层，那就只写 `return`，
+    /// 由外面那层的收尾接着处理（逐层递归，最终落在目标所在的层上）。
+    fn escape_tail(&mut self, span: ir::Span) -> Vec<ir::Stmt> {
+        let mut out = Vec::new();
+        let Some(esc) = self.escapes.last().cloned() else {
+            return out;
+        };
+        let inner = self
+            .boundaries
+            .last()
+            .map(|b| (b.loop_depth, b.continue_depth));
+
+        let plain_return = || ir::Block::new(vec![ir::Stmt::ret(Vec::new(), span)], span);
+
+        if let Some(flag) = esc.ret {
+            let cond = ir::Expr::name(flag.text.clone(), span);
+            let body = if inner.is_some() {
+                plain_return()
+            } else {
+                // return (table.unpack or unpack)(__sun_ret, 1, __sun_ret.n)
+                // 5.1/LuaJIT 只有全局 `unpack`，5.3+ 只在 `table` 里，两个都试一下
+                let unpack = ir::Expr::bin(
+                    ir::BinOp::Or,
+                    ir::Expr::dot(ir::Expr::name("table", span), "unpack", span),
+                    ir::Expr::name("unpack", span),
+                    span,
+                );
+                let args = ir::Args::list(vec![
+                    ir::Expr::name(flag.text.clone(), span),
+                    ir::Expr::int(1, span),
+                    ir::Expr::dot(ir::Expr::name(flag.text.clone(), span), "n", span),
+                ]);
+                let call = ir::Expr::call(unpack, args, span);
+                ir::Block::new(vec![ir::Stmt::ret(vec![call], span)], span)
+            };
+            out.push(if_block(cond, body, span));
+        }
+
+        if let Some(flag) = esc.brk {
+            // 不在循环里就别写 `break`（标志可能是同一个函数里别的 try 留下的）
+            if self.loop_depth > 0 {
+                let cond = ir::Expr::name(flag.text.clone(), span);
+                let local = match inner {
+                    None => true,
+                    Some((loop_depth, _)) => self.loop_depth > loop_depth,
+                };
+                let body = if local {
+                    // 落实之前先清零：标志是「每个函数一份」的，残留下来会让下一轮
+                    // 循环（或外层循环的下一次）刚进 try 就又被弹出去
+                    ir::Block::new(
+                        vec![clear_flag(&flag, span), ir::Stmt::brk(span)],
+                        span,
+                    )
+                } else {
+                    plain_return()
+                };
+                out.push(if_block(cond, body, span));
+            }
+        }
+
+        if let Some(flag) = esc.cont {
+            // 只有本层循环确实插了标签（用过 continue）才能 `goto` 过去
+            if self.continue_used.last() == Some(&true) {
+                if let Some(label) = self.continue_stack.last().cloned() {
+                    let local = match inner {
+                        None => true,
+                        Some((_, continue_depth)) => {
+                            self.continue_stack.len() > continue_depth
+                        }
+                    };
+                    let cond = ir::Expr::name(flag.text.clone(), span);
+                    let body = if local {
+                        ir::Block::new(
+                            vec![
+                                clear_flag(&flag, span),
+                                ir::Stmt::new(ir::StmtKind::Goto(label), span),
+                            ],
+                            span,
+                        )
+                    } else {
+                        plain_return()
+                    };
+                    out.push(if_block(cond, body, span));
+                }
+            }
+        }
+
+        out
+    }
+
+    // -----------------------------------------------------------------
     // 函数
     // -----------------------------------------------------------------
 
@@ -504,6 +910,8 @@ impl Lowerer {
         // 形参是函数体的局部变量：遮蔽外层同名 `const`，自己可以赋值
         self.scopes.push(HashMap::new());
         self.declare_all(params.iter().map(|p| (p.name.text.as_str(), false)));
+        // 逃逸标志按函数分层：内层函数里的 `return` 只归它自己
+        self.escapes.push(Escapes::default());
 
         let mut body = self.function_block(body)?;
 
@@ -516,6 +924,8 @@ impl Lowerer {
             prologue.append(&mut body.stmts);
             body.stmts = prologue;
         }
+        let escapes = self.escapes.pop().unwrap_or_default();
+        prepend_escape_locals(&mut body, &escapes);
         self.scopes.pop();
         self.vararg_ok = outer_vararg;
 
@@ -527,17 +937,20 @@ impl Lowerer {
         })
     }
 
-    /// 函数体是 `break` / `continue` 的边界：里面的跳转不能落到外层循环上。
+    /// 函数体是 `break` / `continue` / `return` 的边界：里面的跳转不能落到外层
+    /// 循环、也不能穿出这层函数（try 闭包同理，一并清空）。
     fn function_block(&mut self, body: &ast::BlockNode) -> Result<ir::Block, Error> {
         let labels = std::mem::take(&mut self.continue_stack);
         let used = std::mem::take(&mut self.continue_used);
         let depth = std::mem::replace(&mut self.loop_depth, 0);
+        let boundaries = std::mem::take(&mut self.boundaries);
 
         let result = self.block(body);
 
         self.continue_stack = labels;
         self.continue_used = used;
         self.loop_depth = depth;
+        self.boundaries = boundaries;
 
         result
     }
@@ -773,6 +1186,133 @@ fn default_guard(name: ir::Name, value: ir::Expr, span: ir::Span) -> ir::Stmt {
         },
         span,
     )
+}
+
+/// `标志 = 值`，一句赋值。
+fn set_flag(flag: ir::Name, value: ir::Expr, span: ir::Span) -> ir::Stmt {
+    ir::Stmt::assign(vec![ir::Expr::name(flag.text, flag.span)], vec![value], span)
+}
+
+/// `标志 = nil`，消除逃逸的痕迹（`return` 用不着，函数都要退出了）。
+fn clear_flag(flag: &ir::Name, span: ir::Span) -> ir::Stmt {
+    ir::Stmt::assign(
+        vec![ir::Expr::name(flag.text.clone(), flag.span)],
+        vec![ir::Expr::nil(span)],
+        span,
+    )
+}
+
+/// `if cond then body end`
+fn if_block(cond: ir::Expr, body: ir::Block, span: ir::Span) -> ir::Stmt {
+    ir::Stmt::new(
+        ir::StmtKind::If {
+            arms: vec![ir::Arm { cond, body, span }],
+            else_block: None,
+        },
+        span,
+    )
+}
+
+/// `function(...) body end`（`vararg` 决定要不要 `...`）
+fn closure_expr(body: ir::Block, vararg: bool, span: ir::Span) -> ir::Expr {
+    ir::Expr::function(
+        ir::FuncBody {
+            params: Vec::new(),
+            vararg,
+            body,
+            span,
+        },
+        span,
+    )
+}
+
+/// 把 `local __sun_ret` / `local __sun_brk` / `local __sun_cont` 插到函数体最前面。
+///
+/// 声明必须在最前面：try 生成的闭包要先把它们当上值捕获，后面赋值才写得进去。
+fn prepend_escape_locals(block: &mut ir::Block, esc: &Escapes) {
+    let mut decls = Vec::new();
+    for name in [&esc.ret, &esc.brk, &esc.cont].into_iter().flatten() {
+        decls.push(ir::Stmt::local(
+            vec![ir::LocalName::plain(name.clone())],
+            Vec::new(),
+            ir::Span::DUMMY,
+        ));
+    }
+    if !decls.is_empty() {
+        decls.append(&mut block.stmts);
+        block.stmts = decls;
+    }
+}
+
+/// 块里有没有用到 `...`（不进入嵌套函数的函数体）。
+///
+/// try 的块要被包进 `function()`，用到 `...` 就得生成 `function(...)` 并在调用处
+/// 透传，否则生成的 Lua 是语法错误。
+fn block_uses_vararg(block: &ast::BlockNode) -> bool {
+    block.node.iter().any(top_uses_vararg)
+}
+
+fn top_uses_vararg(top: &ast::TopNode) -> bool {
+    match &top.node {
+        // 嵌套函数自己的 `...` 归它自己
+        ast::Top::Function { .. } => false,
+        ast::Top::Let { values, .. } => values
+            .as_ref()
+            .map_or(false, |vs| vs.iter().any(uses_vararg)),
+        ast::Top::Assign { targets, values, .. } => {
+            targets.iter().any(target_uses_vararg) || values.iter().any(uses_vararg)
+        }
+        ast::Top::Return { values } => values.iter().any(uses_vararg),
+        ast::Top::Break | ast::Top::Continue => false,
+        ast::Top::Block(b) => b.iter().any(top_uses_vararg),
+        ast::Top::If { chain, r#else } => {
+            chain
+                .iter()
+                .any(|(cond, body)| uses_vararg(cond) || block_uses_vararg(body))
+                || r#else.as_ref().map_or(false, block_uses_vararg)
+        }
+        ast::Top::While { cond, body } => uses_vararg(cond) || block_uses_vararg(body),
+        ast::Top::RepeatUntil { body, cond } => block_uses_vararg(body) || uses_vararg(cond),
+        ast::Top::ForIn { values, body, .. } => {
+            values.iter().any(uses_vararg) || block_uses_vararg(body)
+        }
+        ast::Top::For {
+            start,
+            end,
+            step,
+            body,
+            ..
+        } => {
+            uses_vararg(start)
+                || uses_vararg(end)
+                || step.as_ref().map_or(false, uses_vararg)
+                || block_uses_vararg(body)
+        }
+        ast::Top::Call { target, args } => uses_vararg(target) || args.iter().any(uses_vararg),
+        ast::Top::MethodCall { target, args, .. } => {
+            uses_vararg(target) || args.iter().any(uses_vararg)
+        }
+        // 嵌套的 try 会自己再包一层闭包，但它也靠外层把 `...` 透传下来
+        ast::Top::Try {
+            try_body,
+            catch_body,
+            finally,
+            ..
+        } => {
+            block_uses_vararg(try_body)
+                || block_uses_vararg(catch_body)
+                || finally.as_ref().map_or(false, block_uses_vararg)
+        }
+    }
+}
+
+fn target_uses_vararg(target: &ast::AssignTargetNode) -> bool {
+    match &target.node {
+        ast::AssignTarget::Var(_) => false,
+        ast::AssignTarget::Index { target, index } => {
+            uses_vararg(target) || uses_vararg(index)
+        }
+    }
 }
 
 fn binop(op: &ast::TwoUnitOp) -> ir::BinOp {

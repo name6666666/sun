@@ -14,6 +14,10 @@
 //! 降级过程中每个 Sun 节点都把自己的 span 传给对应的 IR 节点，所以映射表是
 //! 顺带产出的：Lua 里报错的行列能直接查回 Sun 的位置。
 //!
+//! `try` / `catch` / `finally` 也在这里落地：受保护的块变成 `pcall`/`xpcall` 的闭包，
+//! `finally` 靠「把 catch 再包一层 pcall + 跑完 finally 再重抛」保证一定执行，
+//! 闭包里的 `return` / `break` / `continue` 用逃逸标志穿出来（详见 [`lower`]）。
+//!
 //! [`emit`] 还做两件和"文件"有关的事（都只认 `path` 参数）：
 //!
 //! * 编译期错误带上 `path:行:列`；

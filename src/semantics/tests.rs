@@ -178,7 +178,7 @@ fn loops() {
     assert_eq!(lua("do {} until c;"), "repeat\nuntil c\n");
     // 裸 `do` 块
     assert_eq!(lua("do {}"), "do\nend\n");
-    assert_eq!(lua("for i = 0 -> 10, 2 {}"), "for i = 0, 10, 2 do\nend\n");
+    assert_eq!(lua("for i = 0 -> 10 by 2 {}"), "for i = 0, 10, 2 do\nend\n");
     assert_eq!(lua("for k, v in pairs(t) {}"), "for k, v in pairs(t) do\nend\n");
 }
 
@@ -760,7 +760,7 @@ fn run(src: &str) -> Option<String> {
 fn whole_program_runs() {
     let src = r#"
 let sum = 0;
-for i = 0 -> 10, 2 {
+for i = 0 -> 10 by 2 {
     sum += i;
     if sum > 100 { break; }
 }
@@ -807,3 +807,192 @@ print(n);
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// try / catch / finally
+// ---------------------------------------------------------------------------
+
+#[test]
+fn try_catch_shape() {
+    let out = lua(r#"try { boom("x"); } catch e { print(e); }"#);
+    assert!(
+        out.contains("local __sun_ok, __sun_err = pcall(function()"),
+        "{}",
+        out
+    );
+    assert!(out.contains("if not __sun_ok then"), "{}", out);
+    assert!(out.contains("local e = __sun_err"), "{}", out);
+    // 没有 finally 就不需要第二层守卫
+    assert!(!out.contains("__sun_ok2"), "{}", out);
+}
+
+#[test]
+fn try_with_by_uses_xpcall() {
+    let out = lua("try { f(); } catch e by h { print(e); }");
+    assert!(out.contains("xpcall(function()"), "{}", out);
+    assert!(out.contains("end, h)"), "{}", out);
+}
+
+#[test]
+fn finally_guards_the_catch() {
+    let out = lua("try { f(); } catch e { g(); } finally { h(); }");
+    // catch 被再包一层 pcall，finally 之后重抛
+    assert!(
+        out.contains("local __sun_ok2, __sun_err2 = pcall(function()"),
+        "{}",
+        out
+    );
+    assert!(out.contains("error(__sun_err2, 0)"), "{}", out);
+    // finally 自成一层作用域
+    assert!(out.contains("do\n    h()\nend"), "{}", out);
+}
+
+#[test]
+fn return_in_try_goes_through_a_sentinel() {
+    let out = lua(r#"
+function f() {
+    try {
+        return 1, 2;
+    } catch e {
+        return "caught";
+    }
+}
+"#);
+    // 闭包里的 `return` 只能退回闭包，所以要存表 + 在外面重新返回
+    assert!(out.contains("local __sun_ret"), "{}", out);
+    assert!(out.contains("__sun_ret = {n = 2, 1, 2}"), "{}", out);
+    assert!(
+        out.contains("return (table.unpack or unpack)(__sun_ret, 1, __sun_ret.n)"),
+        "{}",
+        out
+    );
+}
+
+#[test]
+fn try_catch_finally_runs() {
+    let src = r#"
+function boom(m) { error(m); }
+try { boom("a"); } catch e { print("c1"); }
+try { print("b"); } catch e { print("c2"); } finally { print("f2"); }
+try { boom("c"); } catch e { print("c3"); } finally { print("f3"); }
+function f() {
+    try {
+        return "ret";
+    } catch e {
+        return "caught";
+    } finally {
+        print("f4");
+    }
+}
+print(f());
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "c1\nb\nf2\nc3\nf3\nf4\nret");
+    }
+}
+
+/// 返回值里带 `nil` 时不能丢个数（`{n = 2, nil, 2}` 靠 `n` 记长度）。
+#[test]
+fn return_through_finally_keeps_values() {
+    let src = r#"
+function g() {
+    try {
+        return nil, 2, nil;
+    } catch e {
+        return "caught";
+    } finally {
+        print("fin");
+    }
+}
+print(g());
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "fin\nnil\t2\tnil");
+    }
+}
+
+/// try 在循环里：`break` / `continue` 得穿出闭包，finally 每次都跑。
+#[test]
+fn break_and_continue_escape_try() {
+    let src = r#"
+for i = 0 -> 4 {
+    try {
+        if i == 1 { continue; }
+        if i == 3 { break; }
+        print("i", i);
+    } catch e {
+        print("ce");
+    } finally {
+        print("f", i);
+    }
+}
+print("done");
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "i\t0\nf\t0\nf\t1\ni\t2\nf\t2\nf\t3\ndone");
+    }
+}
+
+/// 逃逸标志是「每个函数一份」的，落点用完必须清零；而且没用到 continue 的循环
+/// 不能凭空生成 `goto`（标签不存在），循环外的 try 也不能生成 `break`。
+#[test]
+fn escaped_jumps_do_not_leak_between_tries() {
+    let src = r#"
+let n = 0;
+while n < 2 {
+    n += 1;
+    try {
+        if n == 1 { continue; }
+        print("n", n);
+    } catch e {
+        print("ce");
+    }
+}
+try {
+    error("x");
+} catch e {
+    print("ce2");
+}
+print("done");
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "n\t2\nce2\ndone");
+    }
+    // 第二层循环之后没有 continue 的循环，不该出现 goto
+    let out = lua("try { error(\"x\"); } catch e { }");
+    assert!(!out.contains("goto"), "{}", out);
+    assert!(!out.contains("break"), "{}", out);
+}
+
+#[test]
+fn vararg_passes_through_try() {
+    let src = r#"
+function f(...) {
+    try {
+        let a, b = ...;
+        print(a, b);
+        return a;
+    } catch e {
+        return "caught";
+    }
+}
+print(f(1, 2));
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "1\t2\n1");
+    }
+    let out = lua(src);
+    // 闭包要可变参数，调用处把 `...` 透传进去
+    assert!(out.contains("pcall(function(...)"), "{}", out);
+    assert!(out.contains("end, ...)"), "{}", out);
+}
+
+/// `catch e` 里的 `e` 是普通局部变量：可以赋值，也能遮蔽外层 `const`。
+#[test]
+fn catch_variable_is_a_normal_local() {
+    let out = lua_no_attrs(
+        r#"let const c = 1;
+try { error("x"); } catch c { c = c .. "!"; print(c); }"#,
+    );
+    assert!(out.contains("local c = __sun_err"), "{}", out);
+}
