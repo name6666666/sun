@@ -477,3 +477,29 @@ fn generated_lua_executes() {
     );
     assert_eq!(String::from_utf8_lossy(&res.stdout).trim(), "ok\t10");
 }
+
+/// `_SunArray` 是**编译期常量**：`build.rs` 把 `runtime/array.lua` 压成一行写进
+/// `OUT_DIR`，`emit.rs` 用 `include!` 引进来。运行时只剩一次 `push_str`。
+///
+/// 这里守住三件事：常量与源码压行结果逐字节一致（防漏行、防 `OUT_DIR` 过期）、
+/// 没有换行（只占生成代码第 1 行）、没有注释（注入段是给机器看的）。
+#[test]
+fn array_prelude_is_a_compile_time_one_liner() {
+    let prelude = emit::ARRAY_PRELUDE;
+    let src = include_str!("runtime/array.lua");
+
+    let joined = src
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(prelude, joined, "编译期常量与 array.lua 不同步");
+
+    assert!(!prelude.contains('\n'), "注入段必须是一行");
+    assert!(!prelude.contains("--"), "注入段不该带 Lua 注释");
+    assert!(prelude.starts_with("if _G._SunArray==nil then"), "{}", prelude);
+    assert!(prelude.ends_with("end"), "…{}", &prelude[prelude.len() - 12..]);
+    // 296 行源码压进 ~9KB 的一行，行数没变少就说明真的没丢内容
+    assert!(src.lines().count() >= 290, "{}", src.lines().count());
+}

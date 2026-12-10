@@ -27,9 +27,10 @@
 //!
 //! 数组字面量 `[...]` 是 **0 基**表，元表指向全局 `_SunArray`，长度记在 `__sun_len`
 //! 上（Lua 的 `#` 只看数组部分，对 0 基表不可靠）：`[a, b]` 降级成
-//! `_G.setmetatable({[0] = a, [1] = b, __sun_len = 2}, _G._SunArray)`。源码里出现过
-//! 数组时，[`emit`] 会在文件开头注入 `_SunArray` 类，`_G._SunArray` 已经有值就整段跳过，
-//! 不覆盖使用者自己的实现。注入代码见 `ir/emit.rs` 的 `array_helper`。
+//! `_G.setmetatable({[0] = a, [1] = b, __sun_len = 2}, _G._SunArray)`。真编译（给了
+//! 源文件路径）时 [`emit`] **无条件**注入 `_SunArray` 类——跨文件传来的数组、别的模块
+//! 造出来的表都可能落到这里；`_G._SunArray` 已经有值就整段跳过，不覆盖使用者自己的实现。
+//! 源码在 `src/ir/runtime/array.lua`，构建期压成一行常量（见 `ir/emit.rs`）。
 //!
 //! `_SunArray` 的接口按 JS 数组设计（下标从 0 开始，越界返回 `nil` 而不是抛错）：
 //!

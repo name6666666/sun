@@ -7,6 +7,8 @@
 //! 括号全部由 [`BinOp::prec`] / [`UNARY_PREC`] 推出来，IR 里不需要 `Paren` 节点，
 //! 也不会出现 `((a))` 这种冗余括号。
 
+use std::fmt::Write as _;
+
 use super::ast::*;
 use super::map::{Mapping, Seg};
 use super::Span;
@@ -29,6 +31,10 @@ impl Output {
     /// 两段都**压在第 1 行**。LÖVE / LuaJIT 装载一个 chunk 时按行号记账，注入占多少行
     /// 就把用户代码顶下去多少行；压成一行后用户代码永远从第 2 行开始，跑起来看到的
     /// 行号和源码基本对得上，注入量再大也不会改变这一点。
+    ///
+    /// 数组类那段是**编译期常量**（`build.rs` 把 `runtime/array.lua` 压成一行写进
+    /// `OUT_DIR`，这里 `include!` 进来），运行时只做一次 `push_str`；只有行号映射段
+    /// 是现拼的，因为 `rows` 随源文件而变。
     ///
     /// `_SunArray` **无条件注入**（只要给了 `path`）：用它不只是数组字面量——跨文件传来
     /// 的数组、别的模块造出来的表都可能落到这里，少注入一次，别处拿到的就可能是没有
@@ -55,7 +61,8 @@ impl Output {
 
         // 注入内容整段占第 1 行，用户代码从第 2 行开始。
         const DELTA: u32 = 1;
-        let mut prelude = oneline(&array_helper());
+        let mut prelude = String::with_capacity(ARRAY_PRELUDE.len() + 512 + rows.len() * 32);
+        prelude.push_str(ARRAY_PRELUDE);
         prelude.push(' ');
         prelude.push_str(&position_helper(path, &rows, DELTA));
 
@@ -66,359 +73,36 @@ impl Output {
     }
 }
 
-/// 把一段 Lua 压成一行：逐行去空白、用一个空格连起来。
-///
-/// 只在**没有歧义**的代码上用。Lua 允许语句之间不写分隔符，唯一的坑是下一行以
-/// `(`（续成调用）、`[`（续成索引）、`-`（续成减法）或字符串开头（续成 `f"…"`）——
-/// 那时会被看成一条长表达式。注入段里没有这种行首，空格就够了。
-///
-/// 也**不能**改成行尾补 `;`：`if x then;` 里的裸分号是 Lua 5.2 才允许的空语句，
-/// Lua 5.1 / LuaJIT 会报 `unexpected symbol near ';'`。
-const fn oneline(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
-    for line in src.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(line);
-    }
-    out
-}
-
-/// 数组字面量（`[...]`）用的全局 `_SunArray` 类。
-///
-/// 下面这份是**给人读的**排版；真正注入到生成代码里之前会由 [`oneline`] 压成一整行，
-/// 和 `_sun` 登记段一起占第 1 行。
-///
-/// 语义要点（和 `lower` 里数组字面量的生成对应）：
-///
-/// * 索引从 **0** 开始，长度单独记在实例的 `__sun_len` 上（Lua 的 `#` 只看
-///   数组部分，对 0 基表不可靠——`#a` 在 Lua 5.4 走 `__len`，LuaJIT 忽略）；
-/// * 只能通过 `push` / `insert` / `splice` 新增元素：`a[5] = v` 走 `__newindex`，
-///   键是数字就报错；已存在的下标赋值是普通赋值，不触发 `__newindex`，所以能改；
-/// * 非数字键（`a.name = v`）允许，方便挂附属字段；
-/// * `_G._SunArray` 已经有值就整段跳过，不覆盖使用者自己的实现。
-///
-/// 实现约定（性能相关，改动前先读）：
-///
-/// * 所有系统函数（`rawset` / `type` / `error` / `select` / `setmetatable` /
-///   `table.sort` / `table.concat` / `tostring`）在进入本段时一次性捕获成
-///   **local upvalue**：方法体里不再做 `_G.xxx` 的表查找，也顺手隔掉用户的
-///   同名局部变量；
-/// * 方法内部**读用 `self[i]`、写用 `rawset`**。读不触发元方法，索引读是一条
-///   `GETTABLE` 字节码，比 `rawget` 这个 C 函数调用快得多（关掉 JIT 的解释器
-///   下实测约 2 倍）；写必须走 `rawset`，因为一旦键不存在就会撞上 `__newindex`
-///   （`push` / `insert` / `splice` 正是这种情况）；
-/// * `push` 有单参快速路径（最常见的 `a:push(v)` 只走一次 `select('#')`）；
-/// * **构造新数组时先填表、再 `setmetatable`**（`slice` / `map` / `filter` /
-///   `copy` / `splice` 的返回值），填表阶段是原生赋值，不经过元方法；
-/// * `__index` 指向类表本身（而不是函数），JIT 能把方法查找收敛成一次表读。
-fn array_helper() -> String {
-    "\
-if _G._SunArray==nil then
-    local A={}
-    local rawset,type,error,select,setmt,tsort,tconcat,tostring=_G.rawset,_G.type,_G.error,_G.select,_G.setmetatable,_G.table.sort,_G.table.concat,_G.tostring
-    A.__index=A
-    A.__sun_len=0
-    local function next_index(t,i)
-        i=i+1
-        if i>=t.__sun_len then return nil end
-        return i,t[i]
-    end
-    function A:push(...)
-        local n=self.__sun_len
-        local argc=select('#',...)
-        if argc==1 then
-            rawset(self,n,(...))
-            self.__sun_len=n+1
-        elseif argc>1 then
-            for i=1,argc do
-                rawset(self,n,(select(i,...)))
-                n=n+1
-            end
-            self.__sun_len=n
-        end
-        return self.__sun_len
-    end
-    function A:pop()
-        local n=self.__sun_len
-        if n==0 then return nil end
-        n=n-1
-        local v=self[n]
-        rawset(self,n,nil)
-        self.__sun_len=n
-        return v
-    end
-    function A:shift()
-        local n=self.__sun_len
-        if n==0 then return nil end
-        local v=self[0]
-        for i=1,n-1 do rawset(self,i-1,self[i]) end
-        rawset(self,n-1,nil)
-        self.__sun_len=n-1
-        return v
-    end
-    function A:unshift(...)
-        local n=self.__sun_len
-        local argc=select('#',...)
-        if argc==0 then return n end
-        for i=n-1,0,-1 do rawset(self,i+argc,self[i]) end
-        for i=1,argc do rawset(self,i-1,(select(i,...))) end
-        self.__sun_len=n+argc
-        return self.__sun_len
-    end
-    function A:insert(index,value)
-        local n=self.__sun_len
-        if index==nil then index=n end
-        if index<0 then index=n+index end
-        if index<0 then index=0 elseif index>n then index=n end
-        for i=n-1,index,-1 do rawset(self,i+1,self[i]) end
-        rawset(self,index,value)
-        self.__sun_len=n+1
-        return self
-    end
-    function A:remove(index)
-        local n=self.__sun_len
-        if n==0 then return nil end
-        if index==nil then index=n-1 end
-        if index<0 then index=n+index end
-        if index<0 or index>=n then return nil end
-        local v=self[index]
-        for i=index+1,n-1 do rawset(self,i-1,self[i]) end
-        rawset(self,n-1,nil)
-        self.__sun_len=n-1
-        return v
-    end
-    function A:splice(start,deleteCount,...)
-        local n=self.__sun_len
-        if start==nil then start=0 end
-        if start<0 then start=n+start end
-        if start<0 then start=0 elseif start>n then start=n end
-        if deleteCount==nil then deleteCount=n-start end
-        if deleteCount<0 then deleteCount=0 elseif start+deleteCount>n then deleteCount=n-start end
-        local argc=select('#',...)
-        local removed={__sun_len=deleteCount}
-        for i=0,deleteCount-1 do removed[i]=self[start+i] end
-        local d=argc-deleteCount
-        if d>0 then
-            for i=n-1,start+deleteCount,-1 do rawset(self,i+d,self[i]) end
-        elseif d<0 then
-            for i=start+deleteCount,n-1 do rawset(self,i+d,self[i]) end
-            for i=n+d,n-1 do rawset(self,i,nil) end
-        end
-        for i=1,argc do rawset(self,start+i-1,(select(i,...))) end
-        self.__sun_len=n+d
-        return setmt(removed,A)
-    end
-    function A:slice(from,to)
-        local n=self.__sun_len
-        if from==nil then from=0 end
-        if from<0 then from=n+from end
-        if from<0 then from=0 elseif from>n then from=n end
-        if to==nil then to=n end
-        if to<0 then to=n+to end
-        if to<from then to=from elseif to>n then to=n end
-        local out={__sun_len=to-from}
-        for i=from,to-1 do out[i-from]=self[i] end
-        return setmt(out,A)
-    end
-    function A:concat(...)
-        local n=self.__sun_len
-        local out={}
-        local m=0
-        for i=0,n-1 do out[m]=self[i] m=m+1 end
-        for k=1,select('#',...) do
-            local o=(select(k,...))
-            if type(o)=='table' then
-                local ol=o.__sun_len
-                if ol==nil then
-                    for i=1,#o do out[m]=o[i] m=m+1 end
-                else
-                    for i=0,ol-1 do out[m]=o[i] m=m+1 end
-                end
-            elseif o~=nil then
-                out[m]=o m=m+1
-            end
-        end
-        out.__sun_len=m
-        return setmt(out,A)
-    end
-    function A:append(...)
-        local n=self.__sun_len
-        for k=1,select('#',...) do
-            local o=(select(k,...))
-            if type(o)=='table' then
-                local ol=o.__sun_len
-                if ol==nil then
-                    for i=1,#o do rawset(self,n,o[i]) n=n+1 end
-                else
-                    for i=0,ol-1 do rawset(self,n,o[i]) n=n+1 end
-                end
-            elseif o~=nil then
-                rawset(self,n,o) n=n+1
-            end
-        end
-        self.__sun_len=n
-        return self
-    end
-    function A:join(sep)
-        local n=self.__sun_len
-        if n==0 then return '' end
-        if sep==nil then sep=',' end
-        local buf={}
-        for i=0,n-1 do buf[i+1]=tostring(self[i]) end
-        return tconcat(buf,sep)
-    end
-    function A:indexOf(value,from)
-        local n=self.__sun_len
-        if from==nil then from=0 end
-        if from<0 then from=n+from end
-        if from<0 then from=0 end
-        for i=from,n-1 do if self[i]==value then return i end end
-        return -1
-    end
-    function A:lastIndexOf(value,from)
-        local n=self.__sun_len
-        if from==nil then from=n-1 end
-        if from<0 then from=n+from end
-        if from>n-1 then from=n-1 end
-        for i=from,0,-1 do if self[i]==value then return i end end
-        return -1
-    end
-    function A:includes(value) return self:indexOf(value)>=0 end
-    function A:reverse()
-        local i,j=0,self.__sun_len-1
-        while i<j do
-            local v=self[i]
-            rawset(self,i,self[j])
-            rawset(self,j,v)
-            i=i+1
-            j=j-1
-        end
-        return self
-    end
-    function A:sort(cmp)
-        local n=self.__sun_len
-        if n<2 then return self end
-        local t={}
-        for i=0,n-1 do t[i+1]=self[i] end
-        if cmp then tsort(t,cmp) else tsort(t) end
-        for i=0,n-1 do rawset(self,i,t[i+1]) end
-        return self
-    end
-    function A:map(fn)
-        local n=self.__sun_len
-        local out={__sun_len=n}
-        for i=0,n-1 do out[i]=fn(self[i],i,self) end
-        return setmt(out,A)
-    end
-    function A:filter(fn)
-        local n=self.__sun_len
-        local out={}
-        local m=0
-        for i=0,n-1 do
-            local v=self[i]
-            if fn(v,i,self) then out[m]=v m=m+1 end
-        end
-        out.__sun_len=m
-        return setmt(out,A)
-    end
-    function A:reduce(fn,init)
-        local n=self.__sun_len
-        local acc=init
-        local start=0
-        if acc==nil then
-            if n==0 then return nil end
-            acc=self[0]
-            start=1
-        end
-        for i=start,n-1 do acc=fn(acc,self[i],i,self) end
-        return acc
-    end
-    function A:forEach(fn)
-        local n=self.__sun_len
-        for i=0,n-1 do fn(self[i],i,self) end
-        return self
-    end
-    function A:find(fn)
-        local n=self.__sun_len
-        for i=0,n-1 do
-            local v=self[i]
-            if fn(v,i,self) then return v,i end
-        end
-        return nil,-1
-    end
-    function A:findIndex(fn)
-        local n=self.__sun_len
-        for i=0,n-1 do if fn(self[i],i,self) then return i end end
-        return -1
-    end
-    function A:some(fn)
-        local n=self.__sun_len
-        for i=0,n-1 do if fn(self[i],i,self) then return true end end
-        return false
-    end
-    function A:every(fn)
-        local n=self.__sun_len
-        for i=0,n-1 do if not fn(self[i],i,self) then return false end end
-        return true
-    end
-    function A:fill(value,from,to)
-        local n=self.__sun_len
-        if from==nil then from=0 end
-        if from<0 then from=n+from end
-        if from<0 then from=0 end
-        if to==nil then to=n end
-        if to<0 then to=n+to end
-        if to>n then to=n end
-        for i=from,to-1 do rawset(self,i,value) end
-        return self
-    end
-    function A:clear()
-        local n=self.__sun_len
-        for i=0,n-1 do rawset(self,i,nil) end
-        self.__sun_len=0
-        return self
-    end
-    function A:copy()
-        local n=self.__sun_len
-        local out={__sun_len=n}
-        for i=0,n-1 do out[i]=self[i] end
-        return setmt(out,A)
-    end
-    function A:first() return self[0] end
-    function A:last()
-        local n=self.__sun_len
-        if n==0 then return nil end
-        return self[n-1]
-    end
-    function A:isEmpty() return self.__sun_len==0 end
-    function A:len() return self.__sun_len end
-    function A:iter() return next_index,self,-1 end
-    function A:toTable()
-        local n=self.__sun_len
-        local out={}
-        for i=0,n-1 do out[i+1]=self[i] end
-        return out
-    end
-    function A:__newindex(key,value)
-        if type(key)=='number' then
-            error('_SunArray: cannot add an element by index; use push() instead',2)
-        end
-        rawset(self,key,value)
-    end
-    function A:__tostring() return '_SunArray('..self.__sun_len..')' end
-    A.__len=A.len
-    _G._SunArray=A
-end
-"
-    .to_string()
-}
-
+// 数组字面量（`[...]`）用的全局 `_SunArray` 类，**已经是压好的一行**。
+//
+// 源码在 `src/ir/runtime/array.lua`（给人读的缩进排版，能被 LuaJIT 单独语法检查），
+// `build.rs` 在编译期逐行 trim、用空格拼成一行，写成 `const &'static str`。
+// 这里 include 进来之后，运行时不碰任何字符串处理：注入只是把它和 `_sun` 登记段
+// 拼在一起（一次 `push_str`）。
+//
+// 语义要点（和 `lower` 里数组字面量的生成对应）：
+//
+// * 索引从 **0** 开始，长度单独记在实例的 `__sun_len` 上（Lua 的 `#` 只看数组部分，
+//   对 0 基表不可靠——`#a` 在 Lua 5.4 走 `__len`，LuaJIT 忽略）；
+// * 只能通过 `push` / `insert` / `splice` 新增元素：`a[5] = v` 走 `__newindex`，
+//   键是数字就报错；已存在的下标赋值是普通赋值，不触发 `__newindex`，所以能改；
+// * 非数字键（`a.name = v`）允许，方便挂附属字段；
+// * `_G._SunArray` 已经有值就整段跳过，不覆盖使用者自己的实现。
+//
+// 实现约定（性能相关，改动前先读）：
+//
+// * 所有系统函数（`rawset` / `type` / `error` / `select` / `setmetatable` /
+//   `table.sort` / `table.concat` / `tostring`）在进入本段时一次性捕获成
+//   **local upvalue**：方法体里不再做 `_G.xxx` 的表查找，也顺手隔掉用户的同名局部变量；
+// * 方法内部**读用 `self[i]`、写用 `rawset`**。读不触发元方法，索引读是一条 `GETTABLE`
+//   字节码，比 `rawget` 这个 C 函数调用快得多（关掉 JIT 的解释器下实测约 2 倍）；
+//   写必须走 `rawset`，因为一旦键不存在就会撞上 `__newindex`
+//   （`push` / `insert` / `splice` 正是这种情况）；
+// * `push` 有单参快速路径（最常见的 `a:push(v)` 只走一次 `select('#')`）；
+// * **构造新数组时先填表、再 `setmetatable`**（`slice` / `map` / `filter` / `copy` /
+//   `splice` 的返回值），填表阶段是原生赋值，不经过元方法；
+// * `__index` 指向类表本身（而不是函数），JIT 能把方法查找收敛成一次表读。
+include!(concat!(env!("OUT_DIR"), "/array_prelude.rs"));
 
 /// 生成注入到 Lua 的 `_sun` 登记代码（按 Lua 侧 source 索引，值是 `path` + `transformLine`）。
 ///
@@ -428,7 +112,8 @@ end
 /// 语句之间显式写 `;`：单行时靠换行分辨语句的机会没了，
 /// 而 Lua 的 `a = b\n(f)()`、`return\nx` 这类歧义正是拿换行当分隔符的。
 fn position_helper(path: &str, rows: &[[u32; 8]], delta: u32) -> String {
-    let mut s = String::new();
+    // 固定部分 ~700 字节，每段 8 个数字最多 6 位 + 分隔符；估个容量，省掉中途扩容。
+    let mut s = String::with_capacity(768 + rows.len() * 32);
     // 表按需新建：同一个 Lua 状态里多个编译产物共用一个 `_sun`。
     //
     // `end do` 之间**不能写分号**：`do ;` 里的裸 `;` 是 Lua 5.2 才允许的空语句，
@@ -436,7 +121,8 @@ fn position_helper(path: &str, rows: &[[u32; 8]], delta: u32) -> String {
     s.push_str("if _G._sun==nil then _G._sun={} end do local function transformLine(line) local segs={");
     for r in rows {
         // 一行 8 个数：Lua 起止行列、Sun 起止行列……翻行只用到行，列留着给调试
-        s.push_str(&format!(
+        let _ = write!(
+            s,
             "{{{},{},{},{},{},{},{},{}}},",
             r[0] + delta,
             r[1],
@@ -446,7 +132,7 @@ fn position_helper(path: &str, rows: &[[u32; 8]], delta: u32) -> String {
             r[5],
             r[6],
             r[7]
-        ));
+        );
     }
     // 只有行号可用（`xpcall` / `debug.getinfo` 都不给列），所以只按行区间
     // `[起行, 止行]` 判断是否命中。同一行上往往压着好几段，取「Lua 行数最少
@@ -461,11 +147,12 @@ fn position_helper(path: &str, rows: &[[u32; 8]], delta: u32) -> String {
     // debug 库被裁掉时静默跳过：这条路只给回溯用，不该让装载失败。
     // 走 `_G.debug`：用户可能声明了同名的局部 `debug`，裸写会拿到那个。
     s.push_str("local info=_G.debug and _G.debug.getinfo and _G.debug.getinfo(1,\"S\");local file=info and info.source;");
-    s.push_str(&format!(
+    let _ = write!(
         // 键是 source 原文（`@a.lua` / `=(command line)` / `[string "..."]` 都照抄）
+        s,
         "if file~=nil then _G._sun[file]={{path={},transformLine=transformLine}} end end\n",
         lua_str(path)
-    ));
+    );
     s
 }
 
