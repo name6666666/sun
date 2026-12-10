@@ -28,9 +28,24 @@
 //! 数组字面量 `[...]` 是 **0 基**表，元表指向全局 `Array`，长度记在 `__sun_len`
 //! 上（Lua 的 `#` 只看数组部分，对 0 基表不可靠）：`[a, b]` 降级成
 //! `_G.setmetatable({[0] = a, [1] = b, __sun_len = 2}, _G.Array)`。源码里出现过
-//! 数组时，[`emit`] 会在文件开头注入 `Array` 类（`push` / `len` / `__newindex`），
-//! `_G.Array` 已经有值就整段跳过，不覆盖使用者自己的实现。注入代码见
-//! `ir/emit.rs` 的 `array_helper`。
+//! 数组时，[`emit`] 会在文件开头注入 `Array` 类，`_G.Array` 已经有值就整段跳过，
+//! 不覆盖使用者自己的实现。注入代码见 `ir/emit.rs` 的 `array_helper`。
+//!
+//! `Array` 的接口按 JS 数组设计（下标从 0 开始，越界返回 `nil` 而不是抛错）：
+//!
+//! * 长度：`len` / `isEmpty`；
+//! * 增删：`push`（可变参数）/ `pop` / `shift` / `unshift` / `insert(i, v)` /
+//!   `remove([i])` / `splice(start, deleteCount, …)` / `clear`；
+//! * 取片段：`slice(from, to)` / `concat(…)` / `append(…)`（就地） / `copy` /
+//!   `toTable`（转成 1 基普通表，方便交给 Lua 函数）；
+//! * 查找：`indexOf` / `lastIndexOf` / `includes` / `find` / `findIndex`；
+//! * 遍历与变换：`map` / `filter` / `reduce` / `forEach` / `some` / `every` /
+//!   `reverse` / `sort([cmp])` / `fill` / `iter`（`for i, v in a:iter()`）；
+//! * `first` / `last` / `join(sep)` / `__tostring`（`Array(3)`）/ `__len`。
+//!
+//! 回调统一收到 `(value, index, self)`，下标是 **0 基**；`slice` / `splice` /
+//! `insert` / `remove` 的负下标从末尾算（`-1` 是最后一个）。`shift` / `unshift` /
+//! `insert` / `remove` / `splice` 是 `O(n)` 搬移，长数组上频繁用要自己换 deque。
 //!
 //! 三种字符串字面量：`"…"` / `'…'`（认转义）、`*"…"` / `*'…'`（原始串，`*` 是独立
 //! 前缀 token，内容里的反斜杠原样保留）、`` `…` ``（模板串）。模板在词法上被 `$…$`

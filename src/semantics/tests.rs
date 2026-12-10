@@ -425,6 +425,100 @@ fn array_index_assignment_cannot_add() {
     }
 }
 
+/// 结构性方法：push / pop / shift / unshift / insert / remove / splice。
+#[test]
+fn array_mutation_methods() {
+    let src = r#"
+let a = [1, 2, 3];
+a:push(4, 5);
+print(a:join(","), a:len());
+print(a:pop(), a:pop(), a:len());
+a:unshift(0, -1);
+print(a:join(","));
+a:insert(2, 99);
+print(a:join(","));
+print(a:remove(2), a:join(","));
+let r = a:splice(1, 2, "x");
+print(a:join(","), r:join(","));
+print(a:shift(), a:join(","));
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(
+            out,
+            "1,2,3,4,5\t5\n5\t4\t3\n0,-1,1,2,3\n0,-1,99,1,2,3\n99\t0,-1,1,2,3\n0,x,2,3\t-1,1\n0\tx,2,3"
+        );
+    }
+}
+
+/// 查询与变换方法：map / filter / reduce / find / some / every / fill /
+/// slice / concat / indexOf / reverse / sort。
+#[test]
+fn array_query_and_transform_methods() {
+    let src = r#"
+let a = [1, 2, 3, 4, 5];
+print(a:map(function (v) { return v * 10; }):join(","));
+print(a:filter(function (v) { return v % 2 == 0; }):join(","));
+print(a:reduce(function (acc, v) { return acc + v; }, 0));
+print(a:reduce(function (acc, v) { return acc + v; }));
+print(a:find(function (v) { return v > 3; }), a:findIndex(function (v) { return v > 3; }));
+print(a:some(function (v) { return v > 4; }), a:every(function (v) { return v > 0; }));
+let b = a:copy();
+b:fill(0, 1, 3);
+print(b:join(","));
+print(a:slice(1, 3):join(","), a:slice(-2):join(","));
+print(a:concat([7, 8], 9):join(","));
+print(a:indexOf(3), a:lastIndexOf(5), a:includes(9));
+a:reverse();
+print(a:join(","));
+a:sort();
+print(a:join(","));
+a:sort(function (x, y) { return x > y; });
+print(a:join(","));
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(
+            out,
+            "10,20,30,40,50
+2,4
+15
+15
+4\t3
+true\ttrue
+1,0,0,4,5
+2,3\t4,5
+1,2,3,4,5,7,8,9
+2\t4\tfalse
+5,4,3,2,1
+1,2,3,4,5
+5,4,3,2,1"
+        );
+    }
+}
+
+/// 迭代、与 Lua 表互转、清空、`tostring`，以及空数组上的所有边界行为。
+#[test]
+fn array_iteration_and_empty_edges() {
+    let src = r#"
+let a = [10, 20];
+let acc = [];
+for i, v in a:iter() { acc:push(i .. ":" .. v); }
+print(acc:join(" "));
+let t = a:toTable();
+print(t[1], t[2]);
+print(tostring(a));
+a:clear();
+print(a:len(), a:isEmpty());
+let e = [];
+print(e:pop(), e:shift(), e:remove(), e:first(), e:last(), e:join("-"), e:isEmpty());
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(
+            out,
+            "0:10 1:20\n10\t20\nArray(2)\n0\ttrue\nnil\tnil\tnil\tnil\tnil\t\ttrue"
+        );
+    }
+}
+
 /// 生成代码一律用 `_G.` 取 `Array` / `setmetatable`，用户的同名局部变量遮不住。
 #[test]
 fn array_ignores_shadowing_locals() {
