@@ -25,13 +25,13 @@
 //! `enum` 也是一张普通表，只不过同时带正反两向：`{A = 0, [0] = "A"}`，
 //! 隐式的值在编译期数好（详见 [`lower`]）。
 //!
-//! 数组字面量 `[...]` 是 **0 基**表，元表指向全局 `Array`，长度记在 `__sun_len`
+//! 数组字面量 `[...]` 是 **0 基**表，元表指向全局 `_SunArray`，长度记在 `__sun_len`
 //! 上（Lua 的 `#` 只看数组部分，对 0 基表不可靠）：`[a, b]` 降级成
-//! `_G.setmetatable({[0] = a, [1] = b, __sun_len = 2}, _G.Array)`。源码里出现过
-//! 数组时，[`emit`] 会在文件开头注入 `Array` 类，`_G.Array` 已经有值就整段跳过，
+//! `_G.setmetatable({[0] = a, [1] = b, __sun_len = 2}, _G._SunArray)`。源码里出现过
+//! 数组时，[`emit`] 会在文件开头注入 `_SunArray` 类，`_G._SunArray` 已经有值就整段跳过，
 //! 不覆盖使用者自己的实现。注入代码见 `ir/emit.rs` 的 `array_helper`。
 //!
-//! `Array` 的接口按 JS 数组设计（下标从 0 开始，越界返回 `nil` 而不是抛错）：
+//! `_SunArray` 的接口按 JS 数组设计（下标从 0 开始，越界返回 `nil` 而不是抛错）：
 //!
 //! * 长度：`len` / `isEmpty`；
 //! * 增删：`push`（可变参数）/ `pop` / `shift` / `unshift` / `insert(i, v)` /
@@ -41,7 +41,7 @@
 //! * 查找：`indexOf` / `lastIndexOf` / `includes` / `find` / `findIndex`；
 //! * 遍历与变换：`map` / `filter` / `reduce` / `forEach` / `some` / `every` /
 //!   `reverse` / `sort([cmp])` / `fill` / `iter`（`for i, v in a:iter()`）；
-//! * `first` / `last` / `join(sep)` / `__tostring`（`Array(3)`）/ `__len`。
+//! * `first` / `last` / `join(sep)` / `__tostring`（`_SunArray(3)`）/ `__len`。
 //!
 //! 回调统一收到 `(value, index, self)`，下标是 **0 基**；`slice` / `splice` /
 //! `insert` / `remove` 的负下标从末尾算（`-1` 是最后一个）。`shift` / `unshift` /
@@ -106,8 +106,8 @@ impl Options {
 /// `path` 是 Sun 源文件路径：编译期报错会带上它（`path:行:列: 消息`），
 /// 生成的 Lua 顶部还会往全局 `_G._sun` 里登记本文件（键是 `debug.getinfo` 的 source
 /// 原文，值是 `path` / `transformLine`），供运行时回溯使用。
-/// 传空串表示"没有文件"——不注入 `_sun` 映射和 `Array` 类、报错也不带路径
-///（测试/内存编译用；这时数组字面量引用的 `_G.Array` 要由调用方自己提供）。
+/// 传空串表示"没有文件"——不注入 `_sun` 映射和 `_SunArray` 类、报错也不带路径
+///（测试/内存编译用；这时数组字面量引用的 `_G._SunArray` 要由调用方自己提供）。
 pub fn emit(source: &str, path: &str) -> Result<ir::Output, Error> {
     emit_with(source, path, &Options::default())
 }
@@ -129,7 +129,7 @@ pub fn lower_with(source: &str, opts: &Options) -> Result<ir::Block, Error> {
 }
 
 /// 同 [`lower_with`]，顺带告诉调用方源码里有没有数组字面量
-///（`emit` 据此决定要不要注入全局 `Array` 类）。
+///（`emit` 据此决定要不要注入全局 `_SunArray` 类）。
 fn lower_with_array(source: &str, opts: &Options) -> Result<(ir::Block, bool), Error> {
     let sun = ast::parse(source)?;
     let prefix = internal_prefix(source);

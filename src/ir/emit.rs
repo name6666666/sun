@@ -47,7 +47,7 @@ impl Output {
         let rows = self.map.to_rows(&index);
 
         // 注入的内容插在最前面，后面所有行都会下移；先按 0 排一遍数出行数。
-        // `Array` 段在 `_sun` 段之前，用户代码的偏移要把两段都算上。
+        // `_SunArray` 段在 `_sun` 段之前，用户代码的偏移要把两段都算上。
         let array_prelude = if array { array_helper() } else { String::new() };
         let array_lines = array_prelude.matches('\n').count() as u32;
         let delta = array_lines + position_helper(path, &rows, 0).matches('\n').count() as u32;
@@ -60,7 +60,7 @@ impl Output {
     }
 }
 
-/// 数组字面量（`[...]`）用的全局 `Array` 类。
+/// 数组字面量（`[...]`）用的全局 `_SunArray` 类。
 ///
 /// 语义要点（和 `lower` 里数组字面量的生成对应）：
 ///
@@ -69,7 +69,7 @@ impl Output {
 /// * 只能通过 `push` / `insert` / `splice` 新增元素：`a[5] = v` 走 `__newindex`，
 ///   键是数字就报错；已存在的下标赋值是普通赋值，不触发 `__newindex`，所以能改；
 /// * 非数字键（`a.name = v`）允许，方便挂附属字段；
-/// * `_G.Array` 已经有值就整段跳过，不覆盖使用者自己的实现。
+/// * `_G._SunArray` 已经有值就整段跳过，不覆盖使用者自己的实现。
 ///
 /// 实现约定（性能相关，改动前先读）：
 ///
@@ -87,7 +87,7 @@ impl Output {
 /// * `__index` 指向类表本身（而不是函数），JIT 能把方法查找收敛成一次表读。
 fn array_helper() -> String {
     "\
-if _G.Array==nil then
+if _G._SunArray==nil then
     local A={}
     local rawset,type,error,select,setmt,tsort,tconcat,tostring=_G.rawset,_G.type,_G.error,_G.select,_G.setmetatable,_G.table.sort,_G.table.concat,_G.tostring
     A.__index=A
@@ -375,13 +375,13 @@ if _G.Array==nil then
     end
     function A:__newindex(key,value)
         if type(key)=='number' then
-            error('Array: cannot add an element by index; use push() instead',2)
+            error('_SunArray: cannot add an element by index; use push() instead',2)
         end
         rawset(self,key,value)
     end
-    function A:__tostring() return 'Array('..self.__sun_len..')' end
+    function A:__tostring() return '_SunArray('..self.__sun_len..')' end
     A.__len=A.len
-    _G.Array=A
+    _G._SunArray=A
 end
 "
     .to_string()

@@ -116,7 +116,7 @@ fn in_is_a_membership_test() {
     // （表构造当左操作数时 printer 会自动补括号：`{...}[1]` 在 Lua 里是语法错误）
     assert_eq!(
         lua("let r = 1 in [10, 20];"),
-        "local r = _G.setmetatable({[0] = 10, [1] = 20, __sun_len = 2}, _G.Array)[1] ~= nil\n"
+        "local r = _G.setmetatable({[0] = 10, [1] = 20, __sun_len = 2}, _G._SunArray)[1] ~= nil\n"
     );
 }
 
@@ -373,14 +373,14 @@ fn decorator_statement_maps_to_the_at_line() {
 
 #[test]
 fn literals_and_containers() {
-    // Sun 的 `[...]` 是数组字面量：0 基、挂 `_G.Array` 元表、带 `__sun_len`
+    // Sun 的 `[...]` 是数组字面量：0 基、挂 `_G._SunArray` 元表、带 `__sun_len`
     assert_eq!(
         lua("let a = [1, 2];"),
-        "local a = _G.setmetatable({[0] = 1, [1] = 2, __sun_len = 2}, _G.Array)\n"
+        "local a = _G.setmetatable({[0] = 1, [1] = 2, __sun_len = 2}, _G._SunArray)\n"
     );
     assert_eq!(
         lua("let a = [];"),
-        "local a = _G.setmetatable({__sun_len = 0}, _G.Array)\n"
+        "local a = _G.setmetatable({__sun_len = 0}, _G._SunArray)\n"
     );
     // `{}` 仍是普通记录表，没有元表
     assert_eq!(lua("let a = {};"), "local a = {}\n");
@@ -514,16 +514,16 @@ print(e:pop(), e:shift(), e:remove(), e:first(), e:last(), e:join("-"), e:isEmpt
     if let Some(out) = run(src) {
         assert_eq!(
             out,
-            "0:10 1:20\n10\t20\nArray(2)\n0\ttrue\nnil\tnil\tnil\tnil\tnil\t\ttrue"
+            "0:10 1:20\n10\t20\n_SunArray(2)\n0\ttrue\nnil\tnil\tnil\tnil\tnil\t\ttrue"
         );
     }
 }
 
-/// 生成代码一律用 `_G.` 取 `Array` / `setmetatable`，用户的同名局部变量遮不住。
+/// 生成代码一律用 `_G.` 取 `_SunArray` / `setmetatable`，用户的同名局部变量遮不住。
 #[test]
 fn array_ignores_shadowing_locals() {
     let src = r#"
-let Array = 0;
+let _SunArray = 0;
 let setmetatable = 0;
 let a = [1, 2];
 print(a:len());
@@ -533,13 +533,13 @@ print(a:len());
     }
 }
 
-/// `Array` 类只在源码真的写了 `[...]` 时注入；`_G.Array` 已存在就整段跳过。
+/// `_SunArray` 类只在源码真的写了 `[...]` 时注入；`_G._SunArray` 已存在就整段跳过。
 #[test]
 fn array_class_is_injected_only_when_used() {
     let with = emit("let a = [1];", "a.sun").unwrap().code;
-    assert!(with.starts_with("if _G.Array==nil then"), "{with}");
+    assert!(with.starts_with("if _G._SunArray==nil then"), "{with}");
     let without = emit("let x = 1;", "a.sun").unwrap().code;
-    assert!(!without.contains("_G.Array"), "{without}");
+    assert!(!without.contains("_G._SunArray"), "{without}");
 }
 
 #[test]

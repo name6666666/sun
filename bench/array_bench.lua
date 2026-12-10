@@ -12,6 +12,9 @@ local base = arg and arg[1]
 if not base then error('usage: luajit bench/array_bench.lua <base.lua> [nojit]') end
 dofile(base)
 
+local Array = _G._SunArray
+assert(Array, '_SunArray not injected')
+
 
 local nojit = arg and arg[2] == 'nojit'
 if nojit then jit.off() end

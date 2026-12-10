@@ -5,7 +5,7 @@
 //! * **类型标注一律丢掉**（`let x: T`、`-> T`、`a: T`）——Lua 没有类型。
 //! * **语法糖就地展开**：`!` → `not`、`oneofnonnegativeintborderof` → `#`、
 //!   `**` → `^`、`//` → `//`、`&&` → `and`、`+=` → `x = x + ...`、
-//!   `[...]` → 0 基 + `_G.Array` 元表、模板字符串 → 一串 `..`
+//!   `[...]` → 0 基 + `_G._SunArray` 元表、模板字符串 → 一串 `..`
 //!   （插值过 `_G.tostring`，见 [`Lowerer::template`]）。
 //! * **装饰器变成重绑定**：`@a @b function f` → `local function f ... end`
 //!   外加逆序的 `f = b(f)`、`f = a(f)`（离函数最近的先套，同 Python）。
@@ -155,7 +155,7 @@ pub struct Lowerer {
     /// `class` 用的计数器：每个类各拿一个号，派生类引父类的临时局部
     /// （`{prefix}super1`、`{prefix}parent1`）不会互相覆盖
     class_counter: usize,
-    /// 源码里出现过数组字面量（`[...]`）——只有这时才需要注入全局 `Array` 类
+    /// 源码里出现过数组字面量（`[...]`）——只有这时才需要注入全局 `_SunArray` 类
     uses_array: bool,
     /// 内部标识符前缀（`__sun_internal_` 之类）。
     ///
@@ -182,7 +182,7 @@ impl Lowerer {
         }
     }
 
-    /// 本次降级有没有用到数组字面量（`emit` 据此决定注入 `Array`）。
+    /// 本次降级有没有用到数组字面量（`emit` 据此决定注入 `_SunArray`）。
     pub fn uses_array(&self) -> bool {
         self.uses_array
     }
@@ -1676,9 +1676,9 @@ impl Lowerer {
 
             // Sun 的 `[1, 2]` 就是 Lua 的位置字段表
             ast::Expr::Array(items) => {
-                // 数组字面量从 0 开始计数，并挂上全局 `Array` 元表：
-                //   `[a, b]` → `_G.setmetatable({[0] = a, [1] = b, __sun_len = 2}, _G.Array)`
-                // `__sun_len` 是 Array 的 `len()` / `push()` 用的长度（Lua 的 `#`
+                // 数组字面量从 0 开始计数，并挂上全局 `_SunArray` 元表：
+                //   `[a, b]` → `_G.setmetatable({[0] = a, [1] = b, __sun_len = 2}, _G._SunArray)`
+                // `__sun_len` 是 _SunArray 的 `len()` / `push()` 用的长度（Lua 的 `#`
                 // 对 0 基表不可靠）。`_G.` 前缀防止用户声明同名局部变量遮蔽。
                 self.uses_array = true;
                 let mut fields = Vec::with_capacity(items.len() + 1);
@@ -1703,7 +1703,7 @@ impl Lowerer {
                 let table = ir::Expr::table(fields, span);
                 ir::Expr::call(
                     global("setmetatable", span),
-                    ir::Args::list(vec![table, global("Array", span)]),
+                    ir::Args::list(vec![table, global("_SunArray", span)]),
                     span,
                 )
             }
