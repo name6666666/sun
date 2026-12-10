@@ -120,29 +120,63 @@ fn walk_block(block: &BlockNode, scope: (usize, usize), index: &mut Index) {
 fn walk_top(top: &ast::TopNode, scope: (usize, usize), index: &mut Index) {
     match &top.node {
         Top::Function {
-            name, args, body, ..
+            decorators,
+            name,
+            args,
+            ret,
+            body,
         } => {
             index
                 .decls
                 .push(Decl::new(&name.node, DeclKind::Function, name.span, scope));
+            for d in decorators {
+                walk_expr(d, index);
+            }
             walk_args(args, body.span, index);
+            if let Some(ret) = ret {
+                walk_expr(ret, index);
+            }
             walk_block(body, body.span, index);
         }
-        Top::Let { vars, .. } => {
-            for (attr, name, _) in vars {
-                let kind = if attr.is_some() {
-                    DeclKind::Constant
-                } else {
-                    DeclKind::Variable
+        Top::Let { vars, values } => {
+            for (i, (attr, name, r#type)) in vars.iter().enumerate() {
+                // `let f = function() { … }` 绑的就是一个函数：按函数染，补全图标也才对
+                let is_fn = values
+                    .as_ref()
+                    .and_then(|vs| vs.get(i))
+                    .is_some_and(is_function);
+                let kind = match (is_fn, attr.is_some()) {
+                    (true, _) => DeclKind::Function,
+                    (false, true) => DeclKind::Constant,
+                    (false, false) => DeclKind::Variable,
                 };
                 index.decls.push(Decl::new(&name.node, kind, name.span, scope));
+                if let Some(t) = r#type {
+                    walk_expr(t, index);
+                }
+            }
+            if let Some(vs) = values {
+                for v in vs {
+                    walk_expr(v, index);
+                }
             }
         }
-        Top::Class { name, members, .. } => {
+        Top::Class {
+            decorators,
+            name,
+            extends,
+            members,
+        } => {
             let span = top.span;
             index
                 .decls
                 .push(Decl::new(&name.node, DeclKind::Class, name.span, scope));
+            for d in decorators {
+                walk_expr(d, index);
+            }
+            if let Some(parent) = extends {
+                walk_expr(parent, index);
+            }
             for member in members {
                 walk_member(member, &name.node, span, index);
             }
@@ -158,23 +192,59 @@ fn walk_top(top: &ast::TopNode, scope: (usize, usize), index: &mut Index) {
                 index.members.push(decl);
             }
         }
-        Top::For { var, body, .. } => {
+        Top::For {
+            var,
+            start,
+            end,
+            step,
+            body,
+            ..
+        } => {
             index
                 .decls
                 .push(Decl::new(&var.node, DeclKind::Variable, var.span, body.span));
+            walk_expr(start, index);
+            walk_expr(end, index);
+            if let Some(s) = step {
+                walk_expr(s, index);
+            }
             walk_block(body, body.span, index);
         }
-        Top::ForIn { vars, body, .. } => {
+        Top::ForIn {
+            vars,
+            values,
+            body,
+            ..
+        } => {
             for (var, _) in vars {
                 index
                     .decls
                     .push(Decl::new(&var.node, DeclKind::Variable, var.span, body.span));
             }
+            for v in values {
+                walk_expr(v, index);
+            }
             walk_block(body, body.span, index);
         }
-        Top::While { label, body, .. }
-        | Top::RepeatUntil { label, body, .. }
-        | Top::Block { label, body } => {
+        Top::While {
+            label,
+            cond,
+            body,
+        }
+        | Top::RepeatUntil {
+            label,
+            body,
+            cond,
+        } => {
+            if let Some(label) = label {
+                index
+                    .decls
+                    .push(Decl::new(&label.node, DeclKind::Label, label.span, body.span));
+            }
+            walk_expr(cond, index);
+            walk_block(body, body.span, index);
+        }
+        Top::Block { label, body } => {
             if let Some(label) = label {
                 index
                     .decls
@@ -183,7 +253,8 @@ fn walk_top(top: &ast::TopNode, scope: (usize, usize), index: &mut Index) {
             walk_block(body, body.span, index);
         }
         Top::If { chain, r#else } => {
-            for (_, body) in chain {
+            for (cond, body) in chain {
+                walk_expr(cond, index);
                 walk_block(body, body.span, index);
             }
             if let Some(body) = r#else {
@@ -193,10 +264,13 @@ fn walk_top(top: &ast::TopNode, scope: (usize, usize), index: &mut Index) {
         Top::Try {
             try_body,
             catch,
+            by,
             catch_body,
-            ..
         } => {
             walk_block(try_body, try_body.span, index);
+            if let Some(by) = by {
+                walk_expr(by, index);
+            }
             index.decls.push(Decl::new(
                 &catch.node,
                 DeclKind::Variable,
@@ -236,28 +310,147 @@ fn walk_top(top: &ast::TopNode, scope: (usize, usize), index: &mut Index) {
                 }
             }
         }
-        // 这些语句不引入名字：表达式求值、赋值、跳转、throw、return
-        Top::Assign { .. } | Top::Return { .. } | Top::Break(_) | Top::Continue(_) => {}
-        Top::Call { .. } | Top::MethodCall { .. } | Top::Throw { .. } => {}
+        // 这些语句不引入名字，但表达式里可能藏着匿名函数（`love.load = function(){}`）
+        Top::Assign { targets, values, .. } => {
+            for t in targets {
+                if let ast::AssignTarget::Index { target, index: i } = &t.node {
+                    walk_expr(target, index);
+                    walk_expr(i, index);
+                }
+            }
+            for v in values {
+                walk_expr(v, index);
+            }
+        }
+        Top::Return { values } => {
+            for v in values {
+                walk_expr(v, index);
+            }
+        }
+        Top::Call { target, args } => {
+            walk_expr(target, index);
+            for a in args {
+                walk_expr(a, index);
+            }
+        }
+        Top::MethodCall { target, args, .. } => {
+            walk_expr(target, index);
+            for a in args {
+                walk_expr(a, index);
+            }
+        }
+        Top::Throw { value, offset } => {
+            walk_expr(value, index);
+            if let Some(o) = offset {
+                walk_expr(o, index);
+            }
+        }
+        Top::Break(_) | Top::Continue(_) => {}
     }
+}
+
+/// 遍历一个表达式，把藏在里面的声明收进索引：匿名函数的形参、嵌套函数体。
+///
+/// 不做类型推导，只需要「哪儿还能出现新名字」——只有函数表达式会引入名字。
+fn walk_expr(e: &ast::ExprNode, index: &mut Index) {
+    match &e.node {
+        ast::Expr::Function { args, ret, body } => {
+            walk_args(args, body.span, index);
+            if let Some(ret) = ret {
+                walk_expr(ret, index);
+            }
+            walk_block(body, body.span, index);
+        }
+        ast::Expr::Table(fields) => {
+            for (k, v) in fields {
+                walk_expr(k, index);
+                walk_expr(v, index);
+            }
+        }
+        ast::Expr::Array(items) => {
+            for item in items {
+                walk_expr(item, index);
+            }
+        }
+        ast::Expr::BNot(a)
+        | ast::Expr::Not(a)
+        | ast::Expr::Len(a)
+        | ast::Expr::RawLen(a)
+        | ast::Expr::Neg(a) => walk_expr(a, index),
+        ast::Expr::TwoUnitOp { lhs, rhs, .. } => {
+            walk_expr(lhs, index);
+            walk_expr(rhs, index);
+        }
+        ast::Expr::Index {
+            target,
+            index: i,
+        } => {
+            walk_expr(target, index);
+            walk_expr(i, index);
+        }
+        ast::Expr::Call { target, args } => {
+            walk_expr(target, index);
+            for a in args {
+                walk_expr(a, index);
+            }
+        }
+        ast::Expr::MethodCall { target, args, .. } => {
+            walk_expr(target, index);
+            for a in args {
+                walk_expr(a, index);
+            }
+        }
+        ast::Expr::IfExpr {
+            cond,
+            then,
+            otherwise,
+        } => {
+            walk_expr(cond, index);
+            walk_expr(then, index);
+            walk_expr(otherwise, index);
+        }
+        ast::Expr::Tmpl { former, .. } => {
+            for (_, x) in former {
+                walk_expr(x, index);
+            }
+        }
+        ast::Expr::Number(_)
+        | ast::Expr::String(_)
+        | ast::Expr::Boolean(_)
+        | ast::Expr::Nil
+        | ast::Expr::Var(_)
+        | ast::Expr::Vararg
+        | ast::Expr::Err(_) => {}
+    }
+}
+
+fn is_function(e: &ast::ExprNode) -> bool {
+    matches!(e.node, ast::Expr::Function { .. })
 }
 
 fn walk_member(member: &ast::MemberNode, class: &str, class_span: (usize, usize), index: &mut Index) {
     match &member.node {
         Member::Method {
+            decorators,
             is_static,
             name,
             args,
+            ret,
             body,
-            ..
         } => {
             let mut decl = Decl::new(&name.node, DeclKind::Method, name.span, class_span);
             decl.owner = Some(class.to_string());
             index.members.push(decl);
 
+            for d in decorators {
+                walk_expr(d, index);
+            }
             walk_args(args, body.span, index);
+            if let Some(ret) = ret {
+                walk_expr(ret, index);
+            }
             // 方法体里能直接写 `self`（Lua 的隐式首参），静态方法除外
-            if !is_static {
+            if !*is_static {
                 let mut imp = Decl::new("self", DeclKind::Parameter, name.span, body.span);
                 imp.owner = Some(class.to_string());
                 imp.implicit = true;
@@ -265,10 +458,21 @@ fn walk_member(member: &ast::MemberNode, class: &str, class_span: (usize, usize)
             }
             walk_block(body, body.span, index);
         }
-        Member::Attr { var, .. } => {
+        Member::Attr {
+            var,
+            r#type,
+            value,
+            ..
+        } => {
             let mut decl = Decl::new(&var.node, DeclKind::Property, var.span, class_span);
             decl.owner = Some(class.to_string());
             index.members.push(decl);
+            if let Some(t) = r#type {
+                walk_expr(t, index);
+            }
+            if let Some(v) = value {
+                walk_expr(v, index);
+            }
         }
     }
 }
@@ -285,11 +489,15 @@ fn walk_args(args: &[ast::ArgNode], body_span: (usize, usize), index: &mut Index
 
 impl Index {
     /// 声明本身（按标识符区间精确匹配）。染色时要区分「定义处」和「使用处」。
+    ///
+    /// 跳过 `implicit` 的声明：方法体里的 `self` 没有对应的源码 token，它的
+    /// `name_span` 借用的是方法名（跳转 `self` 要落到方法名上）。不跳过的话，
+    /// 方法名会先撞上这条隐式声明，被染成形参。
     pub fn by_span(&self, span: (usize, usize)) -> Option<&Decl> {
-        self.decls
+        self.members
             .iter()
-            .chain(self.members.iter())
-            .find(|d| d.name_span == span)
+            .chain(self.decls.iter())
+            .find(|d| !d.implicit && d.name_span == span)
     }
 
     /// 裸名字解析：作用域包含 `at`、且名字相同的声明里取最内层的。
@@ -512,11 +720,20 @@ fn outline_top(top: &ast::TopNode, out: &mut Vec<Symbol>) {
                 })
                 .collect(),
         }),
-        Top::Let { vars, .. } => {
-            for (_, name, _) in vars {
+        Top::Let { vars, values } => {
+            for (i, (_, name, _)) in vars.iter().enumerate() {
+                // 和大纲/染色保持一致：绑到函数字面量上的名字就是函数
+                let is_fn = values
+                    .as_ref()
+                    .and_then(|vs| vs.get(i))
+                    .is_some_and(is_function);
                 out.push(Symbol {
                     name: name.node.clone(),
-                    kind: DeclKind::Variable,
+                    kind: if is_fn {
+                        DeclKind::Function
+                    } else {
+                        DeclKind::Variable
+                    },
                     span: top.span,
                     selection: name.span,
                     children: Vec::new(),

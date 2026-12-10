@@ -194,7 +194,7 @@ fn raw_len_lowers_to_rawlen() {
         .code,
         "local n = _G.rawlen(\"ab\")\n"
     );
-    // 真编译（有 path）时也只多 `_sun` 那一段，没有 `_SunRawLen`
+    // 真编译（有 path）时多的是 `_SunArray` + `_sun` 两段，没有 `_SunRawLen`
     let used = emit("let n = raw oneofnonnegativeintborderorstrlenof \"ab\";", "test.sun")
         .unwrap()
         .code;
@@ -663,13 +663,67 @@ print(a:len());
     }
 }
 
-/// `_SunArray` 类只在源码真的写了 `[...]` 时注入；`_G._SunArray` 已存在就整段跳过。
+/// `_SunArray` **无条件注入**：不写数组字面量的文件也带这段。
+///
+/// 数组会跨文件流动（别的模块建、这个模块用），少注入一次就可能拿到没有元方法的裸表；
+/// `_G._SunArray` 已存在就整段跳过，重复注入不互相覆盖。
 #[test]
-fn array_class_is_injected_only_when_used() {
-    let with = emit("let a = [1];", "a.sun").unwrap().code;
-    assert!(with.starts_with("if _G._SunArray==nil then"), "{with}");
-    let without = emit("let x = 1;", "a.sun").unwrap().code;
-    assert!(!without.contains("_G._SunArray"), "{without}");
+fn array_class_is_always_injected() {
+    for src in ["let a = [1];", "let x = 1;"] {
+        let code = emit(src, "a.sun").unwrap().code;
+        assert!(code.starts_with("if _G._SunArray==nil then"), "{code}");
+    }
+    // 内存里编译（不给 path）仍然什么都不注入：那份输出是给人看代码的
+    let bare = emit("let x = 1;", "").unwrap().code;
+    assert!(!bare.contains("_SunArray") && !bare.contains("_sun"), "{bare}");
+}
+
+/// 注入内容**全部压在第 1 行**：用户代码从第 2 行开始。
+///
+/// LÖVE / LuaJIT 按行号记账，注入占几行就把用户代码顶下去几行；压成一行后，
+/// 注入量（`_SunArray` 有几百行）再大也不影响用户代码的行号。
+#[test]
+fn injection_fits_on_the_first_line() {
+    let out = emit("let a = [1, 2];\nprint(a:len());\n", "game/main.sun").unwrap();
+    let first = out.code.lines().next().expect("至少有注入行");
+
+    assert!(first.contains("if _G._SunArray==nil then"), "{}", first);
+    assert!(first.contains("if _G._sun==nil then"), "{}", first);
+    // 注入段是给机器看的：不带注释、不带换行
+    assert!(!first.contains("--"), "{}", first);
+    // 第 2 行就是第一句用户代码，整个文件只有 3 行
+    assert!(out.code.starts_with(&format!("{first}\nlocal a")), "{}", out.code);
+    assert_eq!(out.code.lines().count(), 3, "{}", out.code);
+
+    // 映射表跟着下移：查到的是 Sun 里的位置，不是 Lua 行号
+    let (line, col) = lua_pos(&out.code, "print(a:len())");
+    assert_eq!(line, 3);
+    assert!(out.map.lookup(line, col).is_some(), "第 3 行该有映射");
+}
+
+/// 压成一行的注入段能过 LuaJIT（LÖVE 用的那套 5.1 语义）。
+///
+/// 这行有好几千字符，全靠空格分隔语句：一旦拼错（比如漏了空格、或误加 `;`），
+/// 装载时就会报 syntax error——那正是「过不了 love 运行时」的样子。
+#[test]
+fn one_line_prelude_loads_under_luajit() {
+    let out = emit(
+        "let a = [1, 2];\nprint(a:len(), a:join(\",\"));\n",
+        "game/main.sun",
+    )
+    .unwrap();
+    if let Some(r) = luajit(&out.code) {
+        assert!(
+            r.status.success(),
+            "--- stderr ---\n{}\n--- code ---\n{}",
+            String::from_utf8_lossy(&r.stderr),
+            out.code
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&r.stdout).replace("\r\n", "\n").trim(),
+            "2\t1,2"
+        );
+    }
 }
 
 #[test]
@@ -1234,8 +1288,8 @@ fn node(js: &str) -> Option<std::process::Output> {
 
 /// 生成 + 执行，返回标准输出；没装 luajit 时返回 None。
 ///
-/// 传非空 path：真实编译会注入 `_sun` 映射和（用到数组时的）全局 `Array`，
-/// 数组字面量的元表才有东西可挂。
+/// 传非空 path：真实编译会在第 1 行注入 `_sun` 映射和全局 `_SunArray` 类，
+/// 数组字面量才有元表可挂。
 fn run(src: &str) -> Option<String> {
     let out = emit(src, "test.sun").unwrap();
     match luajit(&out.code) {

@@ -343,6 +343,30 @@ fn token_types(tokens: &SemanticTokens) -> Vec<u32> {
     tokens.data.iter().map(|t| t.token_type).collect()
 }
 
+/// 把 delta 编码还原成 `(行, 列, 长度, 类型)`，方便按位置断言。
+fn decoded(tokens: &SemanticTokens) -> Vec<(u32, u32, u32, u32)> {
+    let mut out = Vec::with_capacity(tokens.data.len());
+    let (mut line, mut ch) = (0u32, 0u32);
+    for t in &tokens.data {
+        if t.delta_line == 0 {
+            ch += t.delta_start;
+        } else {
+            line += t.delta_line;
+            ch = t.delta_start;
+        }
+        out.push((line, ch, t.length, t.token_type));
+    }
+    out
+}
+
+/// `(行, 列)` 处的那个 token 是什么类型。
+fn type_at(text: &str, line: u32, ch: u32) -> Option<u32> {
+    let toks = decoded(&features::semantic_tokens(&analyzed(text), text));
+    toks.iter()
+        .find(|(l, c, _, _)| *l == line && *c == ch)
+        .map(|(_, _, _, ty)| *ty)
+}
+
 #[test]
 fn semantic_tokens_classify_identifiers() {
     let text = "class Star {\n    hp = 1;\n}\nlet s = Star();\n-- hi\n";
@@ -353,6 +377,47 @@ fn semantic_tokens_classify_identifiers() {
     assert!(types.contains(&1), "类：{types:?}");
     assert!(types.contains(&8), "属性：{types:?}");
     assert!(types.contains(&12), "注释：{types:?}");
+}
+
+/// 函数要各自有「函数 / 方法 / 形参」的颜色，而不是混成一片变量色。
+#[test]
+fn semantic_tokens_color_functions() {
+    let text = "class Star {\n    hit(x) { return x; }\n}\n\
+                function free(a) { return a; }\n\
+                let h = function(b) { return b; };\n";
+    // 方法声明（`self` 的隐式声明借的是方法名的 span，不能让它抢了这条染色）
+    assert_eq!(type_at(text, 1, 4), Some(5), "方法声明");
+    // 顶层函数声明 / 调用
+    assert_eq!(type_at(text, 3, 9), Some(4), "函数声明");
+    // 具名形参、匿名函数形参
+    assert_eq!(type_at(text, 1, 8), Some(7), "方法形参");
+    assert_eq!(type_at(text, 3, 14), Some(7), "函数形参");
+    assert_eq!(type_at(text, 4, 17), Some(7), "匿名函数形参");
+    // 绑到函数字面量的变量按函数染
+    assert_eq!(type_at(text, 4, 4), Some(4), "函数值变量");
+    // 认不出来的调用也按函数染（`print` / 外部模块里的函数都落这一档）
+    assert_eq!(type_at("print(1);\n", 0, 0), Some(4), "未解析的调用");
+}
+
+/// 模板插值的 `$` 自己成 token，染得比文本段更显眼。
+#[test]
+fn template_interpolation_dollars_are_colored() {
+    let text = "let s = `a$b$c`;\n";
+    // l e t ␣ s ␣ = ␣ ` a $ → `$` 在第 10、12 列，长度 1
+    assert_eq!(type_at(text, 0, 10), Some(9), "开定界符");
+    assert_eq!(type_at(text, 0, 12), Some(9), "收定界符");
+
+    let toks = decoded(&features::semantic_tokens(&analyzed(text), text));
+    let dollars: Vec<_> = toks.iter().filter(|(_, _, len, ty)| *len == 1 && *ty == 9).collect();
+    assert_eq!(dollars.len(), 2, "{toks:?}");
+    // 文本段不该把 `$` 包进去（否则 `$` 又变回字符串色）
+    for (line, ch, len, ty) in toks {
+        if ty == 10 {
+            let start = ch as usize;
+            let seg = &text[start..start + len as usize];
+            assert!(!seg.contains('$'), "文本段里混进了 `$`：{seg:?} line={line}");
+        }
+    }
 }
 
 #[test]
@@ -506,3 +571,4 @@ async fn service_publishes_diagnostics_on_open() {
     assert_eq!(params["diagnostics"][0]["severity"], 1, "{params}");
     assert_eq!(params["diagnostics"][0]["source"], "sun", "{params}");
 }
+

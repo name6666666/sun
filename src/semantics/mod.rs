@@ -145,18 +145,19 @@ impl Options {
 /// 一步到位：Sun 源码 → Lua 源码 + 映射表（默认选项）。
 ///
 /// `path` 是 Sun 源文件路径：编译期报错会带上它（`path:行:列: 消息`），
-/// 生成的 Lua 顶部还会往全局 `_G._sun` 里登记本文件（键是 `debug.getinfo` 的 source
-/// 原文，值是 `path` / `transformLine`），供运行时回溯使用。
-/// 传空串表示"没有文件"——不注入 `_sun` 映射和 `_SunArray` 类、
-/// 报错也不带路径（测试/内存编译用；这时生成代码里引用的这两个全局要由调用方自己提供）。
+/// 生成的 Lua 最前面还会注入 `_G._SunArray` 类，并往全局 `_G._sun` 里登记本文件
+/// （键是 `debug.getinfo` 的 source 原文，值是 `path` / `transformLine`），供运行时回溯。
+/// 两段注入都压在第 1 行，用户代码从第 2 行开始。
+/// 传空串表示"没有文件"——不注入这两段、报错也不带路径（测试/内存编译用；
+/// 这时生成代码里引用的全局要由调用方自己提供）。
 pub fn emit(source: &str, path: &str) -> Result<ir::Output, Error> {
     emit_with(source, path, &Options::default())
 }
 
 /// 同 [`emit`]，但可以指定 [`Options`]。
 pub fn emit_with(source: &str, path: &str, opts: &Options) -> Result<ir::Output, Error> {
-    let (block, needs) = lower_with_needs(source, opts).map_err(|e| e.with_path(path))?;
-    Ok(block.to_lua().inject_position_map(source, path, needs))
+    let block = lower_with(source, opts).map_err(|e| e.with_path(path))?;
+    Ok(block.to_lua().inject_position_map(source, path))
 }
 
 /// 只降级、不生成代码（想自己检查 IR 或再遍历一遍时用）。
@@ -166,34 +167,13 @@ pub fn lower(source: &str) -> Result<ir::Block, Error> {
 
 /// 同 [`lower`]，但可以指定 [`Options`]。
 pub fn lower_with(source: &str, opts: &Options) -> Result<ir::Block, Error> {
-    lower_with_needs(source, opts).map(|(block, _)| block)
-}
-
-/// 生成代码需要哪些运行时支持：[`emit`] 据此决定在文件开头注入哪几段。
-///
-/// 只有真的用到时才注入——`_SunArray` 已经有 300 行，能不带就不带。
-/// 原始取长度（`rawlen`）不在这里：它在降级时按 [`Options::rawlen`] 直接选
-/// `_G.rawlen` 还是 `#`，不涉及任何运行时支持段。
-#[derive(Clone, Copy, Default, Debug)]
-pub struct Needs {
-    /// 源码里有数组字面量 `[...]` → 注入全局 `_SunArray` 类。
-    pub array: bool,
-}
-
-/// 同 [`lower_with`]，顺带把 [`Needs`] 交给调用方。
-fn lower_with_needs(source: &str, opts: &Options) -> Result<(ir::Block, Needs), Error> {
     let sun = ast::parse(source)?;
     let prefix = internal_prefix(source);
     let mut lowerer = Lowerer::new(opts, prefix.clone());
     let mut block = lowerer.lower(&sun)?;
     // 用户可能拿 Lua 关键字当标识符（`let end = 1`），这里统一改名
     ir::rename_lua_keywords(&mut block, &prefix);
-    Ok((
-        block,
-        Needs {
-            array: lowerer.uses_array(),
-        },
-    ))
+    Ok(block)
 }
 
 /// 生成代码里内部标识符用的前缀（逃逸标志、`pcall` 的两个返回值、import 临时名……）。

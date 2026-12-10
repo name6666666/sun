@@ -59,10 +59,21 @@ fn type_of(kind: DeclKind) -> u32 {
     }
 }
 
+const T_FUNCTION: u32 = 4;
+const T_METHOD: u32 = 5;
+const T_VARIABLE: u32 = 6;
+const T_PROPERTY: u32 = 8;
 const T_KEYWORD: u32 = 9;
 const T_STRING: u32 = 10;
 const T_NUMBER: u32 = 11;
 const T_COMMENT: u32 = 12;
+
+/// 模板插值的 `$` 用哪个类型：借关键字的颜色。
+///
+/// LSP 没有「定界符」这一档。`OPERATOR` 看着更贴切，但不少主题（包括 VS Code 的
+/// 浅色主题）没给它单独配色，会退回默认前景色——等于白染；关键字是任何主题都会配
+/// 的类型，而 `$` 本来就是语法标记，借它的颜色最稳、也最显眼。
+const T_INTERP: u32 = T_KEYWORD;
 
 /// 生成一份文档的全部 token（已经做过 delta 编码）。
 pub fn build(src: &str, toks: &[Token], index: &Index, lines: &LineIndex) -> Vec<SemanticToken> {
@@ -73,6 +84,7 @@ pub fn build(src: &str, toks: &[Token], index: &Index, lines: &LineIndex) -> Vec
             Kind::Punct => continue,
             Kind::Keyword => T_KEYWORD,
             Kind::Str | Kind::Tmpl => T_STRING,
+            Kind::Interp => T_INTERP,
             Kind::Number => T_NUMBER,
             Kind::Comment => T_COMMENT,
             Kind::Ident => classify(src, toks, index, i),
@@ -110,7 +122,7 @@ pub fn build(src: &str, toks: &[Token], index: &Index, lines: &LineIndex) -> Vec
     data
 }
 
-/// 标识符是「什么」。顺序很重要：定义处 > 成员位置 > 作用域解析 > 兜底变量。
+/// 标识符是「什么」。顺序很重要：定义处 > 成员位置 > 作用域解析 > 兜底。
 fn classify(src: &str, toks: &[Token], index: &Index, i: usize) -> u32 {
     let t = &toks[i];
     let name = t.text(src);
@@ -121,16 +133,22 @@ fn classify(src: &str, toks: &[Token], index: &Index, i: usize) -> u32 {
     if after_dot(toks, src, i) {
         return match index.resolve_member(name, t.span.0) {
             Some(decl) => type_of(decl.kind),
-            // 没有对应声明（外部 Lua 对象）就按「属性 / 方法」猜
-            None if followed_by_call(toks, src, i) => 5,
-            None => 8,
+            // 没有对应声明（外部 Lua 对象）就按「方法 / 属性」猜
+            None if followed_by_call(toks, src, i) => T_METHOD,
+            None => T_PROPERTY,
         };
     }
     if let Some(decl) = index.resolve(name, t.span.0) {
         return type_of(decl.kind);
     }
-    // 认不出来的标识符（全局 Lua API、拼写错误）按变量处理，别乱猜成函数
-    6
+    // 认不出来的标识符：后面紧跟 `(` 就按函数染——`print(...)`、`require(...)`、
+    // 别的文件里 import 进来的函数都落这一档，至少让人一眼看出「这是个调用」。
+    // 其余（`love`、`math` 这类外部表、拼错的名字）按变量处理，别乱猜成函数。
+    if followed_by_call(toks, src, i) {
+        T_FUNCTION
+    } else {
+        T_VARIABLE
+    }
 }
 
 /// 把一个字节区间切成「每行一段」。LSP 不允许 token 跨行。

@@ -10,7 +10,6 @@
 use super::ast::*;
 use super::map::{Mapping, Seg};
 use super::Span;
-use crate::semantics::Needs;
 
 /// 生成结果。
 pub struct Output {
@@ -24,7 +23,16 @@ impl Output {
         self.map.to_json_with_source(&super::SourceIndex::new(src))
     }
 
-    /// 在生成的 Lua **顶部**注入全局表 `_G._sun` 的登记代码。
+    /// 在生成的 Lua **最前面**注入两段运行时支持：数组类 `_G._SunArray` 和行号映射
+    /// 登记表 `_G._sun`。
+    ///
+    /// 两段都**压在第 1 行**。LÖVE / LuaJIT 装载一个 chunk 时按行号记账，注入占多少行
+    /// 就把用户代码顶下去多少行；压成一行后用户代码永远从第 2 行开始，跑起来看到的
+    /// 行号和源码基本对得上，注入量再大也不会改变这一点。
+    ///
+    /// `_SunArray` **无条件注入**（只要给了 `path`）：用它不只是数组字面量——跨文件传来
+    /// 的数组、别的模块造出来的表都可能落到这里，少注入一次，别处拿到的就可能是没有
+    /// 元方法的裸表。`_G._SunArray` 已存在时整段跳过，所以多处重复注入不会互相覆盖。
     ///
     /// `_sun` 是「Lua 侧 source → 条目」的全局表：条目里 `path` 是 Sun 源文件路径，
     /// `transformLine(lua_line)` 返回这个 Lua 行对应的 Sun 行号（查不到返回 `nil`）。
@@ -35,36 +43,56 @@ impl Output {
     /// 这样 `_sun[debug.getinfo(n, "S").source]` 一定命中；同一个 Lua 状态里
     /// 装载多少个编译产物都不会互相覆盖，`_sun` 已存在就往里插，不存在才新建。
     ///
-    /// 注入的代码**压成一行、不带注释**：它是给机器看的，不该占用户的行、也不该
-    /// 出现在「读生成结果」的人眼前。代价是这一行里的行号全是 1，所以映射表整体
-    /// 下移 1 行（`delta`），行号翻译照旧准确。
+    /// 代价是第 1 行里的行号全是 1，所以映射表整体下移 1 行（`delta`），行号翻译照旧准确。
     ///
     /// `path` 为空表示不注入——内存里编译、只看代码时用。
-    pub fn inject_position_map(mut self, src: &str, path: &str, needs: Needs) -> Self {
+    pub fn inject_position_map(mut self, src: &str, path: &str) -> Self {
         if path.is_empty() {
             return self;
         }
         let index = super::SourceIndex::new(src);
         let rows = self.map.to_rows(&index);
 
-        // 注入的内容插在最前面，后面所有行都会下移；先按 0 排一遍数出行数。
-        // 运行时支持段都在 `_sun` 段之前，用户代码的偏移要把它们都算上。
-        let mut runtime = String::new();
-        if needs.array {
-            runtime.push_str(&array_helper());
-        }
-        let runtime_lines = runtime.matches('\n').count() as u32;
-        let delta = runtime_lines + position_helper(path, &rows, 0).matches('\n').count() as u32;
-        let prelude = format!("{runtime}{}", position_helper(path, &rows, delta));
+        // 注入内容整段占第 1 行，用户代码从第 2 行开始。
+        const DELTA: u32 = 1;
+        let mut prelude = oneline(&array_helper());
+        prelude.push(' ');
+        prelude.push_str(&position_helper(path, &rows, DELTA));
 
-        self.map.shift_lines(delta);
+        self.map.shift_lines(DELTA);
         self.map.set_file(path);
         self.code.insert_str(0, &prelude);
         self
     }
 }
 
+/// 把一段 Lua 压成一行：逐行去空白、用一个空格连起来。
+///
+/// 只在**没有歧义**的代码上用。Lua 允许语句之间不写分隔符，唯一的坑是下一行以
+/// `(`（续成调用）、`[`（续成索引）、`-`（续成减法）或字符串开头（续成 `f"…"`）——
+/// 那时会被看成一条长表达式。注入段里没有这种行首，空格就够了。
+///
+/// 也**不能**改成行尾补 `;`：`if x then;` 里的裸分号是 Lua 5.2 才允许的空语句，
+/// Lua 5.1 / LuaJIT 会报 `unexpected symbol near ';'`。
+const fn oneline(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    for line in src.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 /// 数组字面量（`[...]`）用的全局 `_SunArray` 类。
+///
+/// 下面这份是**给人读的**排版；真正注入到生成代码里之前会由 [`oneline`] 压成一整行，
+/// 和 `_sun` 登记段一起占第 1 行。
 ///
 /// 语义要点（和 `lower` 里数组字面量的生成对应）：
 ///

@@ -160,8 +160,6 @@ pub struct Lowerer {
     /// `class` 用的计数器：每个类各拿一个号，派生类引父类的临时局部
     /// （`{prefix}super1`、`{prefix}parent1`）不会互相覆盖
     class_counter: usize,
-    /// 源码里出现过数组字面量（`[...]`）——只有这时才需要注入全局 `_SunArray` 类
-    uses_array: bool,
     /// 内部标识符前缀（`__sun_internal_` 之类）。
     ///
     /// 由 [`crate::semantics::internal_prefix`] 在降级前按源码挑一个**源码里没出现过**
@@ -182,14 +180,8 @@ impl Lowerer {
             escapes: Vec::new(),
             import_counter: 0,
             class_counter: 0,
-            uses_array: false,
             prefix,
         }
-    }
-
-    /// 本次降级有没有用到数组字面量（`emit` 据此决定注入 `_SunArray`）。
-    pub fn uses_array(&self) -> bool {
-        self.uses_array
     }
 
     pub fn lower(&mut self, block: &ast::BlockNode) -> Result<ir::Block, Error> {
@@ -1685,7 +1677,7 @@ impl Lowerer {
                 //   `[a, b]` → `_G.setmetatable({[0] = a, [1] = b, __sun_len = 2}, _G._SunArray)`
                 // `__sun_len` 是 _SunArray 的 `len()` / `push()` 用的长度（Lua 的 `#`
                 // 对 0 基表不可靠）。`_G.` 前缀防止用户声明同名局部变量遮蔽。
-                self.uses_array = true;
+                // （`_SunArray` 类无条件注入到每个编译产物的第 1 行，这里不用再登记。）
                 let mut fields = Vec::with_capacity(items.len() + 1);
                 for (i, item) in items.iter().enumerate() {
                     let value = self.expr(item)?;
