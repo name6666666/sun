@@ -3,9 +3,23 @@ name = "sun"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "sun"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sun"
+path = "bin/compiler/main.rs"
+
+[[bin]]
+name = "sun-lsp-server"
+path = "bin/language_server/main.rs"
+
 [build-dependencies]
 lalrpop = "0.23.2"
 
 [dependencies]
 clap = "4.6.10"
 lalrpop-util = "0.23.2"
+serde_json = "1.0.154"
+tower-lsp = "0.20.0"

@@ -1,4 +1,4 @@
-//! 此模块（不包含子模块）由AI负责
+//! 此模块由AI负责
 //!  Sun 语言编译器命令行入口。
 //!
 //! ```text
@@ -15,10 +15,9 @@
 //! 退出码：0 全部成功，1 至少一个文件失败（错误信息走 stderr）。
 //! 提示信息一律走 stderr，这样 `--stdout` 的输出可以被管道安全消费。
 
-mod ast;
-mod ir;
-mod semantics;
-mod solve_str;
+// 前端模块都搬进 `src/lib.rs` 了：`sun-lsp-server` 要和编译器共用同一个解析器，
+// 所以这里只当 lib 的壳。
+use sun::semantics;
 
 use std::ffi::OsStr;
 use std::fs;

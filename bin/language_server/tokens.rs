@@ -1,0 +1,139 @@
+//! 语义高亮（LSP 的 `textDocument/semanticTokens/full`）。
+//!
+//! 只发「parser 知道、TextMate 语法猜不到」的东西：关键字、字符串/模板、注释、
+//! 数字，以及最要紧的——每个标识符到底是变量、形参、函数、类、还是成员。
+//! 标点/运算符不发，交给编辑器自己的配色。
+//!
+//! 协议上有两条硬约束：
+//!
+//! 1. 一个 token **不能跨行**（跨行的注释/长字符串要按行切开）；
+//! 2. `length` 和 `startChar` 都按 **UTF-16 码元**算（见 [`crate::text`]）。
+
+use crate::lexer::{after_dot, followed_by_call, Kind, Token};
+use crate::symbols::{DeclKind, Index};
+use crate::text::{utf16_len, LineIndex};
+
+/// token 类型表。下标就是协议里的 `tokenType`，**改动只能往后追加**，
+/// 不然客户端缓存的 legend 和我们发出去的数字会对不上。
+pub const LEGEND: &[&str] = &[
+    "namespace",
+    "class",
+    "enum",
+    "enumMember",
+    "function",
+    "method",
+    "variable",
+    "parameter",
+    "property",
+    "keyword",
+    "string",
+    "number",
+    "comment",
+    "operator",
+];
+
+fn type_of(kind: DeclKind) -> u32 {
+    match kind {
+        DeclKind::Module => 0,
+        DeclKind::Class => 1,
+        DeclKind::Enum => 2,
+        DeclKind::EnumMember => 3,
+        DeclKind::Function => 4,
+        DeclKind::Method => 5,
+        DeclKind::Variable | DeclKind::Constant | DeclKind::Label => 6,
+        DeclKind::Parameter => 7,
+        DeclKind::Property => 8,
+    }
+}
+
+const T_KEYWORD: u32 = 9;
+const T_STRING: u32 = 10;
+const T_NUMBER: u32 = 11;
+const T_COMMENT: u32 = 12;
+
+/// 生成 `semanticTokens` 的 `data`（已经做过 delta 编码）。
+pub fn build(src: &str, toks: &[Token], index: &Index, lines: &LineIndex) -> Vec<u32> {
+    let mut flat: Vec<(u32, u32, u32, u32)> = Vec::new();
+
+    for (i, t) in toks.iter().enumerate() {
+        let ty = match t.kind {
+            Kind::Punct => continue,
+            Kind::Keyword => T_KEYWORD,
+            Kind::Str | Kind::Tmpl => T_STRING,
+            Kind::Number => T_NUMBER,
+            Kind::Comment => T_COMMENT,
+            Kind::Ident => classify(src, toks, index, i),
+        };
+
+        // 跨行的 token 按行切开；单行 token 只会走一轮
+        for (start, end) in per_line(src, t.span, lines) {
+            let pos = lines.position(src, start);
+            let len = utf16_len(&src[start..end]);
+            if len == 0 {
+                continue;
+            }
+            flat.push((pos.line, pos.character, len, ty));
+        }
+    }
+
+    flat.sort_by_key(|(line, ch, _, _)| (*line, *ch));
+
+    let mut data = Vec::with_capacity(flat.len() * 5);
+    let mut last_line = 0u32;
+    let mut last_char = 0u32;
+    for (line, ch, len, ty) in flat {
+        let delta_line = line - last_line;
+        let delta_start = if delta_line == 0 { ch - last_char } else { ch };
+        data.extend_from_slice(&[delta_line, delta_start, len, ty, 0]);
+        last_line = line;
+        last_char = ch;
+    }
+    data
+}
+
+/// 标识符是「什么」。顺序很重要：定义处 > 成员位置 > 作用域解析 > 兜底变量。
+fn classify(src: &str, toks: &[Token], index: &Index, i: usize) -> u32 {
+    let t = &toks[i];
+    let name = t.text(src);
+
+    if let Some(decl) = index.by_span(t.span) {
+        return type_of(decl.kind);
+    }
+    if after_dot(toks, src, i) {
+        return match index.resolve_member(name, t.span.0) {
+            Some(decl) => type_of(decl.kind),
+            // 没有对应声明（外部 Lua 对象）就按「属性 / 方法」猜
+            None if followed_by_call(toks, src, i) => 5,
+            None => 8,
+        };
+    }
+    if let Some(decl) = index.resolve(name, t.span.0) {
+        return type_of(decl.kind);
+    }
+    // 认不出来的标识符（全局 Lua API、拼写错误）按变量处理，别乱猜成函数
+    6
+}
+
+/// 把一个字节区间切成「每行一段」。LSP 不允许 token 跨行。
+fn per_line(src: &str, span: (usize, usize), lines: &LineIndex) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut cur = span.0;
+    let end = span.1.min(src.len());
+    while cur < end {
+        let line = lines.position(src, cur).line;
+        let line_start = lines.line_start(line);
+        let line_end = line_start + lines.line_text(src, line).len();
+        if cur >= line_end {
+            // 起点落在换行符上（`\r` / `\n`）：跳到下一行，别把换行算进 token
+            if line + 1 >= lines.line_count() {
+                break;
+            }
+            cur = lines.line_start(line + 1);
+            continue;
+        }
+        let seg_end = end.min(line_end);
+        out.push((cur, seg_end));
+        cur = seg_end;
+    }
+    out
+}

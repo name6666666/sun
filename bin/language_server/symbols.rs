@@ -1,0 +1,593 @@
+//! 符号索引与作用域解析。
+//!
+//! 语言服务器不做完整类型推导（那是下一阶段），但「这个名字指的是哪个声明」
+//! 必须答对：跳转、重命名、补全都建立在它上面。Sun 的作用域规则很朴素——
+//! **一个块就是一层作用域**，`let` / 形参 / 循环变量 / `catch e` / 类成员
+//! 各自落在某个块里。所以索引只需要一组「声明 + 它可见的字节区间」：
+//!
+//! * 变量类声明（`let`、形参、循环变量、标签、import 名）进 [`Index::decls`]，
+//!   按「作用域最小、且声明在光标之前」优先解析，天然实现就近遮蔽；
+//! * 类成员（方法、字段、枚举项）进 [`Index::members`]，**不参与**裸名字解析
+//!   （Sun 里成员只能通过 `.` / `:` 访问），只在成员位置和类体内参与。
+//!
+//! 声明的位置用 `name_span`（标识符本身的字节区间），作用域用 `scope`。
+//! 两者都不做 pretty print，重命名时直接把 `name_span` 换掉即可。
+
+use sun::ast::{self, BlockNode, Member, Top};
+use crate::lexer::{after_dot, Kind, Token};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeclKind {
+    Function,
+    Method,
+    Variable,
+    Constant,
+    Parameter,
+    Class,
+    Enum,
+    EnumMember,
+    Property,
+    Module,
+    Label,
+}
+
+impl DeclKind {
+    /// 给 hover / 补全用的短标签，也是重命名时判断能不能改的依据。
+    pub fn keyword(self) -> &'static str {
+        match self {
+            DeclKind::Function => "function",
+            DeclKind::Method => "method",
+            DeclKind::Variable => "var",
+            DeclKind::Constant => "const",
+            DeclKind::Parameter => "param",
+            DeclKind::Class => "class",
+            DeclKind::Enum => "enum",
+            DeclKind::EnumMember => "enum member",
+            DeclKind::Property => "attr",
+            DeclKind::Module => "import",
+            DeclKind::Label => "label",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Decl {
+    pub name: String,
+    pub kind: DeclKind,
+    /// 标识符本身的字节区间（不含 `#`、不含 `let`）。
+    pub name_span: (usize, usize),
+    /// 这个声明可见的字节区间（通常是它所在的块）。
+    pub scope: (usize, usize),
+    /// 成员声明所属的类/枚举名（变量类声明是 `None`）。
+    pub owner: Option<String>,
+    /// `import` 进来的东西记一下模块名，跳转要跨文件用。
+    pub origin: Option<String>,
+    /// 编译器隐式提供、源码里没有对应 token 的声明（方法的 `self`）。
+    pub implicit: bool,
+}
+
+impl Decl {
+    fn new(
+        name: &str,
+        kind: DeclKind,
+        name_span: (usize, usize),
+        scope: (usize, usize),
+    ) -> Self {
+        Decl {
+            name: name.to_string(),
+            kind,
+            name_span,
+            scope,
+            owner: None,
+            origin: None,
+            implicit: false,
+        }
+    }
+
+    /// hover / 补全里显示的「一行签名」。没有类型信息，就到名字为止。
+    pub fn detail(&self) -> String {
+        match self.kind {
+            DeclKind::EnumMember => format!("{} {}", self.owner.as_deref().unwrap_or("enum"), self.name),
+            DeclKind::Method | DeclKind::Property | DeclKind::Function => {
+                format!("{} {}", self.kind.keyword(), self.name)
+            }
+            DeclKind::Module => format!("import {}", self.name),
+            _ => format!("{} {}", self.kind.keyword(), self.name),
+        }
+    }
+}
+
+/// 文件里所有声明的集合。
+#[derive(Debug, Clone, Default)]
+pub struct Index {
+    pub decls: Vec<Decl>,
+    pub members: Vec<Decl>,
+}
+
+/// 从语法树建索引。`src` 只用来兜底（块 span 异常时按整份文件算）。
+pub fn build(src: &str, block: &BlockNode) -> Index {
+    let mut index = Index::default();
+    walk_block(block, (0, src.len()), &mut index);
+    index
+}
+
+fn walk_block(block: &BlockNode, scope: (usize, usize), index: &mut Index) {
+    for top in &block.node {
+        walk_top(top, scope, index);
+    }
+}
+
+fn walk_top(top: &ast::TopNode, scope: (usize, usize), index: &mut Index) {
+    match &top.node {
+        Top::Function {
+            name, args, body, ..
+        } => {
+            index
+                .decls
+                .push(Decl::new(&name.node, DeclKind::Function, name.span, scope));
+            walk_args(args, body.span, index);
+            walk_block(body, body.span, index);
+        }
+        Top::Let { vars, .. } => {
+            for (attr, name, _) in vars {
+                let kind = if attr.is_some() {
+                    DeclKind::Constant
+                } else {
+                    DeclKind::Variable
+                };
+                index.decls.push(Decl::new(&name.node, kind, name.span, scope));
+            }
+        }
+        Top::Class { name, members, .. } => {
+            let span = top.span;
+            index
+                .decls
+                .push(Decl::new(&name.node, DeclKind::Class, name.span, scope));
+            for member in members {
+                walk_member(member, &name.node, span, index);
+            }
+        }
+        Top::Enum { name, members } => {
+            let span = top.span;
+            index
+                .decls
+                .push(Decl::new(&name.node, DeclKind::Enum, name.span, scope));
+            for (member, _) in members {
+                let mut decl = Decl::new(&member.node, DeclKind::EnumMember, member.span, span);
+                decl.owner = Some(name.node.clone());
+                index.members.push(decl);
+            }
+        }
+        Top::For { var, body, .. } => {
+            index
+                .decls
+                .push(Decl::new(&var.node, DeclKind::Variable, var.span, body.span));
+            walk_block(body, body.span, index);
+        }
+        Top::ForIn { vars, body, .. } => {
+            for (var, _) in vars {
+                index
+                    .decls
+                    .push(Decl::new(&var.node, DeclKind::Variable, var.span, body.span));
+            }
+            walk_block(body, body.span, index);
+        }
+        Top::While { label, body, .. }
+        | Top::RepeatUntil { label, body, .. }
+        | Top::Block { label, body } => {
+            if let Some(label) = label {
+                index
+                    .decls
+                    .push(Decl::new(&label.node, DeclKind::Label, label.span, body.span));
+            }
+            walk_block(body, body.span, index);
+        }
+        Top::If { chain, r#else } => {
+            for (_, body) in chain {
+                walk_block(body, body.span, index);
+            }
+            if let Some(body) = r#else {
+                walk_block(body, body.span, index);
+            }
+        }
+        Top::Try {
+            try_body,
+            catch,
+            catch_body,
+            ..
+        } => {
+            walk_block(try_body, try_body.span, index);
+            index.decls.push(Decl::new(
+                &catch.node,
+                DeclKind::Variable,
+                catch.span,
+                catch_body.span,
+            ));
+            walk_block(catch_body, catch_body.span, index);
+        }
+        Top::Import { path, r#as, items } => {
+            let module = path
+                .iter()
+                .map(|n| n.node.as_str())
+                .collect::<Vec<_>>()
+                .join(".");
+            match items {
+                None => {
+                    let bind = r#as.as_ref().or_else(|| path.last()).expect("路径非空");
+                    let mut decl = Decl::new(&bind.node, DeclKind::Module, bind.span, scope);
+                    decl.origin = Some(module);
+                    index.decls.push(decl);
+                }
+                Some(items) => {
+                    if let Some(alias) = r#as {
+                        let mut decl =
+                            Decl::new(&alias.node, DeclKind::Module, alias.span, scope);
+                        decl.origin = Some(module.clone());
+                        index.decls.push(decl);
+                    }
+                    for (name, alias) in items {
+                        let bind = alias.as_ref().unwrap_or(name);
+                        // 取出来的东西可能是函数也可能是表，用 Variable 更保守
+                        let mut decl =
+                            Decl::new(&bind.node, DeclKind::Variable, bind.span, scope);
+                        decl.origin = Some(module.clone());
+                        index.decls.push(decl);
+                    }
+                }
+            }
+        }
+        // 这些语句不引入名字：表达式求值、赋值、跳转、throw、return
+        Top::Assign { .. } | Top::Return { .. } | Top::Break(_) | Top::Continue(_) => {}
+        Top::Call { .. } | Top::MethodCall { .. } | Top::Throw { .. } => {}
+    }
+}
+
+fn walk_member(member: &ast::MemberNode, class: &str, class_span: (usize, usize), index: &mut Index) {
+    match &member.node {
+        Member::Method {
+            is_static,
+            name,
+            args,
+            body,
+            ..
+        } => {
+            let mut decl = Decl::new(&name.node, DeclKind::Method, name.span, class_span);
+            decl.owner = Some(class.to_string());
+            index.members.push(decl);
+
+            walk_args(args, body.span, index);
+            // 方法体里能直接写 `self`（Lua 的隐式首参），静态方法除外
+            if !is_static {
+                let mut imp = Decl::new("self", DeclKind::Parameter, name.span, body.span);
+                imp.owner = Some(class.to_string());
+                imp.implicit = true;
+                index.decls.push(imp);
+            }
+            walk_block(body, body.span, index);
+        }
+        Member::Attr { var, .. } => {
+            let mut decl = Decl::new(&var.node, DeclKind::Property, var.span, class_span);
+            decl.owner = Some(class.to_string());
+            index.members.push(decl);
+        }
+    }
+}
+
+fn walk_args(args: &[ast::ArgNode], body_span: (usize, usize), index: &mut Index) {
+    for arg in args {
+        if let ast::Arg::Normal { name, .. } = &arg.node {
+            index
+                .decls
+                .push(Decl::new(&name.node, DeclKind::Parameter, name.span, body_span));
+        }
+    }
+}
+
+impl Index {
+    /// 声明本身（按标识符区间精确匹配）。染色时要区分「定义处」和「使用处」。
+    pub fn by_span(&self, span: (usize, usize)) -> Option<&Decl> {
+        self.decls
+            .iter()
+            .chain(self.members.iter())
+            .find(|d| d.name_span == span)
+    }
+
+    /// 裸名字解析：作用域包含 `at`、且名字相同的声明里取最内层的。
+    ///
+    /// 同一层内优先取「声明位置在 `at` 之前」的那个；只有前向引用（函数互相递归）
+    /// 时才退到后面那个。这就是 `let x = 1; { let x = 2; print(x); }` 能取到 2、
+    /// 而 `function f() { return g(); } function g() {}` 也能取到 `g` 的原因。
+    pub fn resolve(&self, name: &str, at: usize) -> Option<&Decl> {
+        self.decls
+            .iter()
+            .filter(|d| d.name == name && d.scope.0 <= at && at < d.scope.1)
+            .min_by_key(|d| rank(d, at))
+    }
+
+    /// 成员解析：`.name` / `:name` 右侧用。优先当前类（光标在类体里）的成员。
+    pub fn resolve_member(&self, name: &str, at: usize) -> Option<&Decl> {
+        let candidates: Vec<&Decl> = self
+            .members
+            .iter()
+            .filter(|d| d.name == name)
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        // 光标落在哪个类体里？那个类的成员优先
+        let home = self.members.iter().find_map(|d| {
+            d.owner.as_deref().and_then(|owner| {
+                let span = self.class_span(owner)?;
+                (span.0 <= at && at < span.1).then_some(owner)
+            })
+        });
+        if let Some(home) = home {
+            if let Some(d) = candidates.iter().find(|d| d.owner.as_deref() == Some(home)) {
+                return Some(d);
+            }
+        }
+        candidates.first().copied()
+    }
+
+    pub fn class_span(&self, name: &str) -> Option<(usize, usize)> {
+        self.members
+            .iter()
+            .find(|d| d.owner.as_deref() == Some(name))
+            .map(|d| d.scope)
+    }
+
+    /// 光标处「看得见」的变量类声明，每个名字只留最内层的那个。
+    ///
+    /// 补全用它出候选；`self` 这种隐式声明也在里面（但不出现在重命名里）。
+    pub fn visible(&self, at: usize) -> Vec<&Decl> {
+        let mut names: Vec<&str> = Vec::new();
+        let mut out: Vec<&Decl> = Vec::new();
+        for d in &self.decls {
+            if !(d.scope.0 <= at && at < d.scope.1) {
+                continue;
+            }
+            match names.iter().position(|n| *n == d.name) {
+                Some(i) => {
+                    if rank(d, at) < rank(out[i], at) {
+                        out[i] = d;
+                    }
+                }
+                None => {
+                    names.push(&d.name);
+                    out.push(d);
+                }
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    /// 光标在哪个类的范围内（没有就是 `None`）。补全 `self.` 时用来收窄成员。
+    pub fn enclosing_class(&self, at: usize) -> Option<String> {
+        let mut best: Option<(usize, &str)> = None;
+        for d in &self.members {
+            let Some(owner) = d.owner.as_deref() else {
+                continue;
+            };
+            let Some(span) = self.class_span(owner) else {
+                continue;
+            };
+            if span.0 <= at && at < span.1 {
+                let size = span.1 - span.0;
+                if best.map(|(s, _)| size < s).unwrap_or(true) {
+                    best = Some((size, owner));
+                }
+            }
+        }
+        best.map(|(_, owner)| owner.to_string())
+    }
+
+    /// 同一个声明在文件里的所有出现位置（含定义处），供重命名/引用使用。
+    ///
+    /// 变量的判定交给 [`Index::resolve`]——同名不同声明（遮蔽、不同作用域）不会
+    /// 被一起改掉。成员只能按「类体范围内、且前面是 `.`/`:`」找：跨文件的
+    /// `obj.xxx` 需要类型推导，这里先不做。
+    pub fn occurrences(&self, target: &Decl, toks: &[Token], src: &str) -> Vec<(usize, usize)> {
+        let mut spans = vec![target.name_span];
+        match target.owner.as_deref() {
+            Some(owner) => {
+                let class = self.class_span(owner).unwrap_or((0, usize::MAX));
+                for (i, t) in toks.iter().enumerate() {
+                    if t.kind != Kind::Ident || t.text(src) != target.name {
+                        continue;
+                    }
+                    if !(class.0 <= t.span.0 && t.span.0 < class.1) {
+                        continue;
+                    }
+                    if !after_dot(toks, src, i) {
+                        continue;
+                    }
+                    spans.push(t.span);
+                }
+            }
+            None => {
+                for t in toks {
+                    if t.kind != Kind::Ident || t.text(src) != target.name {
+                        continue;
+                    }
+                    if self
+                        .resolve(&target.name, t.span.0)
+                        .map(|d| d.name_span)
+                        == Some(target.name_span)
+                    {
+                        spans.push(t.span);
+                    }
+                }
+            }
+        }
+        spans.sort();
+        spans.dedup();
+        spans
+    }
+}
+
+/// 排序键：作用域越小越优先；同层「已声明」优先于「前向引用」。
+fn rank(d: &Decl, at: usize) -> (usize, u8, usize) {
+    let size = d.scope.1.saturating_sub(d.scope.0);
+    if d.name_span.0 <= at {
+        (size, 0, usize::MAX - d.name_span.0)
+    } else {
+        (size, 1, d.name_span.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 大纲（documentSymbol）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct Symbol {
+    pub name: String,
+    pub kind: DeclKind,
+    /// 整个声明（函数体、类体都算）的范围。
+    pub span: (usize, usize),
+    /// 名字本身的范围（编辑器「选中符号」时用）。
+    pub selection: (usize, usize),
+    pub children: Vec<Symbol>,
+}
+
+pub fn outline(block: &BlockNode) -> Vec<Symbol> {
+    let mut out = Vec::new();
+    for top in &block.node {
+        outline_top(top, &mut out);
+    }
+    out
+}
+
+fn outline_top(top: &ast::TopNode, out: &mut Vec<Symbol>) {
+    match &top.node {
+        Top::Function { name, body, .. } => out.push(Symbol {
+            name: name.node.clone(),
+            kind: DeclKind::Function,
+            span: top.span,
+            selection: name.span,
+            children: outline(body),
+        }),
+        Top::Class { name, members, .. } => {
+            let mut children = Vec::new();
+            for member in members {
+                match &member.node {
+                    Member::Method { name, body, .. } => children.push(Symbol {
+                        name: name.node.clone(),
+                        kind: DeclKind::Method,
+                        span: member.span,
+                        selection: name.span,
+                        children: outline(body),
+                    }),
+                    Member::Attr { var, .. } => children.push(Symbol {
+                        name: var.node.clone(),
+                        kind: DeclKind::Property,
+                        span: member.span,
+                        selection: var.span,
+                        children: Vec::new(),
+                    }),
+                }
+            }
+            out.push(Symbol {
+                name: name.node.clone(),
+                kind: DeclKind::Class,
+                span: top.span,
+                selection: name.span,
+                children,
+            });
+        }
+        Top::Enum { name, members } => out.push(Symbol {
+            name: name.node.clone(),
+            kind: DeclKind::Enum,
+            span: top.span,
+            selection: name.span,
+            children: members
+                .iter()
+                .map(|(member, _)| Symbol {
+                    name: member.node.clone(),
+                    kind: DeclKind::EnumMember,
+                    span: member.span,
+                    selection: member.span,
+                    children: Vec::new(),
+                })
+                .collect(),
+        }),
+        Top::Let { vars, .. } => {
+            for (_, name, _) in vars {
+                out.push(Symbol {
+                    name: name.node.clone(),
+                    kind: DeclKind::Variable,
+                    span: top.span,
+                    selection: name.span,
+                    children: Vec::new(),
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 补全候选
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // 有些类别只有内置表用得上
+pub enum CompletionKind {
+    Method,
+    Function,
+    Property,
+    Variable,
+    Constant,
+    Class,
+    Enum,
+    EnumMember,
+    Module,
+    Keyword,
+    Parameter,
+}
+
+pub struct Builtin {
+    pub name: &'static str,
+    pub kind: CompletionKind,
+    pub detail: &'static str,
+}
+
+/// 全局环境里 Lua 标准库给的东西。不缺类型系统，先给个固定表——
+/// 补全 `pri` 能出 `print` 就够用了。
+pub const BUILTINS: &[Builtin] = &[
+    Builtin { name: "print", kind: CompletionKind::Function, detail: "function print(...)" },
+    Builtin { name: "type", kind: CompletionKind::Function, detail: "function type(v)" },
+    Builtin { name: "tostring", kind: CompletionKind::Function, detail: "function tostring(v)" },
+    Builtin { name: "tonumber", kind: CompletionKind::Function, detail: "function tonumber(v)" },
+    Builtin { name: "pairs", kind: CompletionKind::Function, detail: "function pairs(t)" },
+    Builtin { name: "ipairs", kind: CompletionKind::Function, detail: "function ipairs(t)" },
+    Builtin { name: "next", kind: CompletionKind::Function, detail: "function next(t, k)" },
+    Builtin { name: "select", kind: CompletionKind::Function, detail: "function select(n, ...)" },
+    Builtin { name: "error", kind: CompletionKind::Function, detail: "function error(msg)" },
+    Builtin { name: "assert", kind: CompletionKind::Function, detail: "function assert(v, msg)" },
+    Builtin { name: "pcall", kind: CompletionKind::Function, detail: "function pcall(f, ...)" },
+    Builtin { name: "xpcall", kind: CompletionKind::Function, detail: "function xpcall(f, h, ...)" },
+    Builtin { name: "rawget", kind: CompletionKind::Function, detail: "function rawget(t, k)" },
+    Builtin { name: "rawset", kind: CompletionKind::Function, detail: "function rawset(t, k, v)" },
+    Builtin { name: "rawequal", kind: CompletionKind::Function, detail: "function rawequal(a, b)" },
+    Builtin { name: "rawlen", kind: CompletionKind::Function, detail: "function rawlen(v)  5.2+" },
+    Builtin { name: "setmetatable", kind: CompletionKind::Function, detail: "function setmetatable(t, mt)" },
+    Builtin { name: "getmetatable", kind: CompletionKind::Function, detail: "function getmetatable(t)" },
+    Builtin { name: "require", kind: CompletionKind::Function, detail: "function require(name)" },
+    Builtin { name: "load", kind: CompletionKind::Function, detail: "function load(chunk)" },
+    Builtin { name: "loadfile", kind: CompletionKind::Function, detail: "function loadfile(path)" },
+    Builtin { name: "dofile", kind: CompletionKind::Function, detail: "function dofile(path)" },
+    Builtin { name: "unpack", kind: CompletionKind::Function, detail: "function unpack(t)  5.1" },
+    Builtin { name: "collectgarbage", kind: CompletionKind::Function, detail: "function collectgarbage(opt)" },
+    Builtin { name: "math", kind: CompletionKind::Module, detail: "table math" },
+    Builtin { name: "string", kind: CompletionKind::Module, detail: "table string" },
+    Builtin { name: "table", kind: CompletionKind::Module, detail: "table table" },
+    Builtin { name: "io", kind: CompletionKind::Module, detail: "table io" },
+    Builtin { name: "os", kind: CompletionKind::Module, detail: "table os" },
+    Builtin { name: "coroutine", kind: CompletionKind::Module, detail: "table coroutine" },
+    Builtin { name: "utf8", kind: CompletionKind::Module, detail: "table utf8  5.3+" },
+    Builtin { name: "debug", kind: CompletionKind::Module, detail: "table debug" },
+    Builtin { name: "package", kind: CompletionKind::Module, detail: "table package" },
+    Builtin { name: "_G", kind: CompletionKind::Variable, detail: "table _G" },
+];
