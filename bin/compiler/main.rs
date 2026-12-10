@@ -110,10 +110,7 @@ fn main() -> ExitCode {
     let check = m.get_flag("check");
     let quiet = m.get_flag("quiet");
 
-    let opts = match (
-        m.get_flag("no-var-attrs"),
-        m.get_flag("no-rawlen"),
-    ) {
+    let opts = match (m.get_flag("no-var-attrs"), m.get_flag("no-rawlen")) {
         (false, false) => semantics::Options::default(),
         (true, false) => semantics::Options::without_var_attrs(),
         (false, true) => semantics::Options::without_rawlen(),

@@ -13,8 +13,8 @@
 //! 声明的位置用 `name_span`（标识符本身的字节区间），作用域用 `scope`。
 //! 两者都不做 pretty print，重命名时直接把 `name_span` 换掉即可。
 
+use crate::lexer::{Kind, Token, after_dot};
 use sun::ast::{self, BlockNode, Member, Top};
-use crate::lexer::{after_dot, Kind, Token};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeclKind {
@@ -56,6 +56,14 @@ pub struct Decl {
     pub kind: DeclKind,
     /// 标识符本身的字节区间（不含 `#`、不含 `let`）。
     pub name_span: (usize, usize),
+    /// 整个声明的字节区间（函数体、类体都算）。hover 从这里切「定义头」。
+    /// 只有在拿得到更完整的节点区间时才会比 `name_span` 大。
+    pub decl_span: (usize, usize),
+    /// 声明头部的源码（`function update(dt) {`、`let hp = 1`……）。
+    ///
+    /// 在 [`build`] 里从源码切出来存好，hover / 补全直接显示它——用户看到的
+    /// 就是「这个符号在源码里怎么写的」，而不是服务器自己拼的一行假签名。
+    pub signature: String,
     /// 这个声明可见的字节区间（通常是它所在的块）。
     pub scope: (usize, usize),
     /// 成员声明所属的类/枚举名（变量类声明是 `None`）。
@@ -67,16 +75,13 @@ pub struct Decl {
 }
 
 impl Decl {
-    fn new(
-        name: &str,
-        kind: DeclKind,
-        name_span: (usize, usize),
-        scope: (usize, usize),
-    ) -> Self {
+    fn new(name: &str, kind: DeclKind, name_span: (usize, usize), scope: (usize, usize)) -> Self {
         Decl {
             name: name.to_string(),
             kind,
             name_span,
+            decl_span: name_span,
+            signature: String::new(),
             scope,
             owner: None,
             origin: None,
@@ -84,12 +89,23 @@ impl Decl {
         }
     }
 
-    /// hover / 补全里显示的「一行签名」。没有类型信息，就到名字为止。
+    /// 补上「整个声明」的范围，[`build`] 据此切声明头部。
+    fn at(mut self, span: (usize, usize)) -> Self {
+        self.decl_span = span;
+        self
+    }
+
+    /// hover / 补全里显示的「一行签名」。
+    ///
+    /// 优先用源码里的原样写法（[`Decl::signature`]）；切不出东西时（循环变量、
+    /// `catch` 绑定这种没头没尾的声明）退回到「类别 + 名字」。
     pub fn detail(&self) -> String {
+        if !self.signature.is_empty() {
+            return self.signature.clone();
+        }
         match self.kind {
-            DeclKind::EnumMember => format!("{} {}", self.owner.as_deref().unwrap_or("enum"), self.name),
-            DeclKind::Method | DeclKind::Property | DeclKind::Function => {
-                format!("{} {}", self.kind.keyword(), self.name)
+            DeclKind::EnumMember => {
+                format!("{}.{}", self.owner.as_deref().unwrap_or("enum"), self.name)
             }
             DeclKind::Module => format!("import {}", self.name),
             _ => format!("{} {}", self.kind.keyword(), self.name),
@@ -104,11 +120,43 @@ pub struct Index {
     pub members: Vec<Decl>,
 }
 
-/// 从语法树建索引。`src` 只用来兜底（块 span 异常时按整份文件算）。
+/// 从语法树建索引。`src` 用来切每个声明的「定义头」（[`Decl::signature`]）。
 pub fn build(src: &str, block: &BlockNode) -> Index {
     let mut index = Index::default();
     walk_block(block, (0, src.len()), &mut index);
+    index.fill_signatures(src);
     index
+}
+
+/// 从源码里切出「这个符号是怎么写出来的」。
+///
+/// 函数/类/枚举切到开头的 `{`（含），其余切到 `;`（不含）；切不出有意义的东西
+/// 就留空，让 [`Decl::detail`] 退回「类别 + 名字」。
+///
+/// 压掉换行和连续空白：hover 里一行太长会被编辑器折行，多行签名挤成一行反而更好读。
+fn declaration_head(src: &str, decl: &Decl) -> String {
+    if decl.implicit {
+        return format!("self: {}", decl.owner.as_deref().unwrap_or("class"));
+    }
+    let end = decl.decl_span.1.min(src.len());
+    let start = decl.decl_span.0.min(end);
+    let text = &src[start..end];
+    let block = matches!(
+        decl.kind,
+        DeclKind::Function | DeclKind::Method | DeclKind::Class | DeclKind::Enum
+    );
+    let stop = match decl.kind {
+        DeclKind::Label => text.find(':'),
+        _ if block => text.find('{').map(|i| i + 1),
+        _ => text.find(';'),
+    };
+    let head = stop.map(|i| &text[..i]).unwrap_or(text);
+    let head = head.split_whitespace().collect::<Vec<_>>().join(" ");
+    if head.is_empty() || head == decl.name || head == format!("#{}", decl.name) {
+        String::new()
+    } else {
+        head
+    }
 }
 
 fn walk_block(block: &BlockNode, scope: (usize, usize), index: &mut Index) {
@@ -128,7 +176,7 @@ fn walk_top(top: &ast::TopNode, scope: (usize, usize), index: &mut Index) {
         } => {
             index
                 .decls
-                .push(Decl::new(&name.node, DeclKind::Function, name.span, scope));
+                .push(Decl::new(&name.node, DeclKind::Function, name.span, scope).at(top.span));
             for d in decorators {
                 walk_expr(d, index);
             }
@@ -150,7 +198,9 @@ fn walk_top(top: &ast::TopNode, scope: (usize, usize), index: &mut Index) {
                     (false, true) => DeclKind::Constant,
                     (false, false) => DeclKind::Variable,
                 };
-                index.decls.push(Decl::new(&name.node, kind, name.span, scope));
+                index
+                    .decls
+                    .push(Decl::new(&name.node, kind, name.span, scope).at(top.span));
                 if let Some(t) = r#type {
                     walk_expr(t, index);
                 }
@@ -170,7 +220,7 @@ fn walk_top(top: &ast::TopNode, scope: (usize, usize), index: &mut Index) {
             let span = top.span;
             index
                 .decls
-                .push(Decl::new(&name.node, DeclKind::Class, name.span, scope));
+                .push(Decl::new(&name.node, DeclKind::Class, name.span, scope).at(span));
             for d in decorators {
                 walk_expr(d, index);
             }
@@ -185,7 +235,7 @@ fn walk_top(top: &ast::TopNode, scope: (usize, usize), index: &mut Index) {
             let span = top.span;
             index
                 .decls
-                .push(Decl::new(&name.node, DeclKind::Enum, name.span, scope));
+                .push(Decl::new(&name.node, DeclKind::Enum, name.span, scope).at(span));
             for (member, _) in members {
                 let mut decl = Decl::new(&member.node, DeclKind::EnumMember, member.span, span);
                 decl.owner = Some(name.node.clone());
@@ -200,9 +250,11 @@ fn walk_top(top: &ast::TopNode, scope: (usize, usize), index: &mut Index) {
             body,
             ..
         } => {
-            index
-                .decls
-                .push(Decl::new(&var.node, DeclKind::Variable, var.span, body.span));
+            // 定义头只切到变量名：`for i = 0 -> 10 {` 显示成 `for i` 就够了
+            index.decls.push(
+                Decl::new(&var.node, DeclKind::Variable, var.span, body.span)
+                    .at((top.span.0, var.span.1)),
+            );
             walk_expr(start, index);
             walk_expr(end, index);
             if let Some(s) = step {
@@ -211,44 +263,33 @@ fn walk_top(top: &ast::TopNode, scope: (usize, usize), index: &mut Index) {
             walk_block(body, body.span, index);
         }
         Top::ForIn {
-            vars,
-            values,
-            body,
-            ..
+            vars, values, body, ..
         } => {
             for (var, _) in vars {
-                index
-                    .decls
-                    .push(Decl::new(&var.node, DeclKind::Variable, var.span, body.span));
+                index.decls.push(
+                    Decl::new(&var.node, DeclKind::Variable, var.span, body.span)
+                        .at((top.span.0, var.span.1)),
+                );
             }
             for v in values {
                 walk_expr(v, index);
             }
             walk_block(body, body.span, index);
         }
-        Top::While {
-            label,
-            cond,
-            body,
-        }
-        | Top::RepeatUntil {
-            label,
-            body,
-            cond,
-        } => {
+        Top::While { label, cond, body } | Top::RepeatUntil { label, body, cond } => {
             if let Some(label) = label {
-                index
-                    .decls
-                    .push(Decl::new(&label.node, DeclKind::Label, label.span, body.span));
+                index.decls.push(
+                    Decl::new(&label.node, DeclKind::Label, label.span, body.span).at(top.span),
+                );
             }
             walk_expr(cond, index);
             walk_block(body, body.span, index);
         }
         Top::Block { label, body } => {
             if let Some(label) = label {
-                index
-                    .decls
-                    .push(Decl::new(&label.node, DeclKind::Label, label.span, body.span));
+                index.decls.push(
+                    Decl::new(&label.node, DeclKind::Label, label.span, body.span).at(top.span),
+                );
             }
             walk_block(body, body.span, index);
         }
@@ -288,22 +329,23 @@ fn walk_top(top: &ast::TopNode, scope: (usize, usize), index: &mut Index) {
             match items {
                 None => {
                     let bind = r#as.as_ref().or_else(|| path.last()).expect("路径非空");
-                    let mut decl = Decl::new(&bind.node, DeclKind::Module, bind.span, scope);
+                    let mut decl =
+                        Decl::new(&bind.node, DeclKind::Module, bind.span, scope).at(top.span);
                     decl.origin = Some(module);
                     index.decls.push(decl);
                 }
                 Some(items) => {
                     if let Some(alias) = r#as {
-                        let mut decl =
-                            Decl::new(&alias.node, DeclKind::Module, alias.span, scope);
+                        let mut decl = Decl::new(&alias.node, DeclKind::Module, alias.span, scope)
+                            .at(top.span);
                         decl.origin = Some(module.clone());
                         index.decls.push(decl);
                     }
                     for (name, alias) in items {
                         let bind = alias.as_ref().unwrap_or(name);
                         // 取出来的东西可能是函数也可能是表，用 Variable 更保守
-                        let mut decl =
-                            Decl::new(&bind.node, DeclKind::Variable, bind.span, scope);
+                        let mut decl = Decl::new(&bind.node, DeclKind::Variable, bind.span, scope)
+                            .at(top.span);
                         decl.origin = Some(module.clone());
                         index.decls.push(decl);
                     }
@@ -311,7 +353,9 @@ fn walk_top(top: &ast::TopNode, scope: (usize, usize), index: &mut Index) {
             }
         }
         // 这些语句不引入名字，但表达式里可能藏着匿名函数（`love.load = function(){}`）
-        Top::Assign { targets, values, .. } => {
+        Top::Assign {
+            targets, values, ..
+        } => {
             for t in targets {
                 if let ast::AssignTarget::Index { target, index: i } = &t.node {
                     walk_expr(target, index);
@@ -381,10 +425,7 @@ fn walk_expr(e: &ast::ExprNode, index: &mut Index) {
             walk_expr(lhs, index);
             walk_expr(rhs, index);
         }
-        ast::Expr::Index {
-            target,
-            index: i,
-        } => {
+        ast::Expr::Index { target, index: i } => {
             walk_expr(target, index);
             walk_expr(i, index);
         }
@@ -428,7 +469,12 @@ fn is_function(e: &ast::ExprNode) -> bool {
     matches!(e.node, ast::Expr::Function { .. })
 }
 
-fn walk_member(member: &ast::MemberNode, class: &str, class_span: (usize, usize), index: &mut Index) {
+fn walk_member(
+    member: &ast::MemberNode,
+    class: &str,
+    class_span: (usize, usize),
+    index: &mut Index,
+) {
     match &member.node {
         Member::Method {
             decorators,
@@ -438,7 +484,8 @@ fn walk_member(member: &ast::MemberNode, class: &str, class_span: (usize, usize)
             ret,
             body,
         } => {
-            let mut decl = Decl::new(&name.node, DeclKind::Method, name.span, class_span);
+            let mut decl =
+                Decl::new(&name.node, DeclKind::Method, name.span, class_span).at(member.span);
             decl.owner = Some(class.to_string());
             index.members.push(decl);
 
@@ -459,12 +506,10 @@ fn walk_member(member: &ast::MemberNode, class: &str, class_span: (usize, usize)
             walk_block(body, body.span, index);
         }
         Member::Attr {
-            var,
-            r#type,
-            value,
-            ..
+            var, r#type, value, ..
         } => {
-            let mut decl = Decl::new(&var.node, DeclKind::Property, var.span, class_span);
+            let mut decl =
+                Decl::new(&var.node, DeclKind::Property, var.span, class_span).at(member.span);
             decl.owner = Some(class.to_string());
             index.members.push(decl);
             if let Some(t) = r#type {
@@ -480,14 +525,21 @@ fn walk_member(member: &ast::MemberNode, class: &str, class_span: (usize, usize)
 fn walk_args(args: &[ast::ArgNode], body_span: (usize, usize), index: &mut Index) {
     for arg in args {
         if let ast::Arg::Normal { name, .. } = &arg.node {
-            index
-                .decls
-                .push(Decl::new(&name.node, DeclKind::Parameter, name.span, body_span));
+            index.decls.push(
+                Decl::new(&name.node, DeclKind::Parameter, name.span, body_span).at(arg.span),
+            );
         }
     }
 }
 
 impl Index {
+    /// 给每条声明切出「定义头」。解析完一次就定下来，hover 不用每次再切。
+    fn fill_signatures(&mut self, src: &str) {
+        for decl in self.decls.iter_mut().chain(self.members.iter_mut()) {
+            decl.signature = declaration_head(src, decl);
+        }
+    }
+
     /// 声明本身（按标识符区间精确匹配）。染色时要区分「定义处」和「使用处」。
     ///
     /// 跳过 `implicit` 的声明：方法体里的 `self` 没有对应的源码 token，它的
@@ -514,11 +566,7 @@ impl Index {
 
     /// 成员解析：`.name` / `:name` 右侧用。优先当前类（光标在类体里）的成员。
     pub fn resolve_member(&self, name: &str, at: usize) -> Option<&Decl> {
-        let candidates: Vec<&Decl> = self
-            .members
-            .iter()
-            .filter(|d| d.name == name)
-            .collect();
+        let candidates: Vec<&Decl> = self.members.iter().filter(|d| d.name == name).collect();
         if candidates.is_empty() {
             return None;
         }
@@ -595,8 +643,16 @@ impl Index {
     /// 变量的判定交给 [`Index::resolve`]——同名不同声明（遮蔽、不同作用域）不会
     /// 被一起改掉。成员只能按「类体范围内、且前面是 `.`/`:`」找：跨文件的
     /// `obj.xxx` 需要类型推导，这里先不做。
+    ///
+    /// 区间用 [`Token::rename_span`]：`#end` 这种写法把 `#` 一起框进去，否则改名
+    /// 之后会剩下一个没有名字的 `#`。
     pub fn occurrences(&self, target: &Decl, toks: &[Token], src: &str) -> Vec<(usize, usize)> {
-        let mut spans = vec![target.name_span];
+        let declared = toks
+            .iter()
+            .find(|t| t.kind == Kind::Ident && t.span == target.name_span)
+            .map(|t| t.rename_span())
+            .unwrap_or(target.name_span);
+        let mut spans = vec![declared];
         match target.owner.as_deref() {
             Some(owner) => {
                 let class = self.class_span(owner).unwrap_or((0, usize::MAX));
@@ -610,7 +666,7 @@ impl Index {
                     if !after_dot(toks, src, i) {
                         continue;
                     }
-                    spans.push(t.span);
+                    spans.push(t.rename_span());
                 }
             }
             None => {
@@ -618,12 +674,10 @@ impl Index {
                     if t.kind != Kind::Ident || t.text(src) != target.name {
                         continue;
                     }
-                    if self
-                        .resolve(&target.name, t.span.0)
-                        .map(|d| d.name_span)
+                    if self.resolve(&target.name, t.span.0).map(|d| d.name_span)
                         == Some(target.name_span)
                     {
-                        spans.push(t.span);
+                        spans.push(t.rename_span());
                     }
                 }
             }
@@ -770,41 +824,192 @@ pub struct Builtin {
     pub detail: &'static str,
 }
 
-/// 全局环境里 Lua 标准库给的东西。不缺类型系统，先给个固定表——
-/// 补全 `pri` 能出 `print` 就够用了。
+/// 按名字查全局（Lua 标准库 + 编译器注入的 `_sun` / `_SunArray`）。
+pub fn builtin(name: &str) -> Option<&'static Builtin> {
+    BUILTINS.iter().find(|b| b.name == name)
+}
+
+/// 全局环境里给的东西。前半是 Lua 标准库（不缺类型系统，先给个固定表——
+/// 补全 `pri` 能出 `print` 就够用了），最后两条是**编译器自己注入**的全局。
 pub const BUILTINS: &[Builtin] = &[
-    Builtin { name: "print", kind: CompletionKind::Function, detail: "function print(...)" },
-    Builtin { name: "type", kind: CompletionKind::Function, detail: "function type(v)" },
-    Builtin { name: "tostring", kind: CompletionKind::Function, detail: "function tostring(v)" },
-    Builtin { name: "tonumber", kind: CompletionKind::Function, detail: "function tonumber(v)" },
-    Builtin { name: "pairs", kind: CompletionKind::Function, detail: "function pairs(t)" },
-    Builtin { name: "ipairs", kind: CompletionKind::Function, detail: "function ipairs(t)" },
-    Builtin { name: "next", kind: CompletionKind::Function, detail: "function next(t, k)" },
-    Builtin { name: "select", kind: CompletionKind::Function, detail: "function select(n, ...)" },
-    Builtin { name: "error", kind: CompletionKind::Function, detail: "function error(msg)" },
-    Builtin { name: "assert", kind: CompletionKind::Function, detail: "function assert(v, msg)" },
-    Builtin { name: "pcall", kind: CompletionKind::Function, detail: "function pcall(f, ...)" },
-    Builtin { name: "xpcall", kind: CompletionKind::Function, detail: "function xpcall(f, h, ...)" },
-    Builtin { name: "rawget", kind: CompletionKind::Function, detail: "function rawget(t, k)" },
-    Builtin { name: "rawset", kind: CompletionKind::Function, detail: "function rawset(t, k, v)" },
-    Builtin { name: "rawequal", kind: CompletionKind::Function, detail: "function rawequal(a, b)" },
-    Builtin { name: "rawlen", kind: CompletionKind::Function, detail: "function rawlen(v)  5.2+" },
-    Builtin { name: "setmetatable", kind: CompletionKind::Function, detail: "function setmetatable(t, mt)" },
-    Builtin { name: "getmetatable", kind: CompletionKind::Function, detail: "function getmetatable(t)" },
-    Builtin { name: "require", kind: CompletionKind::Function, detail: "function require(name)" },
-    Builtin { name: "load", kind: CompletionKind::Function, detail: "function load(chunk)" },
-    Builtin { name: "loadfile", kind: CompletionKind::Function, detail: "function loadfile(path)" },
-    Builtin { name: "dofile", kind: CompletionKind::Function, detail: "function dofile(path)" },
-    Builtin { name: "unpack", kind: CompletionKind::Function, detail: "function unpack(t)  5.1" },
-    Builtin { name: "collectgarbage", kind: CompletionKind::Function, detail: "function collectgarbage(opt)" },
-    Builtin { name: "math", kind: CompletionKind::Module, detail: "table math" },
-    Builtin { name: "string", kind: CompletionKind::Module, detail: "table string" },
-    Builtin { name: "table", kind: CompletionKind::Module, detail: "table table" },
-    Builtin { name: "io", kind: CompletionKind::Module, detail: "table io" },
-    Builtin { name: "os", kind: CompletionKind::Module, detail: "table os" },
-    Builtin { name: "coroutine", kind: CompletionKind::Module, detail: "table coroutine" },
-    Builtin { name: "utf8", kind: CompletionKind::Module, detail: "table utf8  5.3+" },
-    Builtin { name: "debug", kind: CompletionKind::Module, detail: "table debug" },
-    Builtin { name: "package", kind: CompletionKind::Module, detail: "table package" },
-    Builtin { name: "_G", kind: CompletionKind::Variable, detail: "table _G" },
+    Builtin {
+        name: "print",
+        kind: CompletionKind::Function,
+        detail: "function print(...)",
+    },
+    Builtin {
+        name: "type",
+        kind: CompletionKind::Function,
+        detail: "function type(v)",
+    },
+    Builtin {
+        name: "tostring",
+        kind: CompletionKind::Function,
+        detail: "function tostring(v)",
+    },
+    Builtin {
+        name: "tonumber",
+        kind: CompletionKind::Function,
+        detail: "function tonumber(v)",
+    },
+    Builtin {
+        name: "pairs",
+        kind: CompletionKind::Function,
+        detail: "function pairs(t)",
+    },
+    Builtin {
+        name: "ipairs",
+        kind: CompletionKind::Function,
+        detail: "function ipairs(t)",
+    },
+    Builtin {
+        name: "next",
+        kind: CompletionKind::Function,
+        detail: "function next(t, k)",
+    },
+    Builtin {
+        name: "select",
+        kind: CompletionKind::Function,
+        detail: "function select(n, ...)",
+    },
+    Builtin {
+        name: "error",
+        kind: CompletionKind::Function,
+        detail: "function error(msg)",
+    },
+    Builtin {
+        name: "assert",
+        kind: CompletionKind::Function,
+        detail: "function assert(v, msg)",
+    },
+    Builtin {
+        name: "pcall",
+        kind: CompletionKind::Function,
+        detail: "function pcall(f, ...)",
+    },
+    Builtin {
+        name: "xpcall",
+        kind: CompletionKind::Function,
+        detail: "function xpcall(f, h, ...)",
+    },
+    Builtin {
+        name: "rawget",
+        kind: CompletionKind::Function,
+        detail: "function rawget(t, k)",
+    },
+    Builtin {
+        name: "rawset",
+        kind: CompletionKind::Function,
+        detail: "function rawset(t, k, v)",
+    },
+    Builtin {
+        name: "rawequal",
+        kind: CompletionKind::Function,
+        detail: "function rawequal(a, b)",
+    },
+    Builtin {
+        name: "rawlen",
+        kind: CompletionKind::Function,
+        detail: "function rawlen(v)  5.2+",
+    },
+    Builtin {
+        name: "setmetatable",
+        kind: CompletionKind::Function,
+        detail: "function setmetatable(t, mt)",
+    },
+    Builtin {
+        name: "getmetatable",
+        kind: CompletionKind::Function,
+        detail: "function getmetatable(t)",
+    },
+    Builtin {
+        name: "require",
+        kind: CompletionKind::Function,
+        detail: "function require(name)",
+    },
+    Builtin {
+        name: "load",
+        kind: CompletionKind::Function,
+        detail: "function load(chunk)",
+    },
+    Builtin {
+        name: "loadfile",
+        kind: CompletionKind::Function,
+        detail: "function loadfile(path)",
+    },
+    Builtin {
+        name: "dofile",
+        kind: CompletionKind::Function,
+        detail: "function dofile(path)",
+    },
+    Builtin {
+        name: "unpack",
+        kind: CompletionKind::Function,
+        detail: "function unpack(t)  5.1",
+    },
+    Builtin {
+        name: "collectgarbage",
+        kind: CompletionKind::Function,
+        detail: "function collectgarbage(opt)",
+    },
+    Builtin {
+        name: "math",
+        kind: CompletionKind::Module,
+        detail: "table math",
+    },
+    Builtin {
+        name: "string",
+        kind: CompletionKind::Module,
+        detail: "table string",
+    },
+    Builtin {
+        name: "table",
+        kind: CompletionKind::Module,
+        detail: "table table",
+    },
+    Builtin {
+        name: "io",
+        kind: CompletionKind::Module,
+        detail: "table io",
+    },
+    Builtin {
+        name: "os",
+        kind: CompletionKind::Module,
+        detail: "table os",
+    },
+    Builtin {
+        name: "coroutine",
+        kind: CompletionKind::Module,
+        detail: "table coroutine",
+    },
+    Builtin {
+        name: "utf8",
+        kind: CompletionKind::Module,
+        detail: "table utf8  5.3+",
+    },
+    Builtin {
+        name: "debug",
+        kind: CompletionKind::Module,
+        detail: "table debug",
+    },
+    Builtin {
+        name: "package",
+        kind: CompletionKind::Module,
+        detail: "table package",
+    },
+    Builtin {
+        name: "_G",
+        kind: CompletionKind::Variable,
+        detail: "table _G",
+    },
+    Builtin {
+        name: "_sun",
+        kind: CompletionKind::Variable,
+        detail: "table _sun  — 行号映射（编译器注入）",
+    },
+    Builtin {
+        name: "_SunArray",
+        kind: CompletionKind::Class,
+        detail: "class _SunArray  — 数组字面量的元表（编译器注入）",
+    },
 ];

@@ -1,9 +1,11 @@
-use lalrpop_util::{lalrpop_mod, lexer::Token, ParseError};
 use super::solve_str::*;
+use lalrpop_util::{ParseError, lalrpop_mod, lexer::Token};
 
 lalrpop_mod!(parser, "parser.rs");
 
-pub fn parse<'input>(src: &'input str) -> Result<BlockNode, ParseError<usize, Token<'input>, &'static str>> {
+pub fn parse<'input>(
+    src: &'input str,
+) -> Result<BlockNode, ParseError<usize, Token<'input>, &'static str>> {
     let parser = parser::StartParser::new();
     parser.parse(src)
 }
@@ -11,15 +13,37 @@ pub fn parse<'input>(src: &'input str) -> Result<BlockNode, ParseError<usize, To
 #[derive(Debug, Clone)]
 pub struct Node<T> {
     pub node: T,
-    pub span: (usize, usize)
+    pub span: (usize, usize),
 }
 
 pub type StringNode = Node<String>;
 
 #[derive(Debug, Clone)]
 pub enum TwoUnitOp {
-    Pow, Mul, Div, FloorDiv, Rem, Add, Sub, Concat, LShift, RShift, BAnd, BOr, BXor,
-    GT, LT, GTE, LTE, NE, Eq, And, Or, In, RawEq, RawIn
+    Pow,
+    Mul,
+    Div,
+    FloorDiv,
+    Rem,
+    Add,
+    Sub,
+    Concat,
+    LShift,
+    RShift,
+    BAnd,
+    BOr,
+    BXor,
+    GT,
+    LT,
+    GTE,
+    LTE,
+    NE,
+    Eq,
+    And,
+    Or,
+    In,
+    RawEq,
+    RawIn,
 }
 
 pub type ExprNode = Node<Expr>;
@@ -35,22 +59,43 @@ pub enum Expr {
     Function {
         args: Vec<ArgNode>,
         ret: Option<ExprBox>,
-        body: BlockNode
+        body: BlockNode,
     },
     BNot(ExprBox),
     Not(ExprBox),
     Len(ExprBox),
     RawLen(ExprBox),
     Neg(ExprBox),
-    TwoUnitOp{lhs: ExprBox, op: TwoUnitOp, rhs: ExprBox},
-    Index{target: ExprBox, index: ExprBox},
-    Call{target: ExprBox, args: Vec<ExprNode>},
+    TwoUnitOp {
+        lhs: ExprBox,
+        op: TwoUnitOp,
+        rhs: ExprBox,
+    },
+    Index {
+        target: ExprBox,
+        index: ExprBox,
+    },
+    Call {
+        target: ExprBox,
+        args: Vec<ExprNode>,
+    },
     Var(String),
     Vararg,
-    MethodCall{target: ExprBox, name: StringNode, args: Vec<ExprNode>},
-    IfExpr{cond: ExprBox, then: ExprBox, otherwise: ExprBox},
-    Tmpl{former: Vec<(StringNode, ExprNode)>, last: StringNode},
-    Err(String)
+    MethodCall {
+        target: ExprBox,
+        name: StringNode,
+        args: Vec<ExprNode>,
+    },
+    IfExpr {
+        cond: ExprBox,
+        then: ExprBox,
+        otherwise: ExprBox,
+    },
+    Tmpl {
+        former: Vec<(StringNode, ExprNode)>,
+        last: StringNode,
+    },
+    Err(String),
 }
 
 impl Expr {
@@ -75,30 +120,46 @@ pub enum Arg {
         name: StringNode,
         optional: bool,
         r#type: Option<ExprNode>,
-        default: Option<ExprNode>
+        default: Option<ExprNode>,
     },
     Vararg {
-        r#type: Option<ExprNode>
-    }
+        r#type: Option<ExprNode>,
+    },
 }
 
 pub type AssignTargetNode = Node<AssignTarget>;
 #[derive(Debug, Clone)]
 pub enum AssignTarget {
     Var(String),
-    Index{target: ExprNode, index: ExprNode}
+    Index { target: ExprNode, index: ExprNode },
 }
 
 pub type AttrNode = Node<Attr>;
 #[derive(Debug, Clone)]
 pub enum Attr {
-    Const, Defer
+    Const,
+    Defer,
 }
 
 pub type AssignOpNode = Node<AssignOp>;
 #[derive(Debug, Clone)]
 pub enum AssignOp {
-    Pow, Mul, Div, FloorDiv, Rem, Add, Sub, Concat, LShift, RShift, BAnd, BOr, BXor, And, Or, Common
+    Pow,
+    Mul,
+    Div,
+    FloorDiv,
+    Rem,
+    Add,
+    Sub,
+    Concat,
+    LShift,
+    RShift,
+    BAnd,
+    BOr,
+    BXor,
+    And,
+    Or,
+    Common,
 }
 
 pub type TopNode = Node<Top>;
@@ -109,42 +170,45 @@ pub enum Top {
         name: StringNode,
         args: Vec<ArgNode>,
         ret: Option<ExprNode>,
-        body: BlockNode
+        body: BlockNode,
     },
     Let {
         vars: Vec<(Option<AttrNode>, StringNode, Option<ExprNode>)>,
-        values: Option<Vec<ExprNode>>
+        values: Option<Vec<ExprNode>>,
     },
     Assign {
         targets: Vec<AssignTargetNode>,
         op: AssignOpNode,
-        values: Vec<ExprNode>
+        values: Vec<ExprNode>,
     },
     Return {
-        values: Vec<ExprNode>
+        values: Vec<ExprNode>,
     },
     Break(Option<StringNode>),
     Continue(Option<StringNode>),
-    Block{label: Option<StringNode>, body: BlockNode},
+    Block {
+        label: Option<StringNode>,
+        body: BlockNode,
+    },
     If {
         chain: Vec<(ExprNode, BlockNode)>,
-        r#else: Option<BlockNode>
+        r#else: Option<BlockNode>,
     },
     While {
         label: Option<StringNode>,
         cond: ExprNode,
-        body: BlockNode
+        body: BlockNode,
     },
     RepeatUntil {
         label: Option<StringNode>,
         body: BlockNode,
-        cond: ExprNode
+        cond: ExprNode,
     },
     ForIn {
         label: Option<StringNode>,
         vars: Vec<(StringNode, Option<ExprNode>)>,
         values: Vec<ExprNode>,
-        body: BlockNode
+        body: BlockNode,
     },
     For {
         label: Option<StringNode>,
@@ -152,15 +216,42 @@ pub enum Top {
         start: ExprNode,
         end: ExprNode,
         step: Option<ExprNode>,
-        body: BlockNode
+        body: BlockNode,
     },
-    Call{target: ExprNode, args: Vec<ExprNode>},
-    MethodCall{target: ExprNode, name: StringNode, args: Vec<ExprNode>},
-    Try{try_body: BlockNode, catch: StringNode, by: Option<ExprNode>, catch_body: BlockNode},
-    Throw{value: ExprNode, offset: Option<ExprNode>},
-    Import{path: Vec<StringNode>, r#as: Option<StringNode>, items: Option<Vec<(StringNode, Option<StringNode>)>>},
-    Class{decorators: Vec<ExprNode>, name: StringNode, extends: Option<ExprNode>, members: Vec<MemberNode>},
-    Enum{name: StringNode, members: Vec<(StringNode, Option<StringNode>)>}
+    Call {
+        target: ExprNode,
+        args: Vec<ExprNode>,
+    },
+    MethodCall {
+        target: ExprNode,
+        name: StringNode,
+        args: Vec<ExprNode>,
+    },
+    Try {
+        try_body: BlockNode,
+        catch: StringNode,
+        by: Option<ExprNode>,
+        catch_body: BlockNode,
+    },
+    Throw {
+        value: ExprNode,
+        offset: Option<ExprNode>,
+    },
+    Import {
+        path: Vec<StringNode>,
+        r#as: Option<StringNode>,
+        items: Option<Vec<(StringNode, Option<StringNode>)>>,
+    },
+    Class {
+        decorators: Vec<ExprNode>,
+        name: StringNode,
+        extends: Option<ExprNode>,
+        members: Vec<MemberNode>,
+    },
+    Enum {
+        name: StringNode,
+        members: Vec<(StringNode, Option<StringNode>)>,
+    },
 }
 
 pub type MemberNode = Node<Member>;
@@ -172,14 +263,14 @@ pub enum Member {
         name: StringNode,
         args: Vec<ArgNode>,
         ret: Option<ExprNode>,
-        body: BlockNode
+        body: BlockNode,
     },
     Attr {
         is_static: bool,
         var: StringNode,
         r#type: Option<ExprNode>,
-        value: Option<ExprNode>
-    }
+        value: Option<ExprNode>,
+    },
 }
 
 pub type Block = Vec<TopNode>;

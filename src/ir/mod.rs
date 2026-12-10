@@ -29,7 +29,7 @@ mod emit;
 mod map;
 
 pub use ast::*;
-pub use emit::{generate, Emitter, Output};
+pub use emit::{Emitter, Output, generate};
 pub use map::{Mapping, Seg, SourceIndex};
 
 /// Sun 源文件里的字节区间（左闭右开）。
@@ -163,11 +163,7 @@ fn kw_stmt(s: &mut Stmt, p: &str) {
             }
             kw_block(body, p);
         }
-        StmtKind::GenericFor {
-            names,
-            exprs,
-            body,
-        } => {
+        StmtKind::GenericFor { names, exprs, body } => {
             for n in names {
                 kw_name(n, p);
             }

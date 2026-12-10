@@ -25,7 +25,7 @@ use lsp_types::{
     WorkspaceEdit,
 };
 use tower_lsp::jsonrpc::{Error, Result};
-use tower_lsp::{async_trait, Client, LanguageServer, LspService, Server};
+use tower_lsp::{Client, LanguageServer, LspService, Server, async_trait};
 
 use crate::analysis::{self, Analysis, Doc, DocumentStore};
 use crate::features;

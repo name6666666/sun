@@ -58,10 +58,7 @@ fn global(name: &str, span: ir::Span) -> ir::Expr {
 
 /// 覆盖两个 span 的最小边界（复合赋值、表字段这类合成节点用）。
 fn union(a: ir::Span, b: ir::Span) -> ir::Span {
-    ir::Span::new(
-        a.start.min(b.start) as usize,
-        a.end.max(b.end) as usize,
-    )
+    ir::Span::new(a.start.min(b.start) as usize, a.end.max(b.end) as usize)
 }
 
 /// 模板字符串的文本段入列：**空的跳过**。
@@ -372,9 +369,11 @@ impl Lowerer {
                 ir::Stmt::local(names, values, span)
             }
 
-            ast::Top::Assign { targets, op, values } => {
-                self.assign(targets, &op.node, values, span)?
-            }
+            ast::Top::Assign {
+                targets,
+                op,
+                values,
+            } => self.assign(targets, &op.node, values, span)?,
 
             ast::Top::Throw { value, offset } => {
                 // 一律走 `_G.error`：用户完全可以声明一个同名的局部 `error`
@@ -479,8 +478,7 @@ impl Lowerer {
                 let exprs = self.exprs(values)?;
                 // 循环变量遮蔽外层同名 `const`，自己可以赋值
                 let (body, frame) = self.loop_body(label.as_ref(), body, &names)?;
-                let stmt =
-                    ir::Stmt::new(ir::StmtKind::GenericFor { names, exprs, body }, span);
+                let stmt = ir::Stmt::new(ir::StmtKind::GenericFor { names, exprs, body }, span);
                 return Ok(with_done_label(vec![stmt], &frame, span));
             }
 
@@ -1089,10 +1087,7 @@ impl Lowerer {
             }
             JumpKind::Continue => {
                 self.frames[frame].cont_used = true;
-                (
-                    self.frames[frame].cont_id,
-                    self.frames[frame].cont.clone(),
-                )
+                (self.frames[frame].cont_id, self.frames[frame].cont.clone())
             }
         };
 
@@ -1187,10 +1182,8 @@ impl Lowerer {
 
         let Some(items) = items else {
             // 没有 `->`：绑到路径最后一段（`as` 给了名字就用 `as` 的）
-            let bind = alias.unwrap_or_else(|| {
-                path.last()
-                    .expect("`import` 的路径至少有一段（语法保证）")
-            });
+            let bind = alias
+                .unwrap_or_else(|| path.last().expect("`import` 的路径至少有一段（语法保证）"));
             self.declare_all([(bind.node.as_str(), false)]);
             return Ok(vec![ir::Stmt::local(
                 vec![ir::LocalName::plain(name_of(bind))],
@@ -1348,21 +1341,19 @@ impl Lowerer {
     /// 取（必要时新建）当前函数的逃逸标志变量。
     fn ret_flag(&mut self, span: ir::Span) -> ir::Name {
         let text = format!("{}ret", self.prefix);
-        let esc = self
-            .escapes
-            .last_mut()
-            .expect("逃逸标志必须在函数层里分配");
-        esc.ret.get_or_insert_with(|| ir::Name::new(text, span)).clone()
+        let esc = self.escapes.last_mut().expect("逃逸标志必须在函数层里分配");
+        esc.ret
+            .get_or_insert_with(|| ir::Name::new(text, span))
+            .clone()
     }
 
     /// 取（必要时新建）当前函数的「跳转编号」变量（见 [`Escapes::esc`]）。
     fn esc_var(&mut self, span: ir::Span) -> ir::Name {
         let text = format!("{}esc", self.prefix);
-        let esc = self
-            .escapes
-            .last_mut()
-            .expect("逃逸标志必须在函数层里分配");
-        esc.esc.get_or_insert_with(|| ir::Name::new(text, span)).clone()
+        let esc = self.escapes.last_mut().expect("逃逸标志必须在函数层里分配");
+        esc.esc
+            .get_or_insert_with(|| ir::Name::new(text, span))
+            .clone()
     }
 
     /// try 语句的收尾：把 `{prefix}ret` / `{prefix}esc` 变成真正的跳转。
@@ -1964,11 +1955,7 @@ fn default_guard(name: ir::Name, value: ir::Expr, span: ir::Span) -> ir::Stmt {
 
     ir::Stmt::new(
         ir::StmtKind::If {
-            arms: vec![ir::Arm {
-                cond,
-                body,
-                span,
-            }],
+            arms: vec![ir::Arm { cond, body, span }],
             else_block: None,
         },
         span,
@@ -1977,7 +1964,11 @@ fn default_guard(name: ir::Name, value: ir::Expr, span: ir::Span) -> ir::Stmt {
 
 /// `标志 = 值`，一句赋值。
 fn set_flag(flag: ir::Name, value: ir::Expr, span: ir::Span) -> ir::Stmt {
-    ir::Stmt::assign(vec![ir::Expr::name(flag.text, flag.span)], vec![value], span)
+    ir::Stmt::assign(
+        vec![ir::Expr::name(flag.text, flag.span)],
+        vec![value],
+        span,
+    )
 }
 
 /// `obj.field = value`（字段名是字符串，关键字会被 printer 写成 `obj["end"]`）。
@@ -2002,9 +1993,9 @@ impl EnumValue {
                 .map(EnumValue::Float)
                 .map_err(|_| Error::new(format!("枚举值 `{}` 不是合法的数字", text), span))
         } else {
-            text.parse::<i64>().map(EnumValue::Int).map_err(|_| {
-                Error::new(format!("枚举值 `{}` 超出 64 位整数范围", text), span)
-            })
+            text.parse::<i64>()
+                .map(EnumValue::Int)
+                .map_err(|_| Error::new(format!("枚举值 `{}` 超出 64 位整数范围", text), span))
         }
     }
 
@@ -2185,16 +2176,9 @@ fn prepend_escape_locals(block: &mut ir::Block, esc: &Escapes) {
 ///
 /// 放在构造**外面**：`::done::` 之后的语句就是 `break` 之后的下一句，
 /// 从构造里往外 `goto` 是合法的（只跳出作用域，不跳进去）。
-fn with_done_label(
-    mut stmts: Vec<ir::Stmt>,
-    frame: &Frame,
-    span: ir::Span,
-) -> Vec<ir::Stmt> {
+fn with_done_label(mut stmts: Vec<ir::Stmt>, frame: &Frame, span: ir::Span) -> Vec<ir::Stmt> {
     if frame.done_used {
-        stmts.push(ir::Stmt::new(
-            ir::StmtKind::Label(frame.done.clone()),
-            span,
-        ));
+        stmts.push(ir::Stmt::new(ir::StmtKind::Label(frame.done.clone()), span));
     }
     stmts
 }
@@ -2214,9 +2198,9 @@ fn top_uses_vararg(top: &ast::TopNode) -> bool {
         ast::Top::Let { values, .. } => values
             .as_ref()
             .map_or(false, |vs| vs.iter().any(uses_vararg)),
-        ast::Top::Assign { targets, values, .. } => {
-            targets.iter().any(target_uses_vararg) || values.iter().any(uses_vararg)
-        }
+        ast::Top::Assign {
+            targets, values, ..
+        } => targets.iter().any(target_uses_vararg) || values.iter().any(uses_vararg),
         ast::Top::Return { values } => values.iter().any(uses_vararg),
         // `throw ...;` 在 try 体里同样要透传 `...`
         ast::Top::Throw { value, offset } => {
@@ -2233,9 +2217,7 @@ fn top_uses_vararg(top: &ast::TopNode) -> bool {
                 || r#else.as_ref().map_or(false, block_uses_vararg)
         }
         ast::Top::While { cond, body, .. } => uses_vararg(cond) || block_uses_vararg(body),
-        ast::Top::RepeatUntil { body, cond, .. } => {
-            block_uses_vararg(body) || uses_vararg(cond)
-        }
+        ast::Top::RepeatUntil { body, cond, .. } => block_uses_vararg(body) || uses_vararg(cond),
         ast::Top::ForIn { values, body, .. } => {
             values.iter().any(uses_vararg) || block_uses_vararg(body)
         }
@@ -2292,9 +2274,7 @@ fn top_uses_vararg(top: &ast::TopNode) -> bool {
 fn target_uses_vararg(target: &ast::AssignTargetNode) -> bool {
     match &target.node {
         ast::AssignTarget::Var(_) => false,
-        ast::AssignTarget::Index { target, index } => {
-            uses_vararg(target) || uses_vararg(index)
-        }
+        ast::AssignTarget::Index { target, index } => uses_vararg(target) || uses_vararg(index),
     }
 }
 

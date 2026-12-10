@@ -17,6 +17,7 @@ use lsp_types::{
 };
 
 use crate::analysis::Analysis;
+use crate::docs;
 use crate::imports;
 use crate::lexer::{self, Kind};
 use crate::symbols::{self, CompletionKind, Decl, DeclKind};
@@ -118,7 +119,13 @@ pub fn completion(analysis: &Analysis, src: &str, at: usize) -> Vec<CompletionIt
             label: builtin.name.to_string(),
             kind: Some(match builtin.kind {
                 CompletionKind::Function => CompletionItemKind::FUNCTION,
+                CompletionKind::Method => CompletionItemKind::METHOD,
+                CompletionKind::Property => CompletionItemKind::PROPERTY,
+                CompletionKind::Class => CompletionItemKind::CLASS,
+                CompletionKind::Enum => CompletionItemKind::ENUM,
+                CompletionKind::EnumMember => CompletionItemKind::ENUM_MEMBER,
                 CompletionKind::Module => CompletionItemKind::MODULE,
+                CompletionKind::Constant => CompletionItemKind::CONSTANT,
                 _ => CompletionItemKind::VARIABLE,
             }),
             detail: Some(builtin.detail.to_string()),
@@ -172,16 +179,25 @@ fn completion_kind(kind: DeclKind) -> CompletionItemKind {
 // ---------------------------------------------------------------------------
 
 /// 名字在光标处指向哪个声明。成员位置（`.x` / `:x`）查成员表，其余查作用域。
-fn decl_at<'a>(analysis: &'a Analysis, src: &str, at: usize) -> Option<(&'a Decl, &'a lexer::Token)> {
+fn decl_at<'a>(
+    analysis: &'a Analysis,
+    src: &str,
+    at: usize,
+) -> Option<(&'a Decl, &'a lexer::Token)> {
     let i = lexer::ident_touching(&analysis.toks, at)?;
+    let decl = decl_for(analysis, src, i)?;
+    Some((decl, &analysis.toks[i]))
+}
+
+/// 第 `i` 个（标识符）token 指向哪个声明。
+fn decl_for<'a>(analysis: &'a Analysis, src: &str, i: usize) -> Option<&'a Decl> {
     let token = &analysis.toks[i];
     let name = token.text(src);
-    let decl = if lexer::after_dot(&analysis.toks, src, i) {
+    if lexer::after_dot(&analysis.toks, src, i) {
         analysis.index.resolve_member(name, token.span.0)
     } else {
         analysis.index.resolve(name, token.span.0)
-    };
-    decl.map(|d| (d, token))
+    }
 }
 
 pub fn definition(
@@ -198,9 +214,11 @@ pub fn definition(
             return Some(GotoDefinitionResponse::Scalar(location));
         }
     }
-    Some(GotoDefinitionResponse::Scalar(
-        analysis.lines.location(uri, src, decl.name_span),
-    ))
+    Some(GotoDefinitionResponse::Scalar(analysis.lines.location(
+        uri,
+        src,
+        decl.name_span,
+    )))
 }
 
 pub fn references(
@@ -223,20 +241,30 @@ pub fn references(
 }
 
 /// 能不能改、改的是哪一段。返回 `Err(人话)` 给客户端弹提示。
-pub fn prepare_rename(analysis: &Analysis, src: &str, at: usize) -> Result<PrepareRenameResponse, String> {
+///
+/// 返回的 range **必须是光标底下那个 token**，不能是定义处：客户端会检查
+/// 「给你的范围里得包含光标位置」，拿定义处的范围回它，在引用处重命名就会被
+/// 直接判为无效（只能回定义处改）。
+pub fn prepare_rename(
+    analysis: &Analysis,
+    src: &str,
+    at: usize,
+) -> Result<PrepareRenameResponse, String> {
     let Some(i) = lexer::ident_touching(&analysis.toks, at) else {
         return Err("这里不是标识符，没法重命名".to_string());
     };
     let token = &analysis.toks[i];
     let name = token.text(src);
-    let Some((decl, _)) = decl_at(analysis, src, at) else {
-        return Err(format!("`{name}` 没有对应的声明（可能是 Lua 全局），没法重命名"));
+    let Some(decl) = decl_for(analysis, src, i) else {
+        return Err(format!(
+            "`{name}` 没有对应的声明（可能是 Lua 全局或编译器注入的名字），没法重命名"
+        ));
     };
     if decl.implicit {
         return Err("`self` 是方法体里隐式提供的参数，不能重命名".to_string());
     }
     Ok(PrepareRenameResponse::RangeWithPlaceholder {
-        range: analysis.lines.range(src, decl.name_span),
+        range: analysis.lines.range(src, token.rename_span()),
         placeholder: name.to_string(),
     })
 }
@@ -248,6 +276,8 @@ pub fn rename(
     new_name: &str,
     uri: &Url,
 ) -> Result<WorkspaceEdit, String> {
+    // 允许用户顺手把 `#` 一起打进来（那是它在源码里的样子），但存下来的名字不带它
+    let new_name = new_name.trim_start_matches('#');
     if !is_valid_name(new_name) {
         return Err(format!("`{new_name}` 不是合法的 Sun 标识符"));
     }
@@ -255,13 +285,17 @@ pub fn rename(
         return Err("这里不是标识符，没法重命名".to_string());
     };
     let name = analysis.toks[i].text(src);
-    let Some((decl, _)) = decl_at(analysis, src, at) else {
-        return Err(format!("`{name}` 没有对应的声明（可能是 Lua 全局），没法重命名"));
+    let Some(decl) = decl_for(analysis, src, i) else {
+        return Err(format!(
+            "`{name}` 没有对应的声明（可能是 Lua 全局或编译器注入的名字），没法重命名"
+        ));
     };
     if decl.implicit {
         return Err("`self` 是方法体里隐式提供的参数，不能重命名".to_string());
     }
 
+    // 出现位置的区间已经按 `rename_span` 处理过（`#if` 会把 `#` 一起框进去），
+    // 所以这里统一写裸名字就行。
     let edits: Vec<TextEdit> = analysis
         .index
         .occurrences(decl, &analysis.toks, src)
@@ -347,17 +381,99 @@ fn symbol_kind(kind: DeclKind) -> SymbolKind {
     }
 }
 
+/// 悬浮提示。三种来源，按「离用户最近」的顺序找：
+///
+/// 1. 光标底下是**关键字** → 关键字文档（语法骨架 + 说明 + 示例）；
+/// 2. 是标识符、且能解析到本地声明 → **源码里的定义头**（`function update(dt) {`），
+///    再补上是哪一类、属于哪个类、来自哪个模块；
+/// 3. 解析不到声明 → 编译器注入的全局（`_sun` / `_SunArray`）或 Lua 标准库；
+///    还不中就看它是不是 `#关键字` 那种逃生写法，把关键字的说明给出来。
 pub fn hover(analysis: &Analysis, src: &str, at: usize) -> Option<Hover> {
-    let (decl, token) = decl_at(analysis, src, at)?;
-    let origin = match &decl.origin {
-        Some(module) => format!("\n\n来自 `import {module}`"),
-        None => String::new(),
+    let i = lexer::token_touching(&analysis.toks, at)?;
+    let token = &analysis.toks[i];
+    let (markdown, span) = match token.kind {
+        Kind::Keyword => (
+            keyword_markdown(docs::keyword(token.text(src))?),
+            token.span,
+        ),
+        Kind::Ident => ident_hover(analysis, src, i)?,
+        _ => return None,
     };
     Some(Hover {
         contents: HoverContents::Markup(MarkupContent {
             kind: MarkupKind::Markdown,
-            value: format!("```sun\n{}\n```{}", decl.detail(), origin),
+            value: markdown,
         }),
-        range: Some(analysis.lines.range(src, token.span)),
+        range: Some(analysis.lines.range(src, span)),
     })
+}
+
+/// 标识符的悬浮：`(markdown, 高亮区间)`。
+fn ident_hover(analysis: &Analysis, src: &str, i: usize) -> Option<(String, (usize, usize))> {
+    let token = &analysis.toks[i];
+    let name = token.text(src);
+
+    if let Some(decl) = decl_for(analysis, src, i) {
+        return Some((decl_markdown(decl, token.escaped), token.span));
+    }
+    if let Some(builtin) = symbols::builtin(name) {
+        // 有专门文档的（`_sun` / `_SunArray`）连同说明一起给；其余（Lua 标准库）
+        // 只有一行签名——它们的用法在 Lua 手册里，这里不重复编一遍。
+        let out = match docs::global(name) {
+            Some(global) => format!(
+                "{}\n\n{}\n\n{}\n\n*编译器注入的全局：源码里没有声明，但生成的 Lua 一定有*",
+                fenced(global.signature),
+                global.body,
+                fenced(global.example)
+            ),
+            None => fenced(builtin.detail),
+        };
+        return Some((out, token.span));
+    }
+    // `#if` 这种写法：名字本身是关键字，但这里是当标识符用的
+    if let Some(keyword) = docs::keyword(name) {
+        let mut out = keyword_markdown(keyword);
+        if token.escaped {
+            out.push_str("\n\n---\n`#` 前缀：让关键字可以当标识符用（这里是名字，不是语句）。");
+        }
+        return Some((out, token.span));
+    }
+    None
+}
+
+/// 本地声明的悬浮：定义头的源码 + 归属信息。
+fn decl_markdown(decl: &Decl, escaped: bool) -> String {
+    let mut out = fenced(&decl.detail());
+
+    let mut facts: Vec<String> = vec![format!("`{}`", decl.kind.keyword())];
+    if let Some(owner) = &decl.owner {
+        facts.push(format!("属于 `{owner}`"));
+    }
+    if let Some(module) = &decl.origin {
+        facts.push(format!("来自 `import {module}`"));
+    }
+    out.push_str("\n\n");
+    out.push_str(&facts.join(" · "));
+    if escaped {
+        out.push_str("\n\n`#` 前缀：这个名字本身是关键字，`#` 是让它能当标识符用的逃生写法。");
+    }
+    out
+}
+
+/// 关键字文档：标题 + 说明 + 写法 + 示例（示例走 `sun` 代码块，客户端会给它染色）。
+fn keyword_markdown(keyword: &docs::Keyword) -> String {
+    let mut out = format!(
+        "### `{}` — {}\n\n{}\n\n**写法**：`{}`",
+        keyword.name, keyword.title, keyword.body, keyword.syntax
+    );
+    if !keyword.example.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(&fenced(keyword.example));
+    }
+    out
+}
+
+/// 包成 `sun` 代码块。文档里的代码和编辑器里的代码用同一套染色。
+fn fenced(code: &str) -> String {
+    format!("```sun\n{}\n```", code.trim_end())
 }

@@ -32,6 +32,7 @@
 //! * `server` 协议层（`tower_lsp::LanguageServer`）。
 
 mod analysis;
+mod docs;
 mod features;
 mod imports;
 mod lexer;

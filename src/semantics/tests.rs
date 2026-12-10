@@ -77,7 +77,11 @@ fn const_check_respects_shadowing() {
 #[test]
 fn defer_needs_var_attrs() {
     let msg = err_no_attrs("let defer f = open();");
-    assert!(msg.contains("defer") && msg.contains("变量属性"), "实际消息：{}", msg);
+    assert!(
+        msg.contains("defer") && msg.contains("变量属性"),
+        "实际消息：{}",
+        msg
+    );
     // `const` 不受影响，只是降级
     assert_eq!(lua_no_attrs("let const x = 1;"), "local x = 1\n");
 }
@@ -107,7 +111,10 @@ fn in_is_a_membership_test() {
         "local r = t[k] ~= nil == true\n"
     );
     // 链式：`a in b in c` = `(a in b) in c`
-    assert_eq!(lua("let r = a in b in c;"), "local r = c[b[a] ~= nil] ~= nil\n");
+    assert_eq!(
+        lua("let r = a in b in c;"),
+        "local r = c[b[a] ~= nil] ~= nil\n"
+    );
     assert_eq!(
         lua("if k in t { print(1); }"),
         "if t[k] ~= nil then\n    print(1)\nend\n"
@@ -195,9 +202,12 @@ fn raw_len_lowers_to_rawlen() {
         "local n = _G.rawlen(\"ab\")\n"
     );
     // 真编译（有 path）时多的是 `_SunArray` + `_sun` 两段，没有 `_SunRawLen`
-    let used = emit("let n = raw oneofnonnegativeintborderorstrlenof \"ab\";", "test.sun")
-        .unwrap()
-        .code;
+    let used = emit(
+        "let n = raw oneofnonnegativeintborderorstrlenof \"ab\";",
+        "test.sun",
+    )
+    .unwrap()
+    .code;
     assert!(!used.contains("_SunRawLen"));
 }
 
@@ -285,7 +295,10 @@ fn loops() {
     // 裸 `do` 块
     assert_eq!(lua("do {}"), "do\nend\n");
     assert_eq!(lua("for i = 0 -> 10 by 2 {}"), "for i = 0, 10, 2 do\nend\n");
-    assert_eq!(lua("for k, v in pairs(t) {}"), "for k, v in pairs(t) do\nend\n");
+    assert_eq!(
+        lua("for k, v in pairs(t) {}"),
+        "for k, v in pairs(t) do\nend\n"
+    );
 }
 
 #[test]
@@ -325,9 +338,15 @@ fn functions_are_always_local() {
     // 函数声明一律降成 `local function`，不再污染 `_G`
     assert_eq!(lua("function f(a, b) {}"), "local function f(a, b)\nend\n");
     assert_eq!(lua("function f(...) {}"), "local function f(...)\nend\n");
-    assert_eq!(lua("let f = function(a) {};"), "local f = function(a)\nend\n");
+    assert_eq!(
+        lua("let f = function(a) {};"),
+        "local f = function(a)\nend\n"
+    );
     // 返回类型 / 形参类型都丢掉
-    assert_eq!(lua("function f(a: 1) -> 2 {}"), "local function f(a)\nend\n");
+    assert_eq!(
+        lua("function f(a: 1) -> 2 {}"),
+        "local function f(a)\nend\n"
+    );
     // 嵌套声明也是局部的
     assert_eq!(
         lua("function outer() { function inner() {} }"),
@@ -359,10 +378,7 @@ fn optional_and_default_are_exclusive() {
     );
 
     // 两者同写（带不带类型标注）都要报错
-    for src in [
-        "function f(a? = 1) {}",
-        "function f(a?: 1 = 2) {}",
-    ] {
+    for src in ["function f(a? = 1) {}", "function f(a?: 1 = 2) {}"] {
         let msg = err(src);
         assert!(msg.contains("可选参数"), "{} → {}", src, msg);
     }
@@ -373,7 +389,10 @@ fn optional_and_default_are_exclusive() {
         Err(e) => e,
         Ok(_) => panic!("本该报错却成功了：{}", src),
     };
-    assert_eq!(&src[e.span().start as usize..e.span().end as usize], "a? = 1");
+    assert_eq!(
+        &src[e.span().start as usize..e.span().end as usize],
+        "a? = 1"
+    );
 }
 
 #[test]
@@ -551,7 +570,10 @@ fn array_index_assignment_cannot_add() {
         assert!(!r.status.success(), "下标新增应该报错，但跑成功了");
         // 文案用 ASCII：luajit 在 Windows 控制台按 GBK 输出，中文会乱码
         let msg = String::from_utf8_lossy(&r.stderr);
-        assert!(msg.contains("cannot add an element by index"), "报错文案不对：{msg}");
+        assert!(
+            msg.contains("cannot add an element by index"),
+            "报错文案不对：{msg}"
+        );
     }
 }
 
@@ -675,7 +697,10 @@ fn array_class_is_always_injected() {
     }
     // 内存里编译（不给 path）仍然什么都不注入：那份输出是给人看代码的
     let bare = emit("let x = 1;", "").unwrap().code;
-    assert!(!bare.contains("_SunArray") && !bare.contains("_sun"), "{bare}");
+    assert!(
+        !bare.contains("_SunArray") && !bare.contains("_sun"),
+        "{bare}"
+    );
 }
 
 /// 注入内容**全部压在第 1 行**：用户代码从第 2 行开始。
@@ -692,7 +717,11 @@ fn injection_fits_on_the_first_line() {
     // 注入段是给机器看的：不带注释、不带换行
     assert!(!first.contains("--"), "{}", first);
     // 第 2 行就是第一句用户代码，整个文件只有 3 行
-    assert!(out.code.starts_with(&format!("{first}\nlocal a")), "{}", out.code);
+    assert!(
+        out.code.starts_with(&format!("{first}\nlocal a")),
+        "{}",
+        out.code
+    );
     assert_eq!(out.code.lines().count(), 3, "{}", out.code);
 
     // 映射表跟着下移：查到的是 Sun 里的位置，不是 Lua 行号
@@ -720,7 +749,9 @@ fn one_line_prelude_loads_under_luajit() {
             out.code
         );
         assert_eq!(
-            String::from_utf8_lossy(&r.stdout).replace("\r\n", "\n").trim(),
+            String::from_utf8_lossy(&r.stdout)
+                .replace("\r\n", "\n")
+                .trim(),
             "2\t1,2"
         );
     }
@@ -729,7 +760,10 @@ fn one_line_prelude_loads_under_luajit() {
 #[test]
 fn unary_ops() {
     assert_eq!(lua("let a = !b;"), "local a = not b\n");
-    assert_eq!(lua("let a = oneofnonnegativeintborderorstrlenof t;"), "local a = #t\n");
+    assert_eq!(
+        lua("let a = oneofnonnegativeintborderorstrlenof t;"),
+        "local a = #t\n"
+    );
     assert_eq!(lua("let a = -b;"), "local a = -b\n");
     assert_eq!(lua("let a = ~b;"), "local a = ~b\n");
 }
@@ -812,7 +846,10 @@ fn template_drops_empty_segments() {
     // 只有一段插值时连 `..` 都不用
     assert_eq!(lua("let s = `$a$`;"), "local s = _G.tostring(a)\n");
     // 结尾的空文本段同样丢掉
-    assert_eq!(lua("let s = `a$x$`;"), "local s = \"a\" .. _G.tostring(x)\n");
+    assert_eq!(
+        lua("let s = `a$x$`;"),
+        "local s = \"a\" .. _G.tostring(x)\n"
+    );
 }
 
 /// 原始模板 `raw` + 反引号：普通转义不还原，但定界符相关的两个仍然要还原
@@ -1037,7 +1074,9 @@ fn mapping_points_back_to_sun() {
 
 /// 某个子串在生成的 Lua 里的 `(行, 列)`，都 1 基。
 fn lua_pos(code: &str, needle: &str) -> (u32, u32) {
-    let idx = code.find(needle).unwrap_or_else(|| panic!("找不到 `{}`", needle));
+    let idx = code
+        .find(needle)
+        .unwrap_or_else(|| panic!("找不到 `{}`", needle));
     let before = &code[..idx];
     let line = before.matches('\n').count() as u32 + 1;
     let col = before.rsplit('\n').next().unwrap().chars().count() as u32 + 1;
@@ -1053,11 +1092,7 @@ fn error_carries_file_path() {
     };
     assert_eq!(e.path(), Some("examples/a.sun"));
     let rendered = e.render(src);
-    assert!(
-        rendered.starts_with("examples/a.sun:1:"),
-        "{}",
-        rendered
-    );
+    assert!(rendered.starts_with("examples/a.sun:1:"), "{}", rendered);
     assert!(rendered.contains(e.message()), "{}", rendered);
 
     // 不给路径时退回 `行:列: 消息`
@@ -1095,11 +1130,16 @@ fn injects_transform_line() {
         prelude
     );
     // 用户代码严格从第 2 行开始
-    assert!(out.code.starts_with(&format!("{}\nlocal x", prelude)), "{}", out.code);
+    assert!(
+        out.code.starts_with(&format!("{}\nlocal x", prelude)),
+        "{}",
+        out.code
+    );
     // 全局表按需新建，条目里是 path + transformLine
     assert!(out.code.contains("if _G._sun==nil then"), "{}", out.code);
     assert!(
-        out.code.contains(r#"_G._sun[file]={path="a.sun",transformLine=transformLine}"#),
+        out.code
+            .contains(r#"_G._sun[file]={path="a.sun",transformLine=transformLine}"#),
         "{}",
         out.code
     );
@@ -1148,9 +1188,7 @@ fn sun_table_keeps_every_file() {
     let b = dir.join("b.lua");
     // 每个文件里留一个函数：它自己向 debug 要 source，再拿 source 下标查 `_sun`
     let probe = |name: &str| {
-        format!(
-            r#"{name} = function() {{ return _sun[debug.getinfo(1, "S").source].path; }};"#
-        )
+        format!(r#"{name} = function() {{ return _sun[debug.getinfo(1, "S").source].path; }};"#)
     };
     std::fs::write(&a, emit(&probe("who_a"), "a.sun").unwrap().code).unwrap();
     std::fs::write(&b, emit(&probe("who_b"), "b.sun").unwrap().code).unwrap();
@@ -1184,7 +1222,12 @@ let s = add(1, 2);
 "#;
     let out = emit(src, "lib/sun/add.sun").unwrap();
     let (line, _) = lua_pos(&out.code, "a + b");
-    let prog = format!("{}\n{}\nprint(_e.transformLine({}))", out.code, sun_entry(), line);
+    let prog = format!(
+        "{}\n{}\nprint(_e.transformLine({}))",
+        out.code,
+        sun_entry(),
+        line
+    );
     if let Some(r) = luajit(&prog) {
         assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
         let stdout = String::from_utf8_lossy(&r.stdout).replace("\r\n", "\n");
@@ -1198,7 +1241,11 @@ fn map_json_carries_file() {
     let src = "let x = 1;\n";
     let out = emit(src, "b.sun").unwrap();
     let json = out.map_json(src);
-    assert!(json.starts_with("{\"version\":2,\"file\":\"b.sun\""), "{}", json);
+    assert!(
+        json.starts_with("{\"version\":2,\"file\":\"b.sun\""),
+        "{}",
+        json
+    );
     // prelude 顶下去后，最小行号已经大于 1
     assert!(!json.contains("\"gl\":1,"), "{}", json);
 }
@@ -1208,11 +1255,7 @@ fn map_json_carries_file() {
 fn windows_path_is_escaped() {
     let src = "let x = 1;\n";
     let out = emit(src, r"src\main.sun").unwrap();
-    assert!(
-        out.code.contains(r#"path="src\\main.sun""#),
-        "{}",
-        out.code
-    );
+    assert!(out.code.contains(r#"path="src\\main.sun""#), "{}", out.code);
     assert!(
         out.map_json(src).contains(r#""file":"src\\main.sun""#),
         "{}",
@@ -1366,7 +1409,6 @@ print(n);
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // try / catch [by h]
 //
@@ -1461,9 +1503,15 @@ function f() {
 "#);
     // 闭包里的 `return` 只能退回闭包，所以要存表 + 在外面重新返回
     assert!(out.contains("local __sun_internal_ret"), "{}", out);
-    assert!(out.contains("__sun_internal_ret = {n = 2, 1, 2}"), "{}", out);
     assert!(
-        out.contains("return (_G.table.unpack or _G.unpack)(__sun_internal_ret, 1, __sun_internal_ret.n)"),
+        out.contains("__sun_internal_ret = {n = 2, 1, 2}"),
+        "{}",
+        out
+    );
+    assert!(
+        out.contains(
+            "return (_G.table.unpack or _G.unpack)(__sun_internal_ret, 1, __sun_internal_ret.n)"
+        ),
         "{}",
         out
     );
@@ -1771,10 +1819,7 @@ do {
 print("kd", k);
 "#;
     if let Some(stdout) = run(src) {
-        assert_eq!(
-            stdout,
-            "a-ret\nn\t1\ntail\t1\nend\t3\nk\t1\nk\t3\nkd\t4"
-        );
+        assert_eq!(stdout, "a-ret\nn\t1\ntail\t1\nend\t3\nk\t1\nk\t3\nkd\t4");
     }
 }
 
@@ -1850,7 +1895,10 @@ try { try { boom("x"); } catch (e) { push("8inner"); } push("8after-inner"); } c
         "--- node stderr ---\n{}",
         String::from_utf8_lossy(&r.stderr)
     );
-    let js = String::from_utf8_lossy(&r.stdout).replace("\r\n", "\n").trim().to_string();
+    let js = String::from_utf8_lossy(&r.stdout)
+        .replace("\r\n", "\n")
+        .trim()
+        .to_string();
     let Some(sun) = run(sun_src) else { return };
     assert_eq!(sun, js, "\n--- Sun ---\n{}\n--- JS ---\n{}", sun, js);
 }
@@ -1994,12 +2042,18 @@ print(ok, err == t);
 #[test]
 fn import_binds_last_path_segment() {
     assert_eq!(lua("import a.b.c;"), "local c = _G.require(\"a.b.c\")\n");
-    assert_eq!(lua("import utils;"), "local utils = _G.require(\"utils\")\n");
+    assert_eq!(
+        lua("import utils;"),
+        "local utils = _G.require(\"utils\")\n"
+    );
 }
 
 #[test]
 fn import_as_renames() {
-    assert_eq!(lua("import a.b.c as m;"), "local m = _G.require(\"a.b.c\")\n");
+    assert_eq!(
+        lua("import a.b.c as m;"),
+        "local m = _G.require(\"a.b.c\")\n"
+    );
 }
 
 /// 带 `->`：模块只取一次，各项按字段名取出来。
@@ -2083,9 +2137,7 @@ f();
         assert_eq!(stdout, "outer\tinner");
     }
     // 内层抛的错只会被内层 catch 接一次，修改后再抛出去，外层直接收
-    let out = lua(
-        r#"try { try { throw "a"; } catch e { throw "b"; } } catch e2 { print(e2); }"#,
-    );
+    let out = lua(r#"try { try { throw "a"; } catch e { throw "b"; } } catch e2 { print(e2); }"#);
     // 两层 try = 两个 pcall，不是三层
     assert_eq!(out.matches("_G.pcall(").count(), 2, "{}", out);
 }
@@ -2169,8 +2221,16 @@ fn import_temp_names_are_unique() {
         "{}",
         out
     );
-    assert!(out.contains("local x = __sun_internal_import1.x"), "{}", out);
-    assert!(out.contains("local y = __sun_internal_import2.y"), "{}", out);
+    assert!(
+        out.contains("local x = __sun_internal_import1.x"),
+        "{}",
+        out
+    );
+    assert!(
+        out.contains("local y = __sun_internal_import2.y"),
+        "{}",
+        out
+    );
 }
 
 /// 拿多个项时 `require` 只调一次（模块返回 `nil` 时多次调会重复执行）。
@@ -2211,12 +2271,7 @@ fn import_inside_function_is_local() {
     let out = lua("function g() { import a.b.c; return c; }");
     assert!(out.contains("local c = _G.require(\"a.b.c\")"), "{}", out);
     // 只有函数里那一处声明，顶层没有再冒一个出来
-    assert_eq!(
-        out.matches("local c = _G.require").count(),
-        1,
-        "{}",
-        out
-    );
+    assert_eq!(out.matches("local c = _G.require").count(), 1, "{}", out);
 }
 
 /// 不写偏移时 `error` 的默认 level 1 指向 throw 自己那行——位置能映射回 Sun。
@@ -2321,16 +2376,18 @@ fn internal_prefix_avoids_user_identifiers() {
 /// 类就落成「普通表 + 元表」：名字先声明、再赋表，`new` 造实例后一定返回 self。
 #[test]
 fn class_lowers_to_table_and_metatable() {
-    let out = lua(
-        r#"class Test { init(a) { self.a = a; } }
-class Child extends Test { static a = 0; b = 2; static foo(x) { return x; } }"#,
-    );
+    let out = lua(r#"class Test { init(a) { self.a = a; } }
+class Child extends Test { static a = 0; b = 2; static foo(x) { return x; } }"#);
 
     // 名字先声明、再填内容：把函数塞进表字面量时 `Child` 会绑到外层同名变量
     assert!(out.contains("local Child\nChild = {}"), "{}", out);
     assert!(out.contains("Child.__index = Child"), "{}", out);
     // extends 只求值一次，元表和字段链共用这个局部
-    assert!(out.contains("local __sun_internal_super1 = Test"), "{}", out);
+    assert!(
+        out.contains("local __sun_internal_super1 = Test"),
+        "{}",
+        out
+    );
     assert!(
         out.contains("_G.setmetatable(Child, __sun_internal_super1)"),
         "{}",
@@ -2687,7 +2744,11 @@ print("end");
     assert!(out.contains("::__sun_internal_continue0::"), "{}", out);
     assert!(out.contains("goto __sun_internal_done2"), "{}", out);
     // `break` 的落点在循环外面
-    assert!(out.contains("::__sun_internal_done2::\nprint(\"end\")"), "{}", out);
+    assert!(
+        out.contains("::__sun_internal_done2::\nprint(\"end\")"),
+        "{}",
+        out
+    );
     if let Some(stdout) = run(src) {
         assert_eq!(stdout, "a\t0\t0\na\t1\t0\na\t2\t0\nmid\nb\nend");
     }

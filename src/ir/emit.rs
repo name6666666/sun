@@ -9,9 +9,9 @@
 
 use std::fmt::Write as _;
 
+use super::Span;
 use super::ast::*;
 use super::map::{Mapping, Seg};
-use super::Span;
 
 /// 生成结果。
 pub struct Output {
@@ -118,7 +118,9 @@ fn position_helper(path: &str, rows: &[[u32; 8]], delta: u32) -> String {
     //
     // `end do` 之间**不能写分号**：`do ;` 里的裸 `;` 是 Lua 5.2 才允许的空语句，
     // Lua 5.1 / LuaJIT（LÖVE 里那个严格 5.1 模式）会报 `unexpected symbol near ';'`。
-    s.push_str("if _G._sun==nil then _G._sun={} end do local function transformLine(line) local segs={");
+    s.push_str(
+        "if _G._sun==nil then _G._sun={} end do local function transformLine(line) local segs={",
+    );
     for r in rows {
         // 一行 8 个数：Lua 起止行列、Sun 起止行列……翻行只用到行，列留着给调试
         let _ = write!(
@@ -440,11 +442,7 @@ impl Emitter {
                 self.write("end");
             }
 
-            StmtKind::GenericFor {
-                names,
-                exprs,
-                body,
-            } => {
+            StmtKind::GenericFor { names, exprs, body } => {
                 self.write("for ");
                 for (i, n) in names.iter().enumerate() {
                     if i > 0 {
@@ -678,9 +676,11 @@ impl Emitter {
     /// 不是 `Name` / `Index` / `Call` / `Method` 的要加括号，否则 `a + b.c` 会拼错。
     fn prefix(&mut self, e: &Expr) {
         match &e.kind {
-            ExprKind::Name(_) | ExprKind::Index { .. } | ExprKind::Call { .. } | ExprKind::Method { .. } | ExprKind::Paren(_) => {
-                self.expr_ctx(e, 0)
-            }
+            ExprKind::Name(_)
+            | ExprKind::Index { .. }
+            | ExprKind::Call { .. }
+            | ExprKind::Method { .. }
+            | ExprKind::Paren(_) => self.expr_ctx(e, 0),
             _ => {
                 self.write("(");
                 self.expr_ctx(e, 0);

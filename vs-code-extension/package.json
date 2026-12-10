@@ -2,7 +2,7 @@
   "name": "sun",
   "displayName": "Sun",
   "description": "Sun 语言支持：语义染色、补全、跳转、重命名（后端是 Rust 写的 sun-lsp-server）",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "sun-lang",
   "engines": {
     "vscode": "^1.91.0"

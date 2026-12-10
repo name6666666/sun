@@ -14,9 +14,9 @@
 
 use lsp_types::{SemanticToken, SemanticTokenModifier, SemanticTokenType, SemanticTokensLegend};
 
-use crate::lexer::{after_dot, followed_by_call, Kind, Token};
-use crate::symbols::{DeclKind, Index};
-use crate::text::{utf16_len, LineIndex};
+use crate::lexer::{Kind, Token, after_dot, followed_by_call};
+use crate::symbols::{self, CompletionKind, DeclKind, Index};
+use crate::text::{LineIndex, utf16_len};
 
 /// token 类型表。下标就是协议里的 `tokenType`，**改动只能往后追加**，
 /// 不然客户端缓存的 legend 和我们发出去的数字会对不上。
@@ -59,9 +59,14 @@ fn type_of(kind: DeclKind) -> u32 {
     }
 }
 
+const T_NAMESPACE: u32 = 0;
+const T_CLASS: u32 = 1;
+const T_ENUM: u32 = 2;
+const T_ENUM_MEMBER: u32 = 3;
 const T_FUNCTION: u32 = 4;
 const T_METHOD: u32 = 5;
 const T_VARIABLE: u32 = 6;
+const T_PARAMETER: u32 = 7;
 const T_PROPERTY: u32 = 8;
 const T_KEYWORD: u32 = 9;
 const T_STRING: u32 = 10;
@@ -141,6 +146,11 @@ fn classify(src: &str, toks: &[Token], index: &Index, i: usize) -> u32 {
     if let Some(decl) = index.resolve(name, t.span.0) {
         return type_of(decl.kind);
     }
+    // 全局：Lua 标准库 + 编译器注入的 `_sun` / `_SunArray`。它们在源码里没有声明，
+    // 但补全/悬浮都认，染色也得跟上——`_SunArray` 该是类色，不是一片变量色。
+    if let Some(builtin) = symbols::builtin(name) {
+        return builtin_type(builtin.kind);
+    }
     // 认不出来的标识符：后面紧跟 `(` 就按函数染——`print(...)`、`require(...)`、
     // 别的文件里 import 进来的函数都落这一档，至少让人一眼看出「这是个调用」。
     // 其余（`love`、`math` 这类外部表、拼错的名字）按变量处理，别乱猜成函数。
@@ -148,6 +158,22 @@ fn classify(src: &str, toks: &[Token], index: &Index, i: usize) -> u32 {
         T_FUNCTION
     } else {
         T_VARIABLE
+    }
+}
+
+/// 标准库/注入全局的类别 → 染色类型。
+fn builtin_type(kind: CompletionKind) -> u32 {
+    match kind {
+        CompletionKind::Method => T_METHOD,
+        CompletionKind::Function => T_FUNCTION,
+        CompletionKind::Property => T_PROPERTY,
+        CompletionKind::Variable | CompletionKind::Constant => T_VARIABLE,
+        CompletionKind::Class => T_CLASS,
+        CompletionKind::Enum => T_ENUM,
+        CompletionKind::EnumMember => T_ENUM_MEMBER,
+        CompletionKind::Module => T_NAMESPACE,
+        CompletionKind::Keyword => T_KEYWORD,
+        CompletionKind::Parameter => T_PARAMETER,
     }
 }
 

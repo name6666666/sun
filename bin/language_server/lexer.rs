@@ -37,11 +37,30 @@ pub enum Kind {
 pub struct Token {
     pub kind: Kind,
     pub span: (usize, usize),
+    /// `#name` 这种写法：`span` 不含 `#`（名字本身才是标识符），但「光标在 `#` 上」
+    /// 也该算指着这个名字，重命名/悬浮都要认。
+    pub escaped: bool,
 }
 
 impl Token {
     pub fn text<'a>(&self, src: &'a str) -> &'a str {
         src.get(self.span.0..self.span.1).unwrap_or("")
+    }
+
+    /// 重命名时要替换的区间：`#name` 把 `#` 一起换掉，否则改完会留下一个孤零零的 `#`。
+    pub fn rename_span(&self) -> (usize, usize) {
+        if self.escaped {
+            (self.span.0 - 1, self.span.1)
+        } else {
+            self.span
+        }
+    }
+
+    /// 光标是不是指着这个 token（含 `#` 前缀位置、含名字末尾）。
+    pub fn touches(&self, at: usize) -> bool {
+        (self.span.0 <= at && at < self.span.1)
+            || (self.escaped && at + 1 == self.span.0)
+            || (at == self.span.1 && self.kind != Kind::Punct)
     }
 }
 
@@ -100,10 +119,15 @@ struct Scanner<'a> {
 
 impl<'a> Scanner<'a> {
     fn push(&mut self, kind: Kind, start: usize, end: usize) {
+        self.push_escaped(kind, start, end, false);
+    }
+
+    fn push_escaped(&mut self, kind: Kind, start: usize, end: usize, escaped: bool) {
         if end > start {
             self.out.push(Token {
                 kind,
                 span: (start, end),
+                escaped,
             });
         }
     }
@@ -162,12 +186,13 @@ impl<'a> Scanner<'a> {
                 i = self.number(i);
                 continue;
             }
-            // `#name`：关键字当标识符用的逃生口。`#` 本身不进 span。
+            // `#name`：关键字当标识符用的逃生口。`#` 本身不进 span，但要记住它——
+            // 重命名时得把 `#` 一起处理，光标停在 `#` 上也算指着这个名字。
             if c == '#' {
                 let next = text[i + 1..].chars().next();
                 if next.is_some_and(is_ident_start) {
                     let (j, _) = self.ident(i + 1);
-                    self.push(Kind::Ident, i + 1, j);
+                    self.push_escaped(Kind::Ident, i + 1, j, true);
                     i = j;
                     continue;
                 }
@@ -307,14 +332,18 @@ pub fn ident_containing(toks: &[Token], offset: usize) -> Option<usize> {
         .position(|t| t.kind == Kind::Ident && t.span.0 <= offset && offset < t.span.1)
 }
 
-/// 同 [`ident_containing`]，但 `offset == end` 也算命中。
+/// 同 [`ident_containing`]，但「光标刚好停在名字末尾」和「光标停在 `#` 上」也算命中。
 ///
-/// 补全和重命名都常常发生在「光标刚好停在名字末尾」的位置，那里按包含关系
-/// 是不命中的，可用户显然还想指着这个标识符。
+/// 补全和重命名都常常发生在「光标贴着一个名字」的位置，而不是严格落在它内部：
+/// 重命名 `#end` 时光标往往在 `#` 上（那是这个名字在视觉上的第一个字符）。
 pub fn ident_touching(toks: &[Token], offset: usize) -> Option<usize> {
-    toks.iter().position(|t| {
-        t.kind == Kind::Ident && t.span.0 <= offset && offset <= t.span.1
-    })
+    toks.iter()
+        .position(|t| t.kind == Kind::Ident && t.touches(offset))
+}
+
+/// 光标指着任何一个 token（不限类别）。hover 要认关键字，所以不能用 [`ident_touching`]。
+pub fn token_touching(toks: &[Token], offset: usize) -> Option<usize> {
+    toks.iter().position(|t| t.touches(offset))
 }
 
 /// 前一个「有内容」的 token 下标（注释也算，用于判断 `.`/`:`）。

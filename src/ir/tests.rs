@@ -223,34 +223,38 @@ fn precedence_parens() {
     );
     // 一元嵌套必须括号，否则拼出 `--`
     assert_eq!(
-        expr_src(Expr::un(
-            UnOp::Neg,
-            Expr::un(UnOp::Neg, name("x"), D),
-            D
-        )),
+        expr_src(Expr::un(UnOp::Neg, Expr::un(UnOp::Neg, name("x"), D), D)),
         "-(-x)"
     );
     // and 比 or 紧
     assert_eq!(
-        expr_src(bin(BinOp::And, name("a"), bin(BinOp::Or, name("b"), name("c")))),
+        expr_src(bin(
+            BinOp::And,
+            name("a"),
+            bin(BinOp::Or, name("b"), name("c"))
+        )),
         "a and (b or c)"
     );
     // .. 比 + 松
     assert_eq!(
-        expr_src(bin(BinOp::Concat, name("a"), bin(BinOp::Add, name("b"), name("c")))),
+        expr_src(bin(
+            BinOp::Concat,
+            name("a"),
+            bin(BinOp::Add, name("b"), name("c"))
+        )),
         "a .. b + c"
     );
     assert_eq!(
-        expr_src(bin(BinOp::Add, name("a"), bin(BinOp::Concat, name("b"), name("c")))),
+        expr_src(bin(
+            BinOp::Add,
+            name("a"),
+            bin(BinOp::Concat, name("b"), name("c"))
+        )),
         "a + (b .. c)"
     );
     // not 是单目，比较运算要括号
     assert_eq!(
-        expr_src(Expr::un(
-            UnOp::Not,
-            bin(BinOp::Eq, name("a"), name("b")),
-            D
-        )),
+        expr_src(Expr::un(UnOp::Not, bin(BinOp::Eq, name("a"), name("b")), D)),
         "not (a == b)"
     );
 }
@@ -339,10 +343,7 @@ fn return_not_last_gets_wrapped() {
         ],
         D,
     );
-    assert_eq!(
-        prog.to_lua().code,
-        "do\n    return 1\nend\nprint()\n"
-    );
+    assert_eq!(prog.to_lua().code, "do\n    return 1\nend\nprint()\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -498,8 +499,16 @@ fn array_prelude_is_a_compile_time_one_liner() {
 
     assert!(!prelude.contains('\n'), "注入段必须是一行");
     assert!(!prelude.contains("--"), "注入段不该带 Lua 注释");
-    assert!(prelude.starts_with("if _G._SunArray==nil then"), "{}", prelude);
-    assert!(prelude.ends_with("end"), "…{}", &prelude[prelude.len() - 12..]);
+    assert!(
+        prelude.starts_with("if _G._SunArray==nil then"),
+        "{}",
+        prelude
+    );
+    assert!(
+        prelude.ends_with("end"),
+        "…{}",
+        &prelude[prelude.len() - 12..]
+    );
     // 296 行源码压进 ~9KB 的一行，行数没变少就说明真的没丢内容
     assert!(src.lines().count() >= 290, "{}", src.lines().count());
 }

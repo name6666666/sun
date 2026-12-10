@@ -10,8 +10,8 @@
 use std::collections::HashMap;
 
 use lsp_types::{
-    CompletionItem, GotoDefinitionResponse, OneOf, Position, PrepareRenameResponse,
-    SemanticTokens, Url,
+    CompletionItem, GotoDefinitionResponse, OneOf, Position, PrepareRenameResponse, SemanticTokens,
+    Url,
 };
 use tower_lsp::LanguageServer;
 
@@ -73,9 +73,10 @@ fn lexer_separates_code_from_strings_and_templates() {
         .map(|t| t.text(src))
         .collect();
     assert_eq!(tmpl_texts, vec!["hi ", " !"]);
-    assert!(toks
-        .iter()
-        .any(|t| t.kind == Kind::Ident && t.text(src) == "a"));
+    assert!(
+        toks.iter()
+            .any(|t| t.kind == Kind::Ident && t.text(src) == "a")
+    );
 }
 
 #[test]
@@ -265,7 +266,11 @@ fn definition_points_at_the_declaration() {
 fn definition_crosses_import_boundary() {
     let dir = std::env::temp_dir().join(format!("sun-lsp-import-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("建临时目录");
-    std::fs::write(dir.join("lib.sun"), "function helper() {\n    return 1;\n}\n").expect("写 lib");
+    std::fs::write(
+        dir.join("lib.sun"),
+        "function helper() {\n    return 1;\n}\n",
+    )
+    .expect("写 lib");
     let main = "import lib -> helper;\nprint(helper());\n";
     std::fs::write(dir.join("main.sun"), main).expect("写 main");
 
@@ -408,14 +413,20 @@ fn template_interpolation_dollars_are_colored() {
     assert_eq!(type_at(text, 0, 12), Some(9), "收定界符");
 
     let toks = decoded(&features::semantic_tokens(&analyzed(text), text));
-    let dollars: Vec<_> = toks.iter().filter(|(_, _, len, ty)| *len == 1 && *ty == 9).collect();
+    let dollars: Vec<_> = toks
+        .iter()
+        .filter(|(_, _, len, ty)| *len == 1 && *ty == 9)
+        .collect();
     assert_eq!(dollars.len(), 2, "{toks:?}");
     // 文本段不该把 `$` 包进去（否则 `$` 又变回字符串色）
     for (line, ch, len, ty) in toks {
         if ty == 10 {
             let start = ch as usize;
             let seg = &text[start..start + len as usize];
-            assert!(!seg.contains('$'), "文本段里混进了 `$`：{seg:?} line={line}");
+            assert!(
+                !seg.contains('$'),
+                "文本段里混进了 `$`：{seg:?} line={line}"
+            );
         }
     }
 }
@@ -511,7 +522,10 @@ fn capabilities_cover_the_features() {
         Some(lsp_types::SemanticTokensFullOptions::Bool(true))
     ));
     // legend 里的类型必须和 `tokens::build` 发出去的数字对得上
-    assert_eq!(tokens.legend.token_types.len(), crate::tokens::TOKEN_TYPES.len());
+    assert_eq!(
+        tokens.legend.token_types.len(),
+        crate::tokens::TOKEN_TYPES.len()
+    );
 
     let triggers = caps.completion_provider.expect("补全").trigger_characters;
     assert!(triggers.unwrap().contains(&".".to_string()));
@@ -525,8 +539,8 @@ fn capabilities_cover_the_features() {
 async fn service_publishes_diagnostics_on_open() {
     use futures::StreamExt;
     use tower::{Service, ServiceExt};
-    use tower_lsp::jsonrpc::Request;
     use tower_lsp::LspService;
+    use tower_lsp::jsonrpc::Request;
 
     let (mut service, socket) = LspService::new(crate::server::Backend::new);
     let (mut requests, _responses) = socket.split();
@@ -567,8 +581,157 @@ async fn service_publishes_diagnostics_on_open() {
         })
         .await;
 
-    let params = reader.await.expect("读通知的任务不该崩").expect("应该推诊断");
+    let params = reader
+        .await
+        .expect("读通知的任务不该崩")
+        .expect("应该推诊断");
     assert_eq!(params["diagnostics"][0]["severity"], 1, "{params}");
     assert_eq!(params["diagnostics"][0]["source"], "sun", "{params}");
 }
 
+// ---------------------------------------------------------------------------
+// 全局 / 关键字文档 / 重命名位置（第 47 轮）
+// ---------------------------------------------------------------------------
+
+/// `_sun` / `_SunArray` 是编译器注入的全局：补全要能出、hover 要有说明、
+/// 染色别当成「认不出来的变量」。
+#[test]
+fn injected_globals_are_known_everywhere() {
+    let text = "let e = _sun;\nlet a = _SunArray;\n";
+    let analysis = analyzed(text);
+
+    // 补全：不敲前缀时全局表里就有这两个名字
+    let labels = labels(complete(text, text.len()));
+    assert!(labels.contains(&"_sun".to_string()), "{labels:?}");
+    assert!(labels.contains(&"_SunArray".to_string()), "{labels:?}");
+
+    // hover：`_sun` 给出它到底是干什么的
+    let at = offset_of(text, "_sun", 0);
+    let value = hover_text(&analysis, text, at);
+    assert!(value.contains("transformLine"), "{value}");
+
+    // 染色：`_sun` 是变量，`_SunArray` 是类
+    let tokens = decoded(&features::semantic_tokens(&analysis, text));
+    let at = |line, ch| {
+        tokens
+            .iter()
+            .find(|(l, c, _, _)| *l == line && *c == ch)
+            .map(|(_, _, _, ty)| *ty)
+    };
+    assert_eq!(at(0, 8), Some(6), "_sun 该是变量色：{tokens:?}");
+    assert_eq!(at(1, 8), Some(1), "_SunArray 该是类色：{tokens:?}");
+}
+
+/// 悬浮的文本（测试用）。
+fn hover_text(analysis: &analysis::Analysis, text: &str, at: usize) -> String {
+    let hover = features::hover(analysis, text, at).unwrap_or_else(|| panic!("{at} 处该有 hover"));
+    let lsp_types::HoverContents::Markup(markup) = hover.contents else {
+        panic!("用 markdown");
+    };
+    markup.value
+}
+
+/// 关键字要有详细说明 + 带染色的示例，而且每一个关键字都得有。
+#[test]
+fn keywords_have_docs_with_examples() {
+    for keyword in lexer::KEYWORDS {
+        assert!(
+            crate::docs::keyword(keyword).is_some(),
+            "`{keyword}` 缺文档"
+        );
+    }
+    assert_eq!(
+        crate::docs::KEYWORDS.len(),
+        lexer::KEYWORDS.len(),
+        "多写了没用的文档"
+    );
+
+    let text = "if true {\n}\n";
+    let analysis = analyzed(text);
+    let value = hover_text(&analysis, text, 0);
+    assert!(value.contains("### `if`"), "{value}");
+    assert!(value.contains("**写法**"), "{value}");
+    assert!(
+        value.contains("```sun"),
+        "示例要带语言标记才有染色：{value}"
+    );
+    assert!(value.contains("else"), "示例得讲清楚分支：{value}");
+}
+
+/// `#if` 这种「关键字当标识符」的写法，光标停在 `#` 上也算指着这个名字。
+#[test]
+fn escaped_identifiers_are_renameable_from_the_hash() {
+    let text = "let #if = 1;\nprint(#if);\n";
+    let analysis = analyzed(text);
+    let hash = offset_of(text, "let #if", 0) + 4;
+    assert_eq!(&text[hash..hash + 1], "#");
+
+    let Some(PrepareRenameResponse::RangeWithPlaceholder { range, placeholder }) =
+        features::prepare_rename(&analysis, text, hash).ok()
+    else {
+        panic!("`#if` 应该能重命名");
+    };
+    assert_eq!(placeholder, "if", "占位符不带 `#`");
+    assert_eq!(
+        (range.start.line, range.start.character),
+        (0, 4),
+        "范围要把 `#` 包进去"
+    );
+    assert_eq!((range.end.line, range.end.character), (0, 7));
+
+    let edit = features::rename(&analysis, text, hash, "hp", &uri()).expect("应该能改");
+    let edits = edit.changes.expect("changes");
+    let edits = edits.get(&uri()).expect("test.sun 的编辑");
+    assert_eq!(edits.len(), 2, "{edits:?}");
+    assert!(edits.iter().all(|e| e.new_text == "hp"), "{edits:?}");
+    // 两处都把 `#` 一起替换掉，不留下孤零零的 `#`
+    assert_eq!(edits[0].range.start.character, 4);
+    assert_eq!(edits[1].range.start.character, 6);
+}
+
+/// 在**使用处**也要能重命名：返回的范围必须是光标底下那个 token，
+/// 客户端会校验「范围里得包含光标」，回定义处的范围会被直接判无效。
+#[test]
+fn rename_works_from_a_usage() {
+    let text = "let alpha = 1;\nprint(alpha);\n";
+    let analysis = analyzed(text);
+    let at = offset_of(text, "print(alpha)", 0) + 6;
+
+    let Some(PrepareRenameResponse::RangeWithPlaceholder { range, .. }) =
+        features::prepare_rename(&analysis, text, at).ok()
+    else {
+        panic!("使用处应该能重命名");
+    };
+    assert_eq!(
+        (range.start.line, range.start.character),
+        (1, 6),
+        "范围落在使用处，不是定义处"
+    );
+
+    let edit = features::rename(&analysis, text, at, "beta", &uri()).expect("应该能改");
+    let edits = edit.changes.expect("changes");
+    let edits = edits.get(&uri()).expect("test.sun 的编辑");
+    assert_eq!(edits.len(), 2, "定义 + 使用：{edits:?}");
+}
+
+/// hover 显示的是**源码里的定义头**，不是服务器拼的一行假签名。
+#[test]
+fn hover_shows_the_definition_head() {
+    let text =
+        "function update(dt, speed = 1) -> number {\n    return dt * speed;\n}\nupdate(1);\n";
+    let analysis = analyzed(text);
+    let at = offset_of(text, "update(1)", 0) + 1;
+    let value = hover_text(&analysis, text, at);
+    assert!(
+        value.contains("function update(dt, speed = 1) -> number {"),
+        "{value}"
+    );
+
+    // 方法声明显示成 `hit(x) {`，而不是「method hit」
+    let class = "class Star {\n    hit(x) { return x; }\n}\nlet s = Star();\ns.hit(1);\n";
+    let analysis = analyzed(class);
+    let at = offset_of(class, "s.hit", 0) + 2;
+    let value = hover_text(&analysis, class, at);
+    assert!(value.contains("hit(x) {"), "{value}");
+    assert!(value.contains("属于 `Star`"), "{value}");
+}

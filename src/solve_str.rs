@@ -193,18 +193,51 @@ fn unescape_with(s: &str, extra: &str) -> String {
         };
 
         match next {
-            'a' => { out.push('\u{7}'); i += 2; }
-            'b' => { out.push('\u{8}'); i += 2; }
-            'f' => { out.push('\u{c}'); i += 2; }
-            'n' => { out.push('\n'); i += 2; }
-            'r' => { out.push('\r'); i += 2; }
-            't' => { out.push('\t'); i += 2; }
-            'v' => { out.push('\u{b}'); i += 2; }
-            '\\' => { out.push('\\'); i += 2; }
-            '"' => { out.push('"'); i += 2; }
-            '\'' => { out.push('\''); i += 2; }
+            'a' => {
+                out.push('\u{7}');
+                i += 2;
+            }
+            'b' => {
+                out.push('\u{8}');
+                i += 2;
+            }
+            'f' => {
+                out.push('\u{c}');
+                i += 2;
+            }
+            'n' => {
+                out.push('\n');
+                i += 2;
+            }
+            'r' => {
+                out.push('\r');
+                i += 2;
+            }
+            't' => {
+                out.push('\t');
+                i += 2;
+            }
+            'v' => {
+                out.push('\u{b}');
+                i += 2;
+            }
+            '\\' => {
+                out.push('\\');
+                i += 2;
+            }
+            '"' => {
+                out.push('"');
+                i += 2;
+            }
+            '\'' => {
+                out.push('\'');
+                i += 2;
+            }
             // 续行：反斜杠 + 换行 = 一个换行符（CRLF 算一个）
-            '\n' => { out.push('\n'); i += 2; }
+            '\n' => {
+                out.push('\n');
+                i += 2;
+            }
             '\r' => {
                 out.push('\n');
                 i += if rest[1..].starts_with('\n') { 3 } else { 2 };
@@ -212,7 +245,10 @@ fn unescape_with(s: &str, extra: &str) -> String {
             // `\z` 吞掉后续所有空白（只认 ASCII 空白，和 Lua 一致）
             'z' => {
                 let tail = &rest[1..];
-                let skipped = tail.len() - tail.trim_start_matches(|c: char| c.is_ascii_whitespace()).len();
+                let skipped = tail.len()
+                    - tail
+                        .trim_start_matches(|c: char| c.is_ascii_whitespace())
+                        .len();
                 i += 2 + skipped;
             }
             'x' => match hex(&rest[1..], 2) {
@@ -220,14 +256,22 @@ fn unescape_with(s: &str, extra: &str) -> String {
                     push_byte(&mut out, value);
                     i += 2 + used;
                 }
-                None => { out.push('\\'); out.push('x'); i += 2; }
+                None => {
+                    out.push('\\');
+                    out.push('x');
+                    i += 2;
+                }
             },
             'u' if rest[1..].starts_with('{') => match unicode_escape(&rest[1..]) {
                 Some((ch, used)) => {
                     out.push(ch);
                     i += 2 + used;
                 }
-                None => { out.push('\\'); out.push('u'); i += 2; }
+                None => {
+                    out.push('\\');
+                    out.push('u');
+                    i += 2;
+                }
             },
             d if d.is_ascii_digit() => {
                 let digits: String = rest

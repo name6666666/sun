@@ -265,7 +265,9 @@ impl std::error::Error for Error {}
 impl<'input> From<lalrpop_util::ParseError<usize, lalrpop_util::lexer::Token<'input>, &'static str>>
     for Error
 {
-    fn from(e: lalrpop_util::ParseError<usize, lalrpop_util::lexer::Token<'input>, &'static str>) -> Self {
+    fn from(
+        e: lalrpop_util::ParseError<usize, lalrpop_util::lexer::Token<'input>, &'static str>,
+    ) -> Self {
         use lalrpop_util::ParseError;
 
         let (span, message) = match e {
@@ -308,11 +310,7 @@ fn expected_list(expected: &[String]) -> String {
         }
     }
 
-    let shown: Vec<String> = uniq
-        .iter()
-        .take(4)
-        .map(|e| format!("`{}`", e))
-        .collect();
+    let shown: Vec<String> = uniq.iter().take(4).map(|e| format!("`{}`", e)).collect();
 
     if shown.is_empty() {
         "其它符号".to_string()

@@ -360,10 +360,7 @@ impl Expr {
 
     /// 能否作为赋值目标（Lua 的左值只有 `Name` 和 `Index`）。
     pub fn is_assignable(&self) -> bool {
-        matches!(
-            self.kind,
-            ExprKind::Name(_) | ExprKind::Index { .. }
-        )
+        matches!(self.kind, ExprKind::Name(_) | ExprKind::Index { .. })
     }
 }
 

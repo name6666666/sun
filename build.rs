@@ -8,7 +8,6 @@ fn main() {
     emit_array_prelude();
 }
 
-
 fn emit_array_prelude() {
     let src = Path::new("src/ir/runtime/array.lua");
     println!("cargo:rerun-if-changed={}", src.display());

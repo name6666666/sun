@@ -149,10 +149,7 @@ impl Mapping {
 
     fn json_head(&self) -> String {
         match &self.file {
-            Some(file) => format!(
-                "{{\"version\":2,\"file\":\"{}\"",
-                json_escape(file)
-            ),
+            Some(file) => format!("{{\"version\":2,\"file\":\"{}\"", json_escape(file)),
             None => String::from("{\"version\":2,\"file\":null"),
         }
     }
