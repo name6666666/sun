@@ -25,20 +25,22 @@ impl Output {
         self.map.to_json_with_source(&super::SourceIndex::new(src))
     }
 
-    /// 在生成的 Lua **最前面**注入两段运行时支持：数组类 `_G._SunArray` 和行号映射
-    /// 登记表 `_G._sun`。
+    /// 在生成的 Lua **最前面**注入运行时支持：数组类 `_G._SunArray`、`isof`
+    /// 的助手 `_G._SunIsof`，以及行号映射登记表 `_G._sun`。
     ///
-    /// 两段都**压在第 1 行**。LÖVE / LuaJIT 装载一个 chunk 时按行号记账，注入占多少行
+    /// 三段都**压在第 1 行**。LÖVE / LuaJIT 装载一个 chunk 时按行号记账，注入占多少行
     /// 就把用户代码顶下去多少行；压成一行后用户代码永远从第 2 行开始，跑起来看到的
     /// 行号和源码基本对得上，注入量再大也不会改变这一点。
     ///
     /// 数组类那段是**编译期常量**（`build.rs` 把 `runtime/array.lua` 压成一行写进
-    /// `OUT_DIR`，这里 `include!` 进来），运行时只做一次 `push_str`；只有行号映射段
-    /// 是现拼的，因为 `rows` 随源文件而变。
+    /// `OUT_DIR`，这里 `include!` 进来），运行时只做一次 `push_str`；`isof` 的
+    /// 助手同样如此（`runtime/isof.lua`）。只有行号映射段是现拼的，因为 `rows`
+    /// 随源文件而变。
     ///
-    /// `_SunArray` **无条件注入**（只要给了 `path`）：用它不只是数组字面量——跨文件传来
-    /// 的数组、别的模块造出来的表都可能落到这里，少注入一次，别处拿到的就可能是没有
-    /// 元方法的裸表。`_G._SunArray` 已存在时整段跳过，所以多处重复注入不会互相覆盖。
+    /// `_SunArray` / `_SunIsof` **无条件注入**（只要给了 `path`）：用它不只是
+    /// 数组字面量、`isof` 运算符——跨文件传来的数组、别的模块造出来的表都可能
+    /// 落到这里，少注入一次，别处拿到的就可能是没有元方法的裸表。两个全局都已存在时
+    /// 整段跳过，所以多处重复注入不会互相覆盖。
     ///
     /// `_sun` 是「Lua 侧 source → 条目」的全局表：条目里 `path` 是 Sun 源文件路径，
     /// `transformLine(lua_line)` 返回这个 Lua 行对应的 Sun 行号（查不到返回 `nil`）。
@@ -61,8 +63,12 @@ impl Output {
 
         // 注入内容整段占第 1 行，用户代码从第 2 行开始。
         const DELTA: u32 = 1;
-        let mut prelude = String::with_capacity(ARRAY_PRELUDE.len() + 512 + rows.len() * 32);
+        let mut prelude = String::with_capacity(
+            ARRAY_PRELUDE.len() + ISOF_PRELUDE.len() + 512 + rows.len() * 32,
+        );
         prelude.push_str(ARRAY_PRELUDE);
+        prelude.push(' ');
+        prelude.push_str(ISOF_PRELUDE);
         prelude.push(' ');
         prelude.push_str(&position_helper(path, &rows, DELTA));
 
@@ -103,6 +109,19 @@ impl Output {
 //   `splice` 的返回值），填表阶段是原生赋值，不经过元方法；
 // * `__index` 指向类表本身（而不是函数），JIT 能把方法查找收敛成一次表读。
 include!(concat!(env!("OUT_DIR"), "/array_prelude.rs"));
+
+// `isof` 的运行时助手 `_G._SunIsof`，同样是构建期压好的一行。
+//
+// 源码在 `src/ir/runtime/isof.lua`。做的事只有一件：从 `value` 的元表开始
+// 沿 `getmetatable` 链往上走，链上出现 `cls` 就返回 true。
+//
+// 之所以沿元表链走，是因为类就是这么降级的（见 `lower::class_stmt`）：
+// 实例的元表是类表本身，类表的元表是父类。于是继承天然被覆盖，
+// 不需要另外记一张「祖先集合」，也不影响 `extends` 的生成代码。
+//
+// 非表值（数字、字符串）的元表是类型元表，链走完自然返回 false；
+// `cls` 是 nil / 不是链上任何一环时同样返回 false，不会误判。
+include!(concat!(env!("OUT_DIR"), "/isof_prelude.rs"));
 
 /// 生成注入到 Lua 的 `_sun` 登记代码（按 Lua 侧 source 索引，值是 `path` + `transformLine`）。
 ///

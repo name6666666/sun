@@ -90,6 +90,7 @@ pub const KEYWORDS: &[&str] = &[
     "by",
     "class",
     "throw",
+    "isof",
     "import",
     "extends",
     "as",

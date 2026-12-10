@@ -1,32 +1,98 @@
 {
 	"$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
 	"name": "sun",
+	"scopeName": "source.sun",
 	"patterns": [
 		{
+			"include": "#comments"
+		},
+		{
 			"include": "#keywords"
+		},
+		{
+			"include": "#numbers"
 		},
 		{
 			"include": "#strings"
 		}
 	],
 	"repository": {
-		"keywords": {
-			"patterns": [{
-				"name": "keyword.control.sun",
-				"match": "\\b(if|while|for|return)\\b"
-			}]
-		},
-		"strings": {
-			"name": "string.quoted.double.sun",
-			"begin": "\"",
-			"end": "\"",
+		"comments": {
 			"patterns": [
 				{
-					"name": "constant.character.escape.sun",
-					"match": "\\\\."
+					"name": "comment.line.double-dash.sun",
+					"match": "--.*$"
+				}
+			]
+		},
+		"keywords": {
+			"patterns": [
+				{
+					"name": "keyword.control.sun",
+					"match": "\\b(function|return|let|break|continue|in|do|for|while|if|else|until|try|catch|by|class|throw|isof|import|extends|as|static|enum|label)\\b"
+				},
+				{
+					"name": "storage.modifier.sun",
+					"match": "\\b(const|defer|raw)\\b"
+				},
+				{
+					"name": "keyword.operator.word.sun",
+					"match": "\\boneofnonnegativeintborderorstrlenof\\b"
+				},
+				{
+					"name": "constant.language.sun",
+					"match": "\\b(true|false|nil)\\b"
+				},
+				{
+					"name": "variable.language.sun",
+					"match": "\\b(self|_G|_sun|_SunArray|_SunIsof)\\b"
+				}
+			]
+		},
+		"numbers": {
+			"patterns": [
+				{
+					"name": "constant.numeric.sun",
+					"match": "\\b[0-9]+(\\.[0-9]+)?\\b"
+				}
+			]
+		},
+		"strings": {
+			"patterns": [
+				{
+					"name": "string.quoted.double.sun",
+					"begin": "\"",
+					"end": "\"",
+					"patterns": [
+						{
+							"name": "constant.character.escape.sun",
+							"match": "\\\\."
+						}
+					]
+				},
+				{
+					"name": "string.quoted.single.sun",
+					"begin": "'",
+					"end": "'",
+					"patterns": [
+						{
+							"name": "constant.character.escape.sun",
+							"match": "\\\\."
+						}
+					]
+				},
+				{
+					"name": "string.template.sun",
+					"begin": "`",
+					"end": "`",
+					"patterns": [
+						{
+							"name": "constant.character.escape.sun",
+							"match": "\\\\."
+						}
+					]
 				}
 			]
 		}
-	},
-	"scopeName": "source.sun"
+	}
 }

@@ -1012,4 +1012,9 @@ pub const BUILTINS: &[Builtin] = &[
         kind: CompletionKind::Class,
         detail: "class _SunArray  — 数组字面量的元表（编译器注入）",
     },
+    Builtin {
+        name: "_SunIsof",
+        kind: CompletionKind::Function,
+        detail: "function _SunIsof(value, cls)  — isof 的实现（编译器注入）",
+    },
 ];

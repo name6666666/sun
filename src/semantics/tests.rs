@@ -249,6 +249,55 @@ fn raw_is_a_keyword() {
     assert!(err("let raw = 1;").contains("raw"));
 }
 
+// ---------------------------------------------------------------------------
+// `isof`：靠元表链判断「属于哪个类」
+// ---------------------------------------------------------------------------
+
+/// `a isof C` → `_G._SunIsof(a, C)`。
+///
+/// Lua 没有「属于某类」的运算符，元方法也帮不上忙（`__eq` 只管两个值比较，
+/// 拿不到类），所以只能落成函数调用——`_SunIsof` 由 `build.rs` 压成一行注入。
+#[test]
+fn isof_lowers_to_a_runtime_call() {
+    assert_eq!(lua("let r = a isof C;"), "local r = _G._SunIsof(a, C)\n");
+    // 和比较运算符同级，但取反要比它松（`!` 套在外面），所以要括号
+    assert_eq!(
+        lua("let r = !(a isof B);"),
+        "local r = not _G._SunIsof(a, B)\n"
+    );
+    // 右操作数是任意表达式（括号只是语法上的分组，IR 里没有 Paren 节点）
+    assert_eq!(
+        lua("let r = a isof (b || c);"),
+        "local r = _G._SunIsof(a, b or c)\n"
+    );
+    // 和 `&&` 混用：调用自身是原子的，不用括号
+    assert_eq!(
+        lua("let r = a isof B && c;"),
+        "local r = _G._SunIsof(a, B) and c\n"
+    );
+    // 不是标识符，是关键字：不能拿来当变量名
+    assert!(err("let isof = 1;").contains("isof"));
+}
+
+/// 真跑一遍：继承链、非表值、`nil` 右操作数。
+#[test]
+fn isof_follows_the_class_chain() {
+    let src = r#"
+class Animal {
+    init(n) { self.name = n; }
+}
+class Dog extends Animal {
+}
+let a = Animal.new("cat");
+let d = Dog.new("rex");
+print(a isof Animal, d isof Animal, d isof Dog, a isof Dog);
+print(42 isof Animal, nil isof Animal, "s" isof Animal);
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "true\ttrue\ttrue\tfalse\nfalse\tfalse\tfalse");
+    }
+}
+
 #[test]
 fn plain_assign() {
     assert_eq!(lua("x = 1;"), "x = 1\n");

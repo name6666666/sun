@@ -1791,6 +1791,26 @@ impl Lowerer {
                 ir::Expr::bin(ir::BinOp::Ne, value, ir::Expr::nil(span), span)
             }
 
+            // `a isof C` → `_G._SunIsof(a, C)`：从 `a` 的元表沿
+            // `getmetatable` 链往上走，链上出现 `C` 就是 true。
+            //
+            // 链正好对上类的降级形状（见 [`Self::class_stmt`]）：实例的元表是类表
+            // 本身，类表的元表是父类，所以子类实例对父类也成立，不需要另存祖先表。
+            // 求值顺序和源码一致（先 `a` 后 `C`）；`C` 为 nil 时返回 false，不报错。
+            ast::Expr::TwoUnitOp {
+                lhs,
+                op: ast::TwoUnitOp::Isof,
+                rhs,
+            } => {
+                let value = self.expr(lhs)?;
+                let class = self.expr(rhs)?;
+                ir::Expr::call(
+                    global("_SunIsof", span),
+                    ir::Args::list(vec![value, class]),
+                    span,
+                )
+            }
+
             ast::Expr::TwoUnitOp { lhs, op, rhs } => {
                 ir::Expr::bin(binop(op), self.expr(lhs)?, self.expr(rhs)?, span)
             }
@@ -2310,6 +2330,7 @@ fn binop(op: &ast::TwoUnitOp) -> ir::BinOp {
         S::In => unreachable!("`in` 由 expr() 单独降级，不走 binop"),
         S::RawIn => unreachable!("`raw in` 由 expr() 单独降级成 _G.rawget，不走 binop"),
         S::RawEq => unreachable!("`raw ==` 由 expr() 单独降级成 _G.rawequal，不走 binop"),
+        S::Isof => unreachable!("`isof` 由 expr() 单独降级成 _G._SunIsof，不走 binop"),
     }
 }
 

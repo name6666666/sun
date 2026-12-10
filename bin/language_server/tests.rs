@@ -658,6 +658,67 @@ fn keywords_have_docs_with_examples() {
     assert!(value.contains("else"), "示例得讲清楚分支：{value}");
 }
 
+/// 文档里的示例必须**真的能编译**：语法或降级改了之后，别让示例变成假代码。
+///
+/// 示例是 hover 里最容易被信任的部分，一旦写了不存在的语法（比如把 `label`
+/// 当变量名，而它其实是关键字），比没有示例更糟。
+#[test]
+fn doc_examples_compile() {
+    let opts = sun::semantics::Options::default();
+    let check = |what: &str, example: &str| {
+        sun::semantics::lower_with(example, &opts)
+            .unwrap_or_else(|e| panic!("`{what}` 的示例编译失败：{e:?}\n{example}"));
+    };
+    for keyword in crate::docs::KEYWORDS {
+        check(keyword.name, keyword.example);
+    }
+    for global in crate::docs::GLOBALS {
+        check(global.name, global.example);
+    }
+}
+
+/// `isof` 和其他关键字一样：hover 出的是关键字说明（带示例），不是变量。
+#[test]
+fn isof_keyword_has_hover_docs() {
+    let text = "let r = a isof B;\n";
+    let analysis = analyzed(text);
+    let at = offset_of(text, "isof", 0);
+    let value = hover_text(&analysis, text, at);
+    assert!(value.contains("### `isof`"), "{value}");
+    assert!(value.contains("**写法**"), "{value}");
+    assert!(value.contains("```sun"), "{value}");
+}
+
+/// `raw` / `in` / `by` 都是一词多用：文档必须把每个位置都讲到。
+///
+/// 上一版 hover 里 `raw` 只说「取原始长度」、`in` 只说 `for … in`，
+/// 写 `a raw == b` 或 `k in t` 的人看到的解释是错的。这条测试把它们钉住。
+#[test]
+fn multi_meaning_keywords_document_every_usage() {
+    let body = |k: &str| crate::docs::keyword(k).unwrap().body;
+
+    // raw：rawequal / rawget / rawlen / 原始字符串 / 原始模板
+    let raw = body("raw");
+    for needle in ["raw ==", "raw in", "oneof", "原始字符串", "原始模板"] {
+        assert!(raw.contains(needle), "`raw` 漏了「{needle}」：\n{raw}");
+    }
+
+    // in：泛型 for 迭代 + 表达式判键存在
+    let membership = body("in");
+    for needle in ["for", "pairs", "~= nil", "raw in"] {
+        assert!(
+            membership.contains(needle),
+            "`in` 漏了「{needle}」：\n{membership}"
+        );
+    }
+
+    // by：步长 + 错误处理器，且要说清 catch 拿到的是处理器的返回值
+    let by = body("by");
+    for needle in ["步长", "xpcall", "返回值"] {
+        assert!(by.contains(needle), "`by` 漏了「{needle}」：\n{by}");
+    }
+}
+
 /// `#if` 这种「关键字当标识符」的写法，光标停在 `#` 上也算指着这个名字。
 #[test]
 fn escaped_identifiers_are_renameable_from_the_hash() {
@@ -735,3 +796,4 @@ fn hover_shows_the_definition_head() {
     assert!(value.contains("hit(x) {"), "{value}");
     assert!(value.contains("属于 `Star`"), "{value}");
 }
+

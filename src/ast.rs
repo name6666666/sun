@@ -44,6 +44,7 @@ pub enum TwoUnitOp {
     In,
     RawEq,
     RawIn,
+    Isof,
 }
 
 pub type ExprNode = Node<Expr>;

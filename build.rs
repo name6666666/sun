@@ -5,11 +5,20 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     lalrpop::process_src().unwrap();
-    emit_array_prelude();
+    emit_prelude(
+        "src/ir/runtime/array.lua",
+        "ARRAY_PRELUDE",
+        "array_prelude.rs",
+    );
+    emit_prelude("src/ir/runtime/isof.lua", "ISOF_PRELUDE", "isof_prelude.rs");
 }
 
-fn emit_array_prelude() {
-    let src = Path::new("src/ir/runtime/array.lua");
+/// 把一份给人读的运行时 Lua（缩进排版、能被 LuaJIT 单独语法检查）压成一行、
+/// 写成 `OUT_DIR/<out_name>` 里的 `pub const <const_name>: &'static str`。
+///
+/// 压行只在构建期做一次：生成 Lua 时注入的就是一个常量，运行时不再碰字符串处理。
+fn emit_prelude(src: &str, const_name: &str, out_name: &str) {
+    let src = Path::new(src);
     println!("cargo:rerun-if-changed={}", src.display());
 
     let lua =
@@ -48,14 +57,17 @@ fn emit_array_prelude() {
     }
 
     let out = format!(
-        "// 由 build.rs 从 `src/ir/runtime/array.lua` 生成，不要手改。\n\
-         // 296 行 Lua 压成一行（空格分隔），只占生成代码的第 1 行。\n\
-         pub const ARRAY_PRELUDE: &'static str = {};\n",
+        "// 由 build.rs 从 `{}` 生成，不要手改。\n\
+         // {} 行 Lua 压成一行（空格分隔），只占生成代码的第 1 行。\n\
+         pub const {}: &'static str = {};\n",
+        src.display(),
+        lua.lines().filter(|l| !l.trim().is_empty()).count(),
+        const_name,
         raw_str(&one)
     );
 
     let dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
-    std::fs::write(dir.join("array_prelude.rs"), out).expect("写 array_prelude.rs");
+    std::fs::write(dir.join(out_name), out).unwrap_or_else(|e| panic!("写 {out_name}: {e}"));
 }
 
 /// 包成 Rust 原始字符串字面量：`r#"…"#`，按内容里 `"` + `#` 的最长连续自动加井号。

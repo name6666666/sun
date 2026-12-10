@@ -7,7 +7,11 @@
 //! 示例一律写成 `sun` 代码块：客户端会按 TextMate 语法给文档里的代码染色，
 //! 于是 hover 里的代码和编辑器里的代码是同一个配色。
 //!
-//! 语法以 `src/parser.lalrpop` 为准。改语法时记得回来同步这里的「写法」。
+//! **一条硬规矩：语义以 `src/semantics/lower.rs` 为准，不以「这个词看着像什么」为准。**
+//! `raw` / `in` / `by` 都是一词多用，只写其中一种就会误导人（上一版就是 `raw`
+//! 只讲了取长度、`in` 只讲了 `for … in`）。改语法或改降级时记得回来同步。
+//!
+//! 写法以 `src/parser.lalrpop` 为准。
 
 /// 一个关键字。
 pub struct Keyword {
@@ -46,138 +50,188 @@ pub const KEYWORDS: &[Keyword] = &[
         name: "function",
         title: "定义函数",
         syntax: "[ @装饰器 ] function 名字(形参) [ -> 返回类型 ] { 函数体 }",
-        body: "顶层具名函数。形参可以带类型标注 `名字: 类型`、默认值 `= 值`、\n\
-               以及可选标记 `名字?`；`...` 是变长参数，只能放最后。`->` 后面写返回类型，\n\
-               只用于提示，不影响生成的 Lua。函数是第一类值：可以赋给变量（`let f = function(){}`）、\n\
-               当实参传、当返回值。`@装饰器` 在函数定义前求值，用来包一层。",
-        example: "function damage(hp, amount = 10) -> number {\n    return hp - amount;\n}\n\n@memoize\nfunction fib(n) {\n    return n if n < 2 else fib(n - 1) + fib(n - 2);\n}",
+        body: "具名函数。形参可以带类型标注 `名字: 类型`、默认值 `= 值`、可选标记 `名字?`；\n\
+               `...` 是变长参数，只能放最后，在函数里当值用（要把多个值透传下去就写 `f(...)`）。\n\
+               不写名字就是**匿名函数表达式**：`let f = function(a) { return a; };`，一样是值。\n\
+               `->` 后面只是返回类型提示，不进生成的 Lua。\n\
+               `@装饰器` 按**逆序**套在函数外面：`@a @b function f` 得到 `a(b(f))`，\n\
+               离函数最近的先执行（和 Python 一致），所以装饰器要写成「接收函数、返回函数」。",
+        example: "function damage(hp, amount = 10) -> number {\n    return hp - amount;\n}\n\nlet twice = function(x) {\n    return x * 2;\n};\n\n@memoize\nfunction fib(n) {\n    return n if n < 2 else fib(n - 1) + fib(n - 2);\n}",
     },
     Keyword {
         name: "return",
         title: "从函数返回",
         syntax: "return [ 值, 值, ... ] ;",
-        body: "结束当前函数并返回。逗号分隔可以返回多个值；不写值等价于返回 `nil`。\n\
-               `return` 可以出现在任意嵌套的块里（`if` / `do` 里面都行），编译器会处理好\n\
-               需要穿透的跳转。",
+        body: "结束当前函数并返回。逗号分隔可以返回多个值（`return a, b;`）；不写值等价于\n\
+               返回 `nil`。可以出现在任意嵌套的块里，`if` / `do` / `for` / `try` 里面都行。\n\
+               `try` 的受保护块会被包进闭包（`pcall` 只吃函数），里面的 `return` 因此回不到\n\
+               外层函数——编译器把它改写成「存值 + 置标记 + 退出闭包」，由 `try` 语句后面的\n\
+               收尾代码真正返回。写代码时不用管这层，`try` 里照常 `return` 就行。",
         example: "function min_max(list) {\n    if list:len() == 0 {\n        return nil, nil;\n    }\n    return list[0], list[list:len() - 1];\n}",
     },
     Keyword {
         name: "let",
         title: "声明局部变量",
-        syntax: "let 名字 [ : 类型 ] [ = 值 ] , ... ;",
+        syntax: "let [ const | defer ] 名字 [ : 类型 ] , ... [ = 值, ... ] ;",
         body: "声明局部变量，可见范围是它所在的那个块。可以一次声明多个（逗号分隔），\n\
-               右边的值按位置一一对应。没有 `=` 时初值是 `nil`。名字前面可以加属性：\n\
-               `let const x = 1;`（编译期常量）或 `let defer f = ...;`（离开作用域时自动关闭）。\n\
+               **整条语句只有一个 `=`**，右边的值按位置一一对应：`let a, b = 1, 2;`。\n\
+               所以不能每个名字各带初值（`let a = 1, b = 2;` 不合法），要各自初始化就\n\
+               分成两条 `let`。没有 `=` 时初值是 `nil`。类型标注只用于提示，不进 Lua。\n\
+               属性写在名字前面，可以分别加：`let const MAX, MIN = 999, 0;`。\n\
+               `const` 之后再赋值是编译期错误；`defer` 在离开作用域时自动关闭（必须在\n\
+               声明时给值）。\n\
                内层块里的同名 `let` 会遮蔽外层，两个是不同的变量。",
-        example: "let hp = 100, mp: number = 50;\nlet const MAX_HP = 999;\ndo {\n    let hp = 1;\n    print(hp);\n}",
+        example: "let hp = 100;\nlet mp: number = 50;\nlet x, y = 1, 2;\nlet const MAX, MIN = 999, 0;\ndo {\n    let hp = 1;\n    print(hp);\n}",
     },
     Keyword {
         name: "break",
         title: "跳出循环",
         syntax: "break [ 标签 ] ;",
-        body: "跳出最内层循环。带标签时跳出 `label 名字:` 标记的那一层——多层嵌套里\n\
-               只想跳出外面那层时用。标签必须标在循环上（`for` / `while` / `do…until`）。",
+        body: "跳出循环。不带标签跳**最内层**；带标签跳 `label 名字:` 标的那一层，\n\
+               多层嵌套里只想跳出外面那层时用。标签可以标在 `for` / `while` / `do`\n\
+               （含 `do…until`）上。\n\
+               降级成 `goto`：`break` 的落点在这层构造**之后**，所以从内层跳出来以后，\n\
+               外层循环后面的代码照常执行，不会被跳过。",
         example: "label outer: while true {\n    for i = 0 -> 10 {\n        if i == 3 {\n            break outer;\n        }\n    }\n}",
     },
     Keyword {
         name: "continue",
         title: "跳过本轮循环",
         syntax: "continue [ 标签 ] ;",
-        body: "跳到循环的下一次迭代（`for` / `while` / `do…until` 都能用）。\n\
-               带标签时作用于 `label 名字:` 标记的那一层循环。",
+        body: "跳到本轮循环的末尾，进入下一轮（`for` / `while` / `do…until` 都能用）。\n\
+               对 `do…until` 来说「末尾」就是去求 `until` 的条件，不是直接跳出去。\n\
+               带标签时作用于 `label 名字:` 标的那一层循环。\n\
+               降级成 `goto`：循环体末尾按需插一个标签（没人 `continue` 就不插），\n\
+               所以不会给每层循环都白加一个标签。",
         example: "for i = 0 -> 9 {\n    if i % 2 == 0 {\n        continue;\n    }\n    print(i);\n}",
     },
     Keyword {
         name: "in",
-        title: "遍历迭代器",
-        syntax: "for 变量, ... in 迭代器 { 循环体 }",
-        body: "`for … in` 的形式：右边是迭代器（通常是 `pairs(t)` / `ipairs(t)`，\n\
-               也可以是自己写的迭代函数）。左边可以接多个变量——`pairs` 给键和值，\n\
-               `ipairs` 给下标和值。",
-        example: "for key, value in pairs(config) {\n    print(key, value);\n}\n\nfor i, v in ipairs(list) {\n    print(i, v);\n}",
+        title: "遍历迭代器 / 判断键在表里",
+        syntax: "for 变量, ... in 迭代器 { 循环体 }      键 in 表",
+        body: "两个用途，靠位置区分：\n\
+               * `for … in`：右边是迭代器，`for k, v in pairs(t) { … }`。也可以给多个\n\
+                 表达式（迭代器三元组）：`for k, v in next, t, nil { … }`。\n\
+               * 表达式 `键 in 表`：判断键是否存在，降级成 `表[键] ~= nil`。\n\
+                 **只有 `nil` 算不存在**——值是 `false` 的键照样算「在」。会触发\n\
+                 `__index`（和 `t[k]` 的读语义一致）；想绕开元方法用 `键 raw in 表`。\n\
+                 注意求值顺序：生成代码先算 `表` 再算 `键`，和书写顺序相反\n\
+                 （为了不包一层闭包，这层代价是有意接受的）。\n\
+                 `[...]` 数组是 0 基的：`0 in arr` 是第一项，`arr:len() in arr` 是 `false`。",
+        example: "for key, value in pairs(config) {\n    print(key, value);\n}\n\nif \"name\" in config {\n    print(config.name);\n}\n\nif 0 in list {\n    print(list[0]);\n}",
     },
     Keyword {
         name: "do",
-        title: "块 / 重复执行",
-        syntax: "do { 块 }   或   do { 块 } until 条件 ;",
-        body: "`do { … }` 引入一个新作用域：块里的 `let` 出了块就看不见，常用来限制\n\
-               临时变量的寿命。写成 `do { … } until 条件;` 就是「至少执行一次」的循环\n\
-               （对应 Lua 的 `repeat … until`），条件在块末尾求值，块里声明的变量在\n\
-               条件里也能用。",
-        example: "do {\n    let tmp = 1;\n}\n\ndo {\n    hp += 1;\n} until hp >= 100;",
+        title: "块 / 至少执行一次的循环",
+        syntax: "do { 块 }   或   [ label 名字: ] do { 块 } until 条件 ;",
+        body: "`do { … }` 只是引入一个新作用域：块里的 `let` 出了块就看不见，常用来限制\n\
+               临时变量的寿命（也让 GC 能早点回收）。\n\
+               写成 `do { … } until 条件;` 就是「至少执行一次」的循环（Lua 的\n\
+               `repeat…until`）：先跑块再判断，条件为真就结束；条件里能看到块内声明的\n\
+               变量（作用域把条件包在里面）。\n\
+               两种都能加标签，供 `break 名字;` / `continue 名字;` 指定这一层。",
+        example: "do {\n    let tmp = load();\n    print(tmp);\n}\n\nlet hp = 0;\ndo {\n    hp += 30;\n} until hp >= 100;",
     },
     Keyword {
         name: "raw",
-        title: "取原始长度",
-        syntax: "raw oneofnonnegativeintborderorstrlenof 值",
-        body: "走 Lua 的 `rawlen`：读长度时**不触发** `__len` 元方法，只看表本身。\n\
-               平时用不着，只有在实现容器、元表，或怀疑 `__len` 被改过时才需要。",
-        example: "let n = raw oneofnonnegativeintborderorstrlenof list;",
+        title: "绕过元方法 / 原始字符串",
+        syntax: "a raw == b      k raw in t      raw oneof… x\nraw \"…\"      raw '…'      raw 反引号模板",
+        body: "`raw` **不是**通用的「原始」前缀，只在下面五个固定位置有意义，共同点是\n\
+               **不看元方法、只碰真值**：\n\
+               * `a raw == b` → `_G.rawequal(a, b)`：比较原值，不调 `__eq`。\n\
+               * `k raw in t` → `_G.rawget(t, k) ~= nil`：只看表里真有的键，不触发 `__index`。\n\
+                 和 `in` 一样，值是 `false` 也算存在。\n\
+               * `raw oneof… x` → `_G.rawlen(x)`：读长度不触发 `__len`。`rawlen` 是 Lua 5.2\n\
+                 才有的函数，给 LuaJIT / 5.1 编译时加 `--no-rawlen`，这里改发 `#x`\n\
+                 （那两版的 `#` 本来就不看 `__len`，等价）；走编译期开关，**不注入运行时兜底**。\n\
+               * `raw \"…\"` / `raw '…'` → **原始字符串**：反斜杠就是反斜杠，`\\n` 是两个字符。\n\
+                 唯一的例外是定界引号本身（`\\\"` / `\\'`），因为词法上没别的办法把它写进去。\n\
+               * ``raw `…` `` → **原始模板**：文本段不转义，但 `$…$` 插值照常进行。\n\
+               前三种和普通运算符同级（比较那一层），混着写要加括号：`(a raw == b) && c`。",
+        example: "let same = a raw == b;\nlet has = \"hp\" raw in state;\nlet n = raw oneofnonnegativeintborderorstrlenof list;\n\nprint(raw \"C:\\new\\table\");\nprint(raw `a\\nb = $1 + 1$`);",
     },
     Keyword {
         name: "true",
         title: "布尔字面量 true",
         syntax: "true",
-        body: "布尔真。Sun 里只有 `false` 和 `nil` 是假，`0` 和空字符串都是真（和 Lua 一致）。",
+        body: "布尔真。Sun 里只有 `false` 和 `nil` 是假，`0` 和空字符串 `\"\"` 都是真\n\
+               （和 Lua 一致）。所以判断空要用 `len()` 或显式比较，别写成 `if str { }`。",
         example: "let visible = true;\nif visible {\n    draw();\n}",
     },
     Keyword {
         name: "false",
         title: "布尔字面量 false",
         syntax: "false",
-        body: "布尔假。注意 `0` 在 Sun（以及 Lua）里是真，判断空要用 `len` 或显式比较。",
+        body: "布尔假。注意 `0` 在 Sun（以及 Lua）里是真，判断数量为空要写\n\
+               `if list:len() == 0 { }`。\n\
+               另有 `a if 条件 else b` 这种 if 表达式，取值时二选一。",
         example: "let paused = false;\nif !paused {\n    update(dt);\n}",
     },
     Keyword {
         name: "nil",
         title: "空值",
         syntax: "nil",
-        body: "表示「没有值」。没写初值的 `let` 就是 `nil`。把 `nil` 赋给表的字段\n\
-               等于把这个字段删掉（Lua 语义），用 `_SunArray` 时下表要用 `remove`。",
-        example: "let target = nil;\nif target != nil {\n    target:update(dt);\n}",
+        body: "表示「没有值」。没写初值的 `let` 就是 `nil`；函数不写 `return` 也返回 `nil`。\n\
+               把 `nil` 赋给表的字段等于**把这个字段删掉**（Lua 语义），所以之后\n\
+               `\"key\" in t` 就是 `false` 了。`[...]` 数组不要用 `arr[i] = nil` 删元素：\n\
+               下标还在、长度不变，要用 `arr:remove(i)`。",
+        example: "let target = nil;\nif target != nil {\n    target:update(dt);\n}\n\nstate.hp = nil;\nprint(\"hp\" in state);",
     },
     Keyword {
         name: "oneofnonnegativeintborderorstrlenof",
         title: "取长度运算符（`#`）",
-        syntax: "oneofnonnegativeintborderorstrlenof 值",
-        body: "取长度的前缀运算符，对应 Lua 的 `#值`。名字长得离谱是有意的：这个\n\
-               位置想留给真正好记的关键字，所以先把 Lua 的 `#` 语义原样搬过来。\n\
-               对 `_SunArray`（`[...]` 数组字面量）取长度走的是 `len()`，不受 Lua\n\
-               `#` 对 0 基表不可靠的影响。",
-        example: "let n = oneofnonnegativeintborderorstrlenof list;\nprint(n);",
+        syntax: "oneofnonnegativeintborderorstrlenof 值       （raw 版：raw oneof… 值）",
+        body: "取长度的前缀运算符，原样对应 Lua 的 `#值`。名字长得离谱是有意的：这个位置\n\
+               想留给真正好记的关键字，所以先把 Lua 的 `#` 语义搬过来。\n\
+               ⚠️ 对 `[...]` 数组**不要用它**：数组是 0 基、长度记在 `__sun_len` 上，`#`\n\
+               落到 `__len` 元方法上，而 LuaJIT / Lua 5.1 不认 `__len`——三个元素的数组\n\
+               `#arr` 可能得到 0 或 2 这种无意义的值。数组统一写 `arr:len()`。\n\
+               `raw` 前缀版走 `rawlen`（`--no-rawlen` 时退化成 `#`），只对「需要绕开\n\
+               `__len` 的普通表」有意义。",
+        example: "let n = oneofnonnegativeintborderorstrlenof list;\nprint(n);\n\nprint(arr:len());",
     },
     Keyword {
         name: "for",
         title: "循环",
-        syntax: "for i = 起点 -> 终点 [ by 步长 ] { 循环体 }   或   for 变量 in 迭代器 { 循环体 }",
-        body: "两种形式：数值循环 `for i = 0 -> 9 by 2 { … }`（`by` 省略时步长为 1，\n\
-               起止都包含在内）；以及遍历迭代器的 `for k, v in pairs(t) { … }`。\n\
-               循环变量都是**新的局部变量**，循环结束后不可见。",
-        example: "for i = 0 -> 9 by 2 {\n    print(i);\n}\n\nfor index, item in ipairs(items) {\n    print(index, item.name);\n}",
+        syntax: "for i = 起点 -> 终点 [ by 步长 ] { 循环体 }\nfor 变量, ... in 迭代器 { 循环体 }",
+        body: "两种形式：\n\
+               * **数值**：`for i = 0 -> 9 by 2 { … }`，起止都包含（步长能整除时）；\n\
+                 省略 `by` 时步长是 1，所以 `for i = 10 -> 0` 一次都不跑，倒着走要写\n\
+                 `by -1`。步长可以是小数（`by 0.25`），步长 0 是死循环。\n\
+                 降级成 Lua 的 `for i = 起, 止, 步`；起点、终点、步长按这个顺序各求值一次。\n\
+               * **迭代**：`for k, v in pairs(t) { … }`，右边可以给多个表达式（三元组）。\n\
+                 数组写 `for i, v in arr:iter() { … }`——`iter` 给的是 0 基下标和值。\n\
+               循环变量都是**新的局部变量**，循环结束后不可见，也不会改到外面的同名变量。\n\
+               可以加 `label 名字:` 前缀，供 `break` / `continue` 指定层。",
+        example: "for i = 0 -> 9 by 2 {\n    print(i);\n}\n\nfor i = 10 -> 0 by -1 {\n    print(i);\n}\n\nfor index, item in ipairs(items) {\n    print(index, item.name);\n}\n\nfor i, v in arr:iter() {\n    print(i, v);\n}",
     },
     Keyword {
         name: "while",
         title: "条件循环",
         syntax: "[ label 名字: ] while 条件 { 循环体 }",
-        body: "条件为真就一直执行。条件每轮开头求值一次，所以循环体里的修改会影响\n\
-               下一次判断。可以用 `label 名字:` 给这层循环起名，供 `break` / `continue` 用。",
+        body: "条件为真就一直执行。条件每轮开头求值一次，所以循环体里的修改会影响下一次\n\
+               判断。可以用 `label 名字:` 给这层循环起名，供 `break` / `continue` 用。\n\
+               和 `do…until` 的区别：`while` 先判断（可能一次都不跑），`do…until` 先跑\n\
+               一遍再判断（至少一次）。",
         example: "let i = 0;\nwhile i < 10 {\n    i += 1;\n}",
     },
     Keyword {
         name: "if",
         title: "条件分支",
-        syntax: "if 条件 { 块 } [ else if 条件 { 块 } ] [ else { 块 } ]",
-        body: "条件分支。`else if` 可以接任意多段，最后可选的 `else` 兜底。\n\
-               另外还有**表达式**形式：`a if 条件 else b`（取值时二选一），写在一行里\n\
-               比先声明再赋值短。",
-        example: "if hp <= 0 {\n    die();\n} else if hp < 30 {\n    flash();\n} else {\n    idle();\n}\n\nlet label = \"hit\" if hp > 0 else \"dead\";",
+        syntax: "if 条件 { 块 } [ else if 条件 { 块 } ] [ else { 块 } ]\n值 if 条件 else 另一个值",
+        body: "语句形式是条件分支：`else if` 可以接任意多段，最后可选的 `else` 兜底。\n\
+               另有一个**表达式**形式：`a if 条件 else b`，取值时二选一（`else` 必须写）。\n\
+               表达式形式降级成一个立即调用的闭包，只求值被选中的那个分支，语义没问题，\n\
+               但热路径上多一层函数调用——性能敏感的循环里还是用语句 + 变量。\n\
+               条件按 Lua 的真假判断：只有 `false` / `nil` 为假。",
+        example: "if hp <= 0 {\n    die();\n} else if hp < 30 {\n    flash();\n} else {\n    idle();\n}\n\nlet state = \"hit\" if hp > 0 else \"dead\";",
     },
     Keyword {
         name: "else",
         title: "否则",
         syntax: "else { 块 }   或   a if 条件 else b",
         body: "`if` 的兜底分支，或者 `else if` 的接续。也出现在 if 表达式\n\
-               `值 if 条件 else 另一个值` 里。",
+               `值 if 条件 else 另一个值` 里——那里 `else` 是必须的，没有「省略即 nil」。",
         example: "if ready {\n    start();\n} else {\n    wait();\n}",
     },
     Keyword {
@@ -185,91 +239,154 @@ pub const KEYWORDS: &[Keyword] = &[
         title: "重复到条件成立",
         syntax: "do { 块 } until 条件 ;",
         body: "「至少执行一次」的循环：先跑块，再判断条件，条件为真就结束。\n\
-               条件里能看到块内声明的变量（块的作用域把条件包在里面）。",
+               条件里能看到块内声明的变量（作用域把条件包在里面），这点和 `while` 不同。\n\
+               降级成 Lua 的 `repeat … until`。循环体里的 `continue` 会跳到条件求值，\n\
+               不是跳过条件直接重来。",
         example: "let n = 0;\ndo {\n    n += 1;\n} until n >= 3;",
     },
     Keyword {
         name: "const",
         title: "编译期常量属性",
         syntax: "let const 名字 = 值 ;",
-        body: "变量属性：声明成常量，之后赋值给它就是编译期错误。降级成 Lua 的\n\
-               `<const>` 局部变量；关掉变量属性特性时退化成只做编译期检查。",
+        body: "变量属性，写在名字前面。声明成常量之后，任何赋值给它都是**编译期错误**\n\
+               （只在看得见的那次声明上生效，内层同名变量不受影响）。\n\
+               变量属性开着时（默认）降级成 Lua 5.4 的 `<const>` 局部变量，运行期也保证\n\
+               不被改；给 LuaJIT / 5.1 编译时加 `--no-var-attrs`，`<const>` 去掉，\n\
+               只剩编译期检查。",
         example: "let const WIDTH = 960;\nlet const GRAVITY = 9.8;",
     },
     Keyword {
         name: "defer",
         title: "离开作用域时自动关闭",
         syntax: "let defer 名字 = 值 ;",
-        body: "变量属性：变量在离开作用域时自动关闭，用来管文件、锁、临时状态。\n\
-               降级成 Lua 5.4 的 `<close>`，所以值必须是可关闭的（带 `__close`）；\n\
-               也必须在声明时就有值，否则没东西可关。",
+        body: "变量属性，写在名字前面。变量在离开作用域时自动关闭，用来管文件、锁、\n\
+               临时状态。降级成 Lua 5.4 的 `<close>`，所以值必须带 `__close`。\n\
+               两个硬要求：**声明时就得有值**（`let defer f;` 没东西可关，报错）；\n\
+               目标运行时得支持 `<close>`——`--no-var-attrs` 下 `defer` 直接报错\n\
+               （它没有 `const` 那种「退化成编译期检查」的替代方案）。",
         example: "let defer f = io.open(\"save.txt\", \"w\");\nf:write(\"hp=100\");",
     },
     Keyword {
         name: "try",
         title: "捕获运行时错误",
-        syntax: "try { 块 } catch 错误名 { 处理块 }",
-        body: "把块里抛出的错误接住，不让它穿出去。底层是 `pcall`；带 `by` 时用\n\
-               `xpcall`——先调你给的处理器，再进 catch 块（处理器能拿到完整的栈信息，\n\
-               见 `debug.traceback`）。catch 绑定的是错误值，作用域只在处理块内。",
+        syntax: "try { 受保护块 } catch 错误名 [ by 处理器 ] { 处理块 }",
+        body: "接住受保护块里抛出的错误，不让它穿出去。不写 `by` 走 `pcall`，写了走 `xpcall`。\n\
+               受保护块被包成一个闭包（`pcall` 只吃函数），所以里面的 `return` / `break` /\n\
+               `continue` 会被截住——编译器把它们改写成「记号 + 退出闭包」，由 `try` 语句\n\
+               后面的收尾代码按记号落实，于是 `try` 里照样能正常返回和外跳。\n\
+               catch 块**不进**闭包，是内联的 `if not ok then … end`：它自己的 `return` /\n\
+               `break` / `continue` 和再抛错都是原生行为（catch 里 `throw` 会继续往上冒，\n\
+               和 JS 的 catch 一样）。\n\
+               受保护块里用到 `...` 时，要求外层函数本身是可变参数（闭包要把它透传进去）。",
         example: "try {\n    risky();\n} catch e {\n    print(`failed: $e$`);\n}\n\ntry {\n    risky();\n} catch e by debug.traceback {\n    print(e);\n}",
     },
     Keyword {
         name: "catch",
         title: "捕获到的错误",
         syntax: "catch 错误名 [ by 处理器 ] { 处理块 }",
-        body: "`try` 的后半段。错误名只在处理块里可见，类型是任意值——可能是字符串、\n\
-               表，也可能是 `throw` 抛出来的自定义对象。",
-        example: "try {\n    load_config();\n} catch err {\n    print(err);\n}",
+        body: "`try` 的后半段。错误名是处理块里的局部变量（可以再赋值，不是常量），\n\
+               类型任意：字符串、表、`throw` 抛出的任何值都**原样**保留——\n\
+               `throw { code = 7 }` 之后 `e.code` 能用；裸写 `throw \"x\"` 时 `e` 是\n\
+               带位置前缀的字符串（Lua 的 `error` 会加上「文件:行:」）。\n\
+               写了 `by` 的话，这里拿到的是**处理器返回的值**，不是原始错误——见 `by`。",
+        example: "try {\n    load_config();\n} catch err {\n    print(err);\n}\n\ntry {\n    throw { code = 404 };\n} catch e {\n    print(e.code);\n}",
     },
     Keyword {
         name: "by",
         title: "步长 / 错误处理器",
-        syntax: "for i = 起点 -> 终点 by 步长      或      catch e by 处理器",
-        body: "两个不相干但都用这个词的地方：数值 `for` 的步长（可以是小数、负数）；\n\
-               以及 `try` 里指定错误处理器——写了就走 `xpcall`，处理器在处理块之前调用。",
+        syntax: "for i = 起点 -> 终点 by 步长      catch e by 处理器",
+        body: "两个不相干的位置，都用这个词：\n\
+               * **数值 `for` 的步长**。省略时是 1；可以负数倒着走（`by -1`）、可以小数\n\
+                 （`by 0.25`）、步长 0 是死循环。起止都包含（步长能整除时）。\n\
+                 降级成 Lua `for i = 起, 止, 步`，三者在进入循环前各求值一次。\n\
+               * **`try` 的错误处理器**。写了就走 `xpcall`，不写走 `pcall`。处理器就是\n\
+                 `xpcall` 的第二个实参，所以在**进入 try 时**求值一次（不是出错时才求值）；\n\
+                 它收到原始错误值，必须返回一个值——**catch 变量拿到的正是这个返回值**，\n\
+                 不是原始错误。所以 `by debug.traceback` 之后 `e` 是一段带栈的字符串，\n\
+                 想拿原始错误就别加 `by`。处理器自己再出错时，`e` 会是\n\
+                 `\"error in error handling\"`。",
         example: "for i = 10 -> 0 by -1 {\n    print(i);\n}\n\ntry {\n    boom();\n} catch e by debug.traceback {\n    print(e);\n}",
     },
     Keyword {
         name: "class",
         title: "定义类",
         syntax: "[ @装饰器 ] class 名字 [ extends 父类 ] { 成员 }",
-        body: "定义一个类。成员有两种：方法 `名字(形参) { … }` 和字段\n\
-               `名字 [ : 类型 ] [ = 初值 ] ;`；`static` 修饰的属于类本身。\n\
-               实例方法里 `self` 是隐式可用的。类本身是值，可以当表达式用。",
-        example: "class Entity {\n    hp = 100;\n    static count = 0;\n\n    update(dt) {\n        self.hp -= dt;\n    }\n\n    static spawn() -> Entity {\n        return Entity();\n    }\n}",
+        body: "类就是普通表 + 元表。成员两种：\n\
+               * 字段：`名字 [ : 类型 ] [ = 初值 ] ;` —— **分号不能省**；\n\
+               * 方法：`名字(形参) [ -> 返回类型 ] { … }` —— 不写分号。\n\
+               `static` 修饰的属于类本身（不占实例字段，静态方法没有隐式 `self`）。\n\
+               实例方法自动补一个隐式 `self` 形参，调用写 `obj:method(...)`。\n\
+               构造走 `类名.new(...)`：建一张元表为类表的空表 → 跑字段初值（父类的先、\n\
+               自己的后）→ 调 `init(...)`（返回值丢掉）→ 返回实例。类本身不是可调用值，\n\
+               写 `类名(...)` 不会构造。\n\
+               成员按源码顺序求值，静态初值因此能引用前面已定义的静态成员，也能沿元表\n\
+               取到父类的。",
+        example: "class Entity {\n    hp = 100;\n    static count = 0;\n\n    init(hp) {\n        self.hp = hp;\n    }\n\n    update(dt) {\n        self.hp -= dt;\n    }\n\n    static spawn() -> Entity {\n        Entity.count += 1;\n        return Entity.new(100);\n    }\n}\n\nlet e = Entity.new(50);",
     },
     Keyword {
         name: "throw",
         title: "抛出错误",
-        syntax: "throw 值 [ -> 层级 ] ;",
-        body: "抛出一个错误（底层 `error`）。只抛一个值，而且会原样保留——抛表、抛\n\
-               自定义对象都可以。`-> 层级` 指定 `error` 的 level，用来控制报错位置：\n\
-               不写时指向 throw 自己那行，通常是最准的；写 `-> 2` 表示「算在我上一层头上」。",
+        syntax: "throw 值 ;      或   throw 值 -> 层级 ;",
+        body: "抛出错误（底层 `_G.error`）。**只抛一个值**：`f()` / `...` 这种会摊成多个\n\
+               实参的表达式会被括起来截断，免得第二个值被 `error` 当成层级。\n\
+               抛出的值原样保留：抛表、抛自定义对象都行，`catch` 拿到的就是它。\n\
+               `-> 层级` 原样传给 `error` 的 level：不写是 1（指向 `throw` 自己那一行，\n\
+               通常最准），写 `-> 2` 表示「报在我上一层调用者头上」。level 是运行时栈\n\
+               层级，编译器不替你加减——中间隔了 `pcall` 或闭包，写多少要自己算。",
         example: "if hp < 0 {\n    throw \"hp 不能为负\";\n}\n\nif !valid {\n    throw \"配置坏了\" -> 2;\n}",
+    },
+    Keyword {
+        name: "isof",
+        title: "判断实例属于哪个类",
+        syntax: "值 isof 类",
+        body: "从 `值` 的元表开始沿 `getmetatable` 链上溯，链上出现 `类` 就是 `true`。\n\
+               类的降级形状正好是「实例的元表 = 类表，类表的元表 = 父类」，所以**子类实例\n\
+               对父类也成立**，`extends` 多少层都认，不需要另记祖先表。\n\
+               * 非表值（数字、字符串、`nil`）一律 `false`；右操作数是 `nil` 也不报错，\n\
+                 直接 `false`——它是表达式，不该抛。\n\
+               * **只看元表链，不认 `type`**：裸表 `{}` 对任何类都是 `false`；反过来，\n\
+                 手写了 `setmetatable(t, 某个类)` 的普通表也照样算这个类的实例。\n\
+               * 优先级和比较运算符同级（`==` / `in` 那一层），要取反得加括号：\n\
+                 `!(a isof B)`。\n\
+               降级成 `_G._SunIsof(a, B)` 函数调用：Lua 没有现成的「属于某类」运算符，\n\
+               元方法也帮不上忙（`__eq` 只管两个值比较，拿不到类）。实现只有一处，\n\
+               见 `src/ir/runtime/isof.lua`，编译期压成一行注入。",
+        example: "class Animal { speak() { return \"...\"; } }\nclass Dog extends Animal { speak() { return \"woof\"; } }\n\nlet d = Dog.new();\nprint(d isof Dog);\nprint(d isof Animal);\nprint(!(d isof Animal));",
     },
     Keyword {
         name: "import",
         title: "引入模块",
         syntax: "import a.b [ as 别名 ] [ -> 名字 [ as 别名 ] , ... ] ;",
-        body: "引入另一个 Sun 文件（`a.b` 对应 `a/b.sun`）。只写模块名时绑定的是模块本身；\n\
-               `->` 后面列出要取出来的名字，`as` 可以改名。编译器会把取出来的名字变成\n\
-               模块表上的字段访问，所以被引入的名字必须是模块里定义过的。",
+        body: "引入另一个模块，降级成 `_G.require(\"a.b\")`：点号是模块路径分隔符，\n\
+               **不在编译期解析路径**，由运行时的 `package.path` 决定落到哪个文件\n\
+               （所以字节码 / 打包器换路径时行为一致）。\n\
+               不写 `->` 时绑定模块本身，名字取路径最后一段，`as` 可以改名。\n\
+               写 `->` 时先把模块放进一个局部变量（`require` 只调一次），再逐个取字段：\n\
+               `import m -> clamp, lerp as mix;`。取出来的必须是模块表上真有的字段——\n\
+               编译产物**不会**自动 `return` 顶层声明，所以被引入的 Sun 文件要自己在末尾\n\
+               `return { 名字 = 名字, ... };`。",
         example: "import game.entity;\nimport game.entity as Entity;\nimport game.math -> clamp, lerp as mix;",
     },
     Keyword {
         name: "extends",
         title: "继承",
         syntax: "class 名字 extends 父类 { 成员 }",
-        body: "单继承。父类可以是类名，也可以是任意求值出类的表达式。子类实例能访问\n\
-               父类的字段和方法，`self` 上的方法查找会顺着继承链走。",
+        body: "单继承。父类可以是类名，也可以是任意求值出类的表达式，**只求值一次**\n\
+               （先存进局部变量，元表和字段链都用它）。\n\
+               两条链都继承：\n\
+               * 实例方法：实例的元表是类表，类表的 `__index` 指向自己，`self.foo` 找不到\n\
+                 就沿类的元表（父类）继续找；\n\
+               * 静态成员：类表的元表设成了父类，`子类.静态成员` 沿元表取到父类的。\n\
+               没有 `super` 关键字：要调父类方法就写 `父类.方法(self, ...)`。\n\
+               字段初值按「父类先、自己后」执行，同名时自己的覆盖父类的。",
         example: "class Player extends Entity {\n    update(dt) {\n        Entity.update(self, dt);\n        self.cooldown -= dt;\n    }\n}",
     },
     Keyword {
         name: "as",
         title: "起别名",
-        syntax: "import 模块 as 别名 ；import 模块 -> 名字 as 别名",
-        body: "给引入的模块或名字换一个本地名字，避免重名、或者把长名字缩短。",
+        syntax: "import 模块 as 别名      import 模块 -> 名字 as 别名",
+        body: "给引入的模块或名字换一个本地名字，避免重名、或者把长名字缩短。\n\
+               两个位置：模块后面（整个模块改名）、`->` 列表里某一项后面（只改那一项）。",
         example: "import physics.collision as collision;\nimport math -> sqrt as root;",
     },
     Keyword {
@@ -277,28 +394,35 @@ pub const KEYWORDS: &[Keyword] = &[
         title: "静态成员",
         syntax: "static 名字 = 值 ;      static 名字(形参) { … }",
         body: "修饰类成员，表示它属于类本身而不是实例：用 `类名.成员` 访问，不占实例的\n\
-               字段。静态方法里没有隐式的 `self`。",
+               字段。静态方法**不补**隐式 `self`，所以 `self` 在静态方法里是 nil（要用类名\n\
+               或显式传参）。\n\
+               静态成员沿类的元表继承：子类没定义时能取到父类那份；子类定义同名成员会\n\
+               遮盖父类的。",
         example: "class Counter {\n    static total = 0;\n\n    static bump() {\n        Counter.total += 1;\n    }\n}",
     },
     Keyword {
         name: "enum",
         title: "定义枚举",
         syntax: "enum 名字 { 成员, 成员 = 值, ... }",
-        body: "一组有名字的常量。成员默认从 0 开始递增，也可以显式指定数字。\n\
-               成员通过 `枚举名.成员` 访问。",
-        example: "enum Color {\n    RED,\n    GREEN = 2,\n    BLUE\n}\n\nlet c = Color.GREEN;",
+        body: "一组有名字的常量，降级成一张局部表。成员默认从 0 开始递增，也可以显式给出\n\
+               数字；显式值之后的成员继续从它 +1 往下排。\n\
+               正反两张表都有：`Enum.成员` 是数字，`Enum[数字]` 是成员名（同值的话后者\n\
+               覆盖前者，「后写的赢」）。成员名重复是编译期错误。\n\
+               类型标注和字符串值都不支持——只收数字字面量。",
+        example: "enum Color {\n    RED,\n    GREEN = 2,\n    BLUE\n}\n\nlet c = Color.GREEN;\nprint(Color.BLUE, Color[2]);",
     },
     Keyword {
         name: "label",
         title: "给循环起名",
         syntax: "label 名字: for / while / do …",
-        body: "标在循环前面，让 `break 名字;` / `continue 名字;` 能指定跳到哪一层。\n\
-               多层嵌套里只想跳出外面那层时用，比加标志变量干净。",
+        body: "标在循环（或 `do` 块）前面，让 `break 名字;` / `continue 名字;` 能指定跳到\n\
+               哪一层。多层嵌套里只想跳出外面那层时用，比加标志变量干净。\n\
+               标签只在这条语句上生效，不占变量名、也不进作用域。",
         example: "label outer: for row in rows {\n    for cell in row {\n        if cell == nil {\n            continue outer;\n        }\n    }\n}",
     },
 ];
 
-/// 编译器无条件注入的两个全局。它们不在任何 `.sun` 文件里声明，但生成的 Lua
+/// 编译器无条件注入的三个全局。它们不在任何 `.sun` 文件里声明，但生成的 Lua
 /// 里一定存在，所以补全、hover、染色都要当全局认。
 pub const GLOBALS: &[Global] = &[
     Global {
@@ -307,7 +431,7 @@ pub const GLOBALS: &[Global] = &[
         body: "编译器注入的**行号映射表**。键是 `debug.getinfo(n, \"S\").source` 的原文\n\
                （带 `@` 前缀，不改写），值里有 `path`（对应的 Sun 文件）和\n\
                `transformLine(lua_line)`（把 Lua 行号翻回 Sun 行号，查不到返回 `nil`）。\n\n\
-               因为注入的代码全压在第 1 行，Lua 里看到的行号会比 Sun 源码少 1——\n\
+               因为注入的代码全压在第 1 行，Lua 里看到的行号比 Sun 源码少 1——\n\
                `transformLine` 就是干这个的。做栈回溯、包一层 `xpcall` 时用它把\n\
                Lua 的行号换成人能看懂的位置。",
         example: "let entry = _sun[debug.getinfo(1, \"S\").source];\nif entry != nil {\n    print(entry.path, entry.transformLine(2));\n}",
@@ -316,11 +440,28 @@ pub const GLOBALS: &[Global] = &[
         name: "_SunArray",
         signature: "class _SunArray  -- 数组字面量 [ ... ] 的元表",
         body: "编译器注入的数组类，**0 基**，长度记在 `__sun_len` 上（Lua 的 `#` 对 0 基\n\
-               表不可靠）。`[a, b]` 会降级成挂了这个元表的表。\n\n\
-               只能通过 `push` / `insert` / `splice` 增加元素：直接 `a[5] = v` 会撞上\n\
-               `__newindex` 报错；已存在的下标可以正常赋值。非数字键（`a.name = v`）允许。\n\
+               表不可靠，LuaJIT 还不认 `__len`，所以取长度一律用 `a:len()`）。`[a, b]`\n\
+               降级成挂了这个元表的表。\n\n\
+               只能通过 `push` / `insert` / `splice` 增加元素：`a[5] = v` 这种「新下标」\n\
+               会撞上 `__newindex` 报错（已存在的下标可以正常赋值）；非数字键\n\
+               （`a.name = v`）允许。删元素用 `remove`，别赋 `nil`。\n\
+               常用方法：`push` / `pop` / `shift` / `unshift` / `insert` / `remove` /\n\
+               `splice` / `slice` / `map` / `filter` / `reduce` / `forEach` / `find` /\n\
+               `includes` / `indexOf` / `reverse` / `sort` / `join` / `concat` / `len` /\n\
+               `iter`（给泛型 `for` 用的 0 基迭代器）等。\n\
                注入段整段压在生成代码的第 1 行，`_G._SunArray` 已有值就跳过，不覆盖\n\
                使用者自己的实现。",
-        example: "let list = [1, 2, 3];\nprint(list:len());\nlist:push(4);\nprint(list[1]);\nlist[1] = 20;",
+        example: "let list = [1, 2, 3];\nprint(list:len());\nlist:push(4);\nprint(list[1]);\nlist[1] = 20;\nfor i, v in list:iter() {\n    print(i, v);\n}",
+    },
+    Global {
+        name: "_SunIsof",
+        signature: "function _SunIsof(value, cls) -> boolean",
+        body: "`isof` 的运行时实现，编译器注入。从 `value` 的元表开始沿 `getmetatable`\n\
+               链上溯，链上出现 `cls` 就返回 `true`，否则 `false`（`cls` 是 `nil` 也不报错）。\n\n\
+               一般不用直接调——源码里写 `值 isof 类` 就会降级成 `_G._SunIsof(值, 类)`，\n\
+               求值顺序和书写顺序一致（先值后类）。链的形状正好对上类的降级：实例的\n\
+               元表是类表，类表的元表是父类，所以继承天然被覆盖。\n\
+               只用到了 `getmetatable`，因此手写了元表的普通表也能判断。",
+        example: "print(_SunIsof(Dog.new(), Animal));\nprint(Dog.new() isof Animal);",
     },
 ];
