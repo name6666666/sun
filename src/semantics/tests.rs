@@ -1001,6 +1001,9 @@ fn injects_transform_line() {
     // 注入整段只有一行、不含注释：它是给机器的，不能占用户的行
     let prelude = out.code.lines().next().unwrap();
     assert!(!prelude.contains("--"), "{}", prelude);
+    // `do ;` 里的裸分号是 5.2 才允许的空语句：Lua 5.1 / LuaJIT（LÖVE 那套严格
+    // 5.1 模式）会在装载时报 `unexpected symbol near ';'`，所以开关语句之间只留空格。
+    assert!(!prelude.contains("do;"), "{}", prelude);
     assert!(
         prelude.contains("if _G._sun==nil then _G._sun={} end")
             && prelude.contains("transformLine")

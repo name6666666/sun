@@ -401,8 +401,11 @@ end
 /// 而 Lua 的 `a = b\n(f)()`、`return\nx` 这类歧义正是拿换行当分隔符的。
 fn position_helper(path: &str, rows: &[[u32; 8]], delta: u32) -> String {
     let mut s = String::new();
-    // 表按需新建：同一个 Lua 状态里多个编译产物共用一个 `_sun`
-    s.push_str("if _G._sun==nil then _G._sun={} end;do;local function transformLine(line) local segs={");
+    // 表按需新建：同一个 Lua 状态里多个编译产物共用一个 `_sun`。
+    //
+    // `end do` 之间**不能写分号**：`do ;` 里的裸 `;` 是 Lua 5.2 才允许的空语句，
+    // Lua 5.1 / LuaJIT（LÖVE 里那个严格 5.1 模式）会报 `unexpected symbol near ';'`。
+    s.push_str("if _G._sun==nil then _G._sun={} end do local function transformLine(line) local segs={");
     for r in rows {
         // 一行 8 个数：Lua 起止行列、Sun 起止行列……翻行只用到行，列留着给调试
         s.push_str(&format!(
