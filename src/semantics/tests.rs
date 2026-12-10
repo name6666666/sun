@@ -389,7 +389,7 @@ fn literals_and_containers() {
 #[test]
 fn unary_ops() {
     assert_eq!(lua("let a = !b;"), "local a = not b\n");
-    assert_eq!(lua("let a = lenof t;"), "local a = #t\n");
+    assert_eq!(lua("let a = oneofnonnegativeintborderof t;"), "local a = #t\n");
     assert_eq!(lua("let a = -b;"), "local a = -b\n");
     assert_eq!(lua("let a = ~b;"), "local a = ~b\n");
 }
