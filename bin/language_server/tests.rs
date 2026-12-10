@@ -1,55 +1,55 @@
-//! 语言服务器的单元测试：词法、位置换算、作用域、补全/跳转/重命名。
+//! 语言服务器的单元测试。
+//!
+//! 分两层测：
+//!
+//! * 纯函数层（`lexer` / `symbols` / `text` / `features`）——绝大多数断言在这儿，
+//!   不用起客户端；
+//! * 协议层（`server`）——只验能力声明，外加一次真的走 `tower_lsp` 服务的
+//!   「打开文档 → 收到诊断」往返，确认接线没接错。
 
-use serde_json::{json, Value};
+use std::collections::HashMap;
 
+use lsp_types::{
+    CompletionItem, GotoDefinitionResponse, OneOf, Position, PrepareRenameResponse,
+    SemanticTokens, Url,
+};
+use tower_lsp::LanguageServer;
+
+use crate::analysis::{self, analyze};
+use crate::features;
 use crate::lexer::{self, Kind};
-use crate::server::{self, Server};
 use crate::symbols;
-use crate::text::{LineIndex, Pos};
+use crate::text::LineIndex;
 
-/// 打开一个文档，返回装好它的服务器和它的 uri。
-fn open(text: &str) -> (Server, String) {
-    let uri = "file:///test.sun".to_string();
-    let mut server = Server::default();
-    let (_, messages) = server.handle(json!({
-        "jsonrpc": "2.0",
-        "method": "textDocument/didOpen",
-        "params": {"textDocument": {"uri": uri, "languageId": "sun", "version": 1, "text": text}},
-    }));
-    assert_eq!(messages.len(), 1, "didOpen 应该发一条诊断通知");
-    (server, uri)
-}
-
-fn request(server: &mut Server, method: &str, mut params: Value) -> Value {
-    if params.get("textDocument").is_none() {
-        params["textDocument"] = json!({"uri": "file:///test.sun"});
-    }
-    let (_, messages) = server.handle(json!({
-        "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
-    }));
-    messages
-        .into_iter()
-        .find_map(|m| {
-            if m.get("id").is_some() {
-                Some(m)
-            } else {
-                None
-            }
-        })
-        .expect("应该有响应")
-}
-
-/// 在源码里找 `needle` 第 `nth` 次出现的起点，再转成 LSP 位置。
-fn at(text: &str, needle: &str, nth: usize) -> Value {
+/// 在源码里找 `needle` 第 `nth` 次出现的起点，再转成字节偏移。
+fn offset_of(text: &str, needle: &str, nth: usize) -> usize {
     let mut from = 0;
     for _ in 0..nth {
-        let found = text[from..].find(needle).expect("找不到锚点") + from;
-        from = found + needle.len();
+        from = text[from..]
+            .find(needle)
+            .unwrap_or_else(|| panic!("找不到锚点 {needle:?} nth={nth}"))
+            + from
+            + needle.len();
     }
-    let offset = text[from..].find(needle).unwrap_or_else(|| panic!("找不到锚点 {needle:?} nth={nth} from={from} text={text:?}")) + from;
-    let lines = LineIndex::new(text);
-    let pos = lines.position(text, offset);
-    json!({"line": pos.line, "character": pos.character})
+    text[from..]
+        .find(needle)
+        .unwrap_or_else(|| panic!("找不到锚点 {needle:?} nth={nth} from={from}"))
+        + from
+}
+
+/// 同 [`offset_of`]，直接给 LSP 位置（用锚点起点）。
+fn pos_of(text: &str, needle: &str, nth: usize, shift: u32) -> Position {
+    let offset = offset_of(text, needle, nth) + shift as usize;
+    LineIndex::new(text).position(text, offset)
+}
+
+fn uri() -> Url {
+    Url::parse("file:///test.sun").expect("合法的 file uri")
+}
+
+/// 分析一份源码（语法坏掉时也能拿到 token）。
+fn analyzed(text: &str) -> analysis::Analysis {
+    analyze(text)
 }
 
 // ---------------------------------------------------------------------------
@@ -108,31 +108,40 @@ fn positions_use_utf16_units() {
         let pos = lines.position(src, offset);
         assert_eq!(lines.offset(src, pos), offset, "offset {offset} 往返失败");
     }
-    assert_eq!(lines.offset(src, Pos::new(1, 4)), line1 + 4);
+    assert_eq!(
+        lines.offset(
+            src,
+            Position {
+                line: 1,
+                character: 4
+            }
+        ),
+        line1 + 4
+    );
 }
 
 #[test]
 fn range_is_clamped_to_line_ends() {
     let src = "abc\ndef";
     let lines = LineIndex::new(src);
-    let (start, end) = lines.range(src, (1, 2));
-    assert_eq!((start.line, start.character), (0, 1));
-    assert_eq!((end.line, end.character), (0, 2));
+    let range = lines.range(src, (1, 2));
+    assert_eq!((range.start.line, range.start.character), (0, 1));
+    assert_eq!((range.end.line, range.end.character), (0, 2));
 }
 
 // ---------------------------------------------------------------------------
 // 作用域
 // ---------------------------------------------------------------------------
 
-fn index_of(src: &str) -> (symbols::Index, usize) {
+fn index_of(src: &str) -> symbols::Index {
     let block = sun::ast::parse(src).expect("语法应该过");
-    (symbols::build(src, &block), src.len())
+    symbols::build(src, &block)
 }
 
 #[test]
 fn inner_let_shadows_outer() {
     let src = "let x = 1;\ndo {\n    let x = 2;\n    print(x);\n}\nprint(x);\n";
-    let (index, _) = index_of(src);
+    let index = index_of(src);
     let inner_use = src.find("print(x)").unwrap() + 6;
     let outer_use = src.rfind("print(x)").unwrap() + 6;
 
@@ -146,13 +155,19 @@ fn inner_let_shadows_outer() {
 #[test]
 fn params_and_loop_vars_are_scoped_to_body() {
     let src = "function f(a) {\n    print(a);\n}\nfor i = 0 -> 3 {\n    print(i);\n}\nprint(a);\n";
-    let (index, _) = index_of(src);
+    let index = index_of(src);
     let a_use = src.find("print(a)").unwrap() + 6;
     let i_use = src.find("print(i)").unwrap() + 6;
     let a_out = src.rfind("print(a)").unwrap() + 6;
 
-    assert_eq!(index.resolve("a", a_use).unwrap().kind, symbols::DeclKind::Parameter);
-    assert_eq!(index.resolve("i", i_use).unwrap().kind, symbols::DeclKind::Variable);
+    assert_eq!(
+        index.resolve("a", a_use).unwrap().kind,
+        symbols::DeclKind::Parameter
+    );
+    assert_eq!(
+        index.resolve("i", i_use).unwrap().kind,
+        symbols::DeclKind::Variable
+    );
     // 出了函数体，`a` 不再可见（这里也没有别的 a）
     assert!(index.resolve("a", a_out).is_none());
 }
@@ -160,7 +175,7 @@ fn params_and_loop_vars_are_scoped_to_body() {
 #[test]
 fn functions_can_forward_reference() {
     let src = "function f() {\n    return g();\n}\nfunction g() {\n    return 1;\n}\n";
-    let (index, _) = index_of(src);
+    let index = index_of(src);
     let use_at = src.find("g()").unwrap();
     let decl = index.resolve("g", use_at).expect("前向引用应该能解析");
     assert!(decl.name_span.0 > use_at);
@@ -169,7 +184,7 @@ fn functions_can_forward_reference() {
 #[test]
 fn methods_resolve_inside_their_class() {
     let src = "class Star {\n    hp = 1;\n    update(dt) {\n        self.hp = 1;\n        self.update();\n    }\n    hit() {\n        return 1;\n    }\n}\n";
-    let (index, _) = index_of(src);
+    let index = index_of(src);
     let hit_at = src.find("hit()").unwrap();
     let decl = index.resolve_member("hit", hit_at).expect("成员应该能解析");
     assert_eq!(decl.owner.as_deref(), Some("Star"));
@@ -185,45 +200,46 @@ fn methods_resolve_inside_their_class() {
 // 补全
 // ---------------------------------------------------------------------------
 
+fn labels(items: Vec<CompletionItem>) -> Vec<String> {
+    items.into_iter().map(|i| i.label).collect()
+}
+
 #[test]
 fn completion_lists_visible_names() {
     let text = "let alpha = 1;\nfunction beta() {\n    let gamma = 2;\n    al\n}\n";
-    let (mut server, _) = open(text);
-    // 光标放在 `al` 之后
-    let pos = at(text, "    al", 0);
-    let char = pos["character"].as_u64().unwrap() + 6;
-    let resp = request(
-        &mut server,
-        "textDocument/completion",
-        json!({"position": {"line": 3, "character": char}}),
-    );
-    let items = resp["result"].as_array().expect("补全应该是数组");
-    let labels: Vec<&str> = items
-        .iter()
-        .filter_map(|i| i["label"].as_str())
-        .collect();
-    assert!(labels.contains(&"alpha"), "{labels:?}");
-    assert!(!labels.contains(&"beta"), "前缀 al 不该出 beta");
+    // 光标放在 `al` 之后（这一行本来就写坏了，靠容错分析救回来）
+    let at = offset_of(text, "    al", 0) + 6;
+    let items = labels(complete(text, at));
+    assert!(items.contains(&"alpha".to_string()), "{items:?}");
+    assert!(!items.contains(&"beta".to_string()), "前缀 al 不该出 beta");
 }
 
 #[test]
 fn completion_after_dot_offers_members() {
     let text = "class Star {\n    hp = 1;\n    hit() { return 1; }\n}\nlet s = 1;\ns.h\n";
-    let (mut server, _) = open(text);
-    let pos = at(text, "s.h", 0);
-    let resp = request(
-        &mut server,
-        "textDocument/completion",
-        json!({"position": {"line": pos["line"], "character": pos["character"].as_u64().unwrap() + 3}}),
-    );
-    let labels: Vec<String> = resp["result"]
-        .as_array()
-        .expect("补全应该是数组")
-        .iter()
-        .filter_map(|i| i["label"].as_str().map(str::to_string))
-        .collect();
+    let at = offset_of(text, "s.h", 0) + 3;
+    let items = labels(complete(text, at));
+    assert!(items.contains(&"hp".to_string()), "{items:?}");
+    assert!(items.contains(&"hit".to_string()), "{items:?}");
+}
+
+/// 补全总是发生在「源码还没写完」的时刻，所以统一走容错分析。
+fn complete(text: &str, at: usize) -> Vec<CompletionItem> {
+    let doc = analyze(text);
+    let analysis = analysis::for_cursor(text, &doc, at);
+    features::completion(&analysis, text, at)
+}
+
+#[test]
+fn completion_survives_a_half_typed_line() {
+    // 用户刚敲完 `obj.`，整份源码是坏语法——容错分析要能救回来
+    let text = "class Star {\n    hp = 1;\n    hit() { return 1; }\n}\nlet s = Star();\ns.\n";
+    let doc = analyze(text);
+    assert!(doc.issue.is_some(), "这份源码本来就是坏的");
+    let at = text.find("s.\n").unwrap() + 2;
+    let analysis = analysis::for_cursor(text, &doc, at);
+    let labels = labels(features::completion(&analysis, text, at));
     assert!(labels.contains(&"hp".to_string()), "{labels:?}");
-    assert!(labels.contains(&"hit".to_string()), "{labels:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -233,159 +249,16 @@ fn completion_after_dot_offers_members() {
 #[test]
 fn definition_points_at_the_declaration() {
     let text = "let alpha = 1;\nprint(alpha);\n";
-    let (mut server, _) = open(text);
-    let pos = at(text, "print(alpha)", 0);
-    let resp = request(
-        &mut server,
-        "textDocument/definition",
-        json!({"position": {"line": pos["line"], "character": pos["character"].as_u64().unwrap() + 6}}),
-    );
-    let result = &resp["result"];
-    assert_eq!(result["uri"], "file:///test.sun");
-    assert_eq!(result["range"]["start"]["line"], 0);
-    assert_eq!(result["range"]["start"]["character"], 4);
-}
-
-#[test]
-fn rename_only_touches_the_same_declaration() {
-    let text = "let x = 1;\ndo {\n    let x = 2;\n    print(x);\n}\nprint(x);\n";
-    let (mut server, _) = open(text);
-    // 内层的 print(x)
-    let pos = at(text, "    let x = 2;", 0);
-    let resp = request(
-        &mut server,
-        "textDocument/rename",
-        json!({
-            "position": {"line": pos["line"], "character": pos["character"].as_u64().unwrap() + 8},
-            "newName": "inner",
-        }),
-    );
-    let edits = resp["result"]["changes"]["file:///test.sun"]
-        .as_array()
-        .expect("重命名应该给出编辑");
-    assert_eq!(edits.len(), 2, "只有声明 + 内层使用两处：{edits:?}");
-    for edit in edits {
-        assert_eq!(edit["newText"], "inner");
-    }
-}
-
-#[test]
-fn prepare_rename_rejects_builtin_globals() {
-    let text = "print(1);\n";
-    let (mut server, _) = open(text);
-    let pos = at(text, "print(1)", 0);
-    let resp = request(
-        &mut server,
-        "textDocument/prepareRename",
-        json!({"position": pos}),
-    );
-    assert!(resp.get("error").is_some(), "无声明应该报错：{resp}");
-}
-
-// ---------------------------------------------------------------------------
-// 染色 / 诊断 / 大纲 / 协议
-// ---------------------------------------------------------------------------
-
-#[test]
-fn semantic_tokens_classify_identifiers() {
-    let text = "class Star {\n    hp = 1;\n}\nlet s = Star();\n-- hi\n";
-    let (mut server, _) = open(text);
-    let resp = request(&mut server, "textDocument/semanticTokens/full", json!({}));
-    let data: Vec<u64> = resp["result"]["data"]
-        .as_array()
-        .expect("data 应该是数组")
-        .iter()
-        .filter_map(Value::as_u64)
-        .collect();
-    assert_eq!(data.len() % 5, 0);
-    let types: Vec<u64> = data.chunks(5).map(|c| c[3]).collect();
-    // 至少出现关键字、类、属性、变量、注释
-    assert!(types.contains(&9), "关键字：{types:?}");
-    assert!(types.contains(&1), "类：{types:?}");
-    assert!(types.contains(&8), "属性：{types:?}");
-    assert!(types.contains(&12), "注释：{types:?}");
-}
-
-#[test]
-fn semantic_tokens_never_span_lines() {
-    let text = "let s = \"a\nb\";\n/* x\ny */\nlet t = `a\nb$1$c`;\n";
-    let analysis = server::analyze(text);
-    let data = crate::tokens::build(text, &analysis.toks, &analysis.index, &analysis.lines);
-    // 按 delta 还原每段的绝对位置，确认它整段落在同一行内
-    let lines = LineIndex::new(text);
-    let (mut line, mut ch) = (0u32, 0u32);
-    for chunk in data.chunks(5) {
-        if chunk[0] == 0 {
-            ch += chunk[1];
-        } else {
-            line += chunk[0];
-            ch = chunk[1];
-        }
-        let len = chunk[2];
-        assert!(len > 0, "长度不能为 0");
-        let line_len = crate::text::utf16_len(lines.line_text(text, line));
-        assert!(
-            ch + len <= line_len,
-            "token 越过了行尾：line={line} ch={ch} len={len} 行长={line_len}"
-        );
-    }
-}
-
-#[test]
-fn diagnostics_report_parse_errors() {
-    let text = "let x = ;\n";
-    let (mut server, _) = open(text);
-    let (_, messages) = server.handle(json!({
-        "jsonrpc": "2.0",
-        "method": "textDocument/didChange",
-        "params": {
-            "textDocument": {"uri": "file:///test.sun", "version": 2},
-            "contentChanges": [{"text": "let y = ;\n"}],
-        },
-    }));
-    let diag = messages
-        .iter()
-        .find(|m| m["method"] == "textDocument/publishDiagnostics")
-        .expect("应该发诊断");
-    assert_eq!(diag["params"]["diagnostics"][0]["severity"], 1);
-}
-
-#[test]
-fn document_symbols_are_nested() {
-    let text = "class Star {\n    hit() { return 1; }\n}\nfunction free() {}\n";
-    let (mut server, _) = open(text);
-    let resp = request(&mut server, "textDocument/documentSymbol", json!({}));
-    let symbols = resp["result"].as_array().expect("应该是数组");
-    assert_eq!(symbols.len(), 2);
-    assert_eq!(symbols[0]["name"], "Star");
-    assert_eq!(symbols[0]["children"][0]["name"], "hit");
-    assert_eq!(symbols[1]["name"], "free");
-}
-
-#[test]
-fn initialize_advertises_the_features() {
-    let mut server = Server::default();
-    let (_, messages) = server.handle(json!({
-        "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": null},
-    }));
-    let caps = &messages[0]["result"]["capabilities"];
-    assert_eq!(caps["definitionProvider"], true);
-    assert_eq!(caps["renameProvider"]["prepareProvider"], true);
-    assert_eq!(caps["semanticTokensProvider"]["full"], true);
-    assert!(caps["completionProvider"]["triggerCharacters"]
-        .as_array()
-        .unwrap()
-        .contains(&json!(".")));
-}
-
-#[test]
-fn unknown_requests_get_an_error_instead_of_a_panic() {
-    let mut server = Server::default();
-    let (_, messages) = server.handle(json!({
-        "jsonrpc": "2.0", "id": 7, "method": "textDocument/formatting", "params": {},
-    }));
-    assert_eq!(messages[0]["id"], 7);
-    assert!(messages[0]["error"]["message"].as_str().unwrap().contains("不支持"));
+    let analysis = analyzed(text);
+    let at = offset_of(text, "print(alpha)", 0) + 6;
+    let Some(GotoDefinitionResponse::Scalar(location)) =
+        features::definition(&analysis, text, at, &uri(), None)
+    else {
+        panic!("应该有跳转目标");
+    };
+    assert_eq!(location.uri, uri());
+    assert_eq!(location.range.start.line, 0);
+    assert_eq!(location.range.start.character, 4);
 }
 
 #[test]
@@ -396,28 +269,240 @@ fn definition_crosses_import_boundary() {
     let main = "import lib -> helper;\nprint(helper());\n";
     std::fs::write(dir.join("main.sun"), main).expect("写 main");
 
-    let main_uri = crate::server::path_to_uri(&dir.join("main.sun"));
-    let mut server = Server::default();
-    server.handle(json!({
-        "jsonrpc": "2.0",
-        "method": "textDocument/didOpen",
-        "params": {"textDocument": {"uri": main_uri, "languageId": "sun", "version": 1, "text": main}},
-    }));
-
-    let pos = at(main, "print(helper)", 0);
-    let (_, messages) = server.handle(json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "textDocument/definition",
-        "params": {
-            "textDocument": {"uri": main_uri},
-            "position": {"line": pos["line"], "character": pos["character"].as_u64().unwrap() + 6},
-        },
-    }));
-    let result = &messages[0]["result"];
-    let uri = result["uri"].as_str().expect("应该跳到 lib.sun");
-    assert!(uri.ends_with("lib.sun"), "{uri}");
-    assert_eq!(result["range"]["start"]["line"], 0);
+    let main_uri = Url::from_file_path(dir.join("main.sun")).expect("路径 → uri");
+    let analysis = analyzed(main);
+    let at = offset_of(main, "print(helper", 0) + 6;
+    let Some(GotoDefinitionResponse::Scalar(location)) =
+        features::definition(&analysis, main, at, &main_uri, Some(&dir))
+    else {
+        panic!("应该跳到 lib.sun");
+    };
+    assert!(location.uri.path().ends_with("lib.sun"), "{}", location.uri);
+    assert_eq!(location.range.start.line, 0);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rename_only_touches_the_same_declaration() {
+    let text = "let x = 1;\ndo {\n    let x = 2;\n    print(x);\n}\nprint(x);\n";
+    let analysis = analyzed(text);
+    // 内层的 `let x = 2;`（`x` 在行内第 8 列）
+    let at = offset_of(text, "    let x = 2;", 0) + 8;
+    let edit = features::rename(&analysis, text, at, "inner", &uri()).expect("应该能改");
+    let changes: HashMap<Url, Vec<lsp_types::TextEdit>> = edit.changes.expect("changes");
+    let edits = changes.get(&uri()).expect("test.sun 的编辑");
+    assert_eq!(edits.len(), 2, "只有声明 + 内层使用两处：{edits:?}");
+    assert!(edits.iter().all(|e| e.new_text == "inner"));
+}
+
+#[test]
+fn rename_rejects_keywords_and_builtin_globals() {
+    let text = "let x = 1;\nprint(x);\n";
+    let analysis = analyzed(text);
+    let at = offset_of(text, "let x", 0) + 4;
+    let err = features::rename(&analysis, text, at, "return", &uri()).expect_err("关键字不行");
+    assert!(err.contains("不是合法的 Sun 标识符"), "{err}");
+
+    let at = offset_of(text, "print(x)", 0);
+    let err = features::prepare_rename(&analysis, text, at).expect_err("print 没有声明");
+    assert!(err.contains("没有对应的声明"), "{err}");
+}
+
+#[test]
+fn prepare_rename_returns_the_name_range() {
+    let text = "let alpha = 1;\nprint(alpha);\n";
+    let analysis = analyzed(text);
+    let at = offset_of(text, "let alpha", 0) + 4;
+    let Some(PrepareRenameResponse::RangeWithPlaceholder { range, placeholder }) =
+        features::prepare_rename(&analysis, text, at).ok()
+    else {
+        panic!("应该给出可改范围");
+    };
+    assert_eq!(placeholder, "alpha");
+    assert_eq!((range.start.line, range.start.character), (0, 4));
+    assert_eq!((range.end.line, range.end.character), (0, 9));
+}
+
+#[test]
+fn references_share_one_declaration() {
+    let text = "let x = 1;\ndo {\n    let x = 2;\n    print(x);\n}\nprint(x);\n";
+    let analysis = analyzed(text);
+    let at = offset_of(text, "    let x = 2;", 0) + 8;
+    let all = features::references(&analysis, text, at, &uri(), true);
+    assert_eq!(all.len(), 2, "{all:?}");
+    let without_decl = features::references(&analysis, text, at, &uri(), false);
+    assert_eq!(without_decl.len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 染色 / 诊断 / 大纲
+// ---------------------------------------------------------------------------
+
+fn token_types(tokens: &SemanticTokens) -> Vec<u32> {
+    tokens.data.iter().map(|t| t.token_type).collect()
+}
+
+#[test]
+fn semantic_tokens_classify_identifiers() {
+    let text = "class Star {\n    hp = 1;\n}\nlet s = Star();\n-- hi\n";
+    let analysis = analyzed(text);
+    let types = token_types(&features::semantic_tokens(&analysis, text));
+    // 至少出现关键字、类、属性、变量、注释
+    assert!(types.contains(&9), "关键字：{types:?}");
+    assert!(types.contains(&1), "类：{types:?}");
+    assert!(types.contains(&8), "属性：{types:?}");
+    assert!(types.contains(&12), "注释：{types:?}");
+}
+
+#[test]
+fn semantic_tokens_never_span_lines() {
+    let text = "let s = \"a\nb\";\n/* x\ny */\nlet t = `a\nb$1$c`;\n";
+    let analysis = analyzed(text);
+    let tokens = features::semantic_tokens(&analysis, text);
+    // 按 delta 还原每段的绝对位置，确认它整段落在同一行内
+    let lines = &analysis.lines;
+    let (mut line, mut ch) = (0u32, 0u32);
+    for token in &tokens.data {
+        if token.delta_line == 0 {
+            ch += token.delta_start;
+        } else {
+            line += token.delta_line;
+            ch = token.delta_start;
+        }
+        assert!(token.length > 0, "长度不能为 0");
+        let line_len = crate::text::utf16_len(lines.line_text(text, line));
+        assert!(
+            ch + token.length <= line_len,
+            "token 越过了行尾：line={line} ch={ch} len={} 行长={line_len}",
+            token.length
+        );
+    }
+}
+
+#[test]
+fn diagnostics_report_errors() {
+    // 语法错
+    let text = "let x = ;\n";
+    let diags = analysis::diagnostics(text, &analyzed(text));
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].range.start.line, 0);
+
+    // 语法过、语义不过（`break` 在循环外）
+    let text = "break;\n";
+    let diags = analysis::diagnostics(text, &analyzed(text));
+    assert_eq!(diags.len(), 1, "{diags:?}");
+
+    // 干净的源码不该有诊断
+    assert!(analysis::diagnostics("let x = 1;\n", &analyzed("let x = 1;\n")).is_empty());
+}
+
+#[test]
+fn document_symbols_are_nested() {
+    let text = "class Star {\n    hit() { return 1; }\n}\nfunction free() {}\n";
+    let analysis = analyzed(text);
+    let symbols = features::document_symbols(&analysis, text);
+    assert_eq!(symbols.len(), 2);
+    assert_eq!(symbols[0].name, "Star");
+    let children = symbols[0].children.as_ref().expect("类有成员");
+    assert_eq!(children[0].name, "hit");
+    assert_eq!(symbols[1].name, "free");
+}
+
+#[test]
+fn hover_shows_the_declaration() {
+    let text = "function helper() {\n    return 1;\n}\nhelper();\n";
+    let analysis = analyzed(text);
+    let at = pos_of(text, "helper();", 0, 1);
+    let at = LineIndex::new(text).offset(text, at);
+    let hover = features::hover(&analysis, text, at).expect("应该有 hover");
+    let lsp_types::HoverContents::Markup(markup) = hover.contents else {
+        panic!("用 markdown");
+    };
+    assert!(markup.value.contains("function helper"), "{}", markup.value);
+}
+
+// ---------------------------------------------------------------------------
+// 协议层
+// ---------------------------------------------------------------------------
+
+#[test]
+fn capabilities_cover_the_features() {
+    let caps = crate::server::capabilities();
+    assert!(matches!(caps.definition_provider, Some(OneOf::Left(true))));
+    assert!(matches!(caps.references_provider, Some(OneOf::Left(true))));
+    let Some(OneOf::Right(rename)) = caps.rename_provider else {
+        panic!("应该声明 rename");
+    };
+    assert_eq!(rename.prepare_provider, Some(true));
+
+    let Some(lsp_types::SemanticTokensServerCapabilities::SemanticTokensOptions(tokens)) =
+        caps.semantic_tokens_provider
+    else {
+        panic!("应该声明染色");
+    };
+    assert!(matches!(
+        tokens.full,
+        Some(lsp_types::SemanticTokensFullOptions::Bool(true))
+    ));
+    // legend 里的类型必须和 `tokens::build` 发出去的数字对得上
+    assert_eq!(tokens.legend.token_types.len(), crate::tokens::TOKEN_TYPES.len());
+
+    let triggers = caps.completion_provider.expect("补全").trigger_characters;
+    assert!(triggers.unwrap().contains(&".".to_string()));
+}
+
+/// 真走一遍 `tower_lsp` 的服务：初始化 → 打开文档 → 收到诊断通知。
+///
+/// 这一段纯函数测试覆盖不到：它验的是「能力协商、方法路由、往客户端发通知」这条
+/// 线真的接上了。
+#[tokio::test]
+async fn service_publishes_diagnostics_on_open() {
+    use futures::StreamExt;
+    use tower::{Service, ServiceExt};
+    use tower_lsp::jsonrpc::Request;
+    use tower_lsp::LspService;
+
+    let (mut service, socket) = LspService::new(crate::server::Backend::new);
+    let (mut requests, _responses) = socket.split();
+
+    // 必须先 initialize：tower-lsp 在收到成功的 initialize 之前会**丢弃**服务端
+    // 通知，不初始化的话后面根本发不出诊断，测试就会一直等。
+    let init = Request::build("initialize")
+        .id(1)
+        .params(serde_json::json!({"capabilities": {}}))
+        .finish();
+    let response = service
+        .ready()
+        .await
+        .expect("服务应该就绪")
+        .call(init)
+        .await
+        .expect("initialize 不该失败");
+    assert!(response.expect("initialize 要有响应").result().is_some());
+
+    let reader = tokio::spawn(async move {
+        while let Some(request) = requests.next().await {
+            if request.method() == "textDocument/publishDiagnostics" {
+                return request.params().cloned();
+            }
+        }
+        None
+    });
+
+    service
+        .inner()
+        .did_open(lsp_types::DidOpenTextDocumentParams {
+            text_document: lsp_types::TextDocumentItem {
+                uri: uri(),
+                language_id: "sun".to_string(),
+                version: 1,
+                text: "let x = ;\n".to_string(),
+            },
+        })
+        .await;
+
+    let params = reader.await.expect("读通知的任务不该崩").expect("应该推诊断");
+    assert_eq!(params["diagnostics"][0]["severity"], 1, "{params}");
+    assert_eq!(params["diagnostics"][0]["source"], "sun", "{params}");
 }

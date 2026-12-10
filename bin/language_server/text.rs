@@ -6,21 +6,13 @@
 //! 不能拿字节数当列号：一个汉字是 3 字节 / 1 个 UTF-16 码元，一个 emoji 是
 //! 4 字节 / 2 个码元。
 //!
+//! 类型直接用 `lsp_types` 的 [`Position`] / [`Range`] / [`Location`]，不另外定义
+//! 一套再转换——协议结构体一多，两套类型互转会变成主要工作量。
+//!
 //! [`LineIndex`] 只存每行起始的字节位置，换算时再按行扫字符。文件都不大，
 //! 这样比预先给每个字节建表省内存，也不会和「每次 didChange 都换整份文本」冲突。
 
-/// LSP 的 `Position`（0 基）。行列都用 `u32`，和协议字段一致。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
-pub struct Pos {
-    pub line: u32,
-    pub character: u32,
-}
-
-impl Pos {
-    pub fn new(line: u32, character: u32) -> Self {
-        Pos { line, character }
-    }
-}
+use lsp_types::{Location, Position, Range, Url};
 
 /// 一个字符串有多少个 UTF-16 码元（LSP 的列宽单位）。
 pub fn utf16_len(s: &str) -> u32 {
@@ -73,7 +65,7 @@ impl LineIndex {
     }
 
     /// 字节偏移 → 位置。偏移可以落在字符中间（会被钳到前一个边界）。
-    pub fn position(&self, text: &str, offset: usize) -> Pos {
+    pub fn position(&self, text: &str, offset: usize) -> Position {
         let offset = clamp_boundary(text, offset.min(text.len()));
         let line = match self.starts.binary_search(&offset) {
             Ok(i) => i,
@@ -81,14 +73,14 @@ impl LineIndex {
             Err(i) => i - 1,
         };
         let start = self.starts[line];
-        Pos {
+        Position {
             line: line as u32,
             character: utf16_len(&text[start..offset]),
         }
     }
 
     /// 位置 → 字节偏移。`character` 超出行尾时钳到行尾；落在代理对中间时向后取整。
-    pub fn offset(&self, text: &str, pos: Pos) -> usize {
+    pub fn offset(&self, text: &str, pos: Position) -> usize {
         let start = self.line_start(pos.line).min(text.len());
         if pos.line >= self.line_count() {
             return text.len();
@@ -104,11 +96,20 @@ impl LineIndex {
         start + line.len()
     }
 
-    /// `(start, end)` 字节区间 → LSP 的 `Range`。
-    pub fn range(&self, text: &str, span: (usize, usize)) -> (Pos, Pos) {
-        let a = self.position(text, span.0);
-        let b = self.position(text, span.1.max(span.0));
-        (a, b)
+    /// `(start, end)` 字节区间 → LSP 的 [`Range`]。
+    pub fn range(&self, text: &str, span: (usize, usize)) -> Range {
+        Range {
+            start: self.position(text, span.0),
+            end: self.position(text, span.1.max(span.0)),
+        }
+    }
+
+    /// `(start, end)` 字节区间 → 带 uri 的 [`Location`]（跳转/引用都回这个）。
+    pub fn location(&self, uri: &Url, text: &str, span: (usize, usize)) -> Location {
+        Location {
+            uri: uri.clone(),
+            range: self.range(text, span),
+        }
     }
 }
 
