@@ -253,6 +253,21 @@ pub enum Top {
         name: StringNode,
         members: Vec<(StringNode, Option<StringNode>)>,
     },
+    Match {
+        target: ExprNode,
+        branches: Vec<(PatternNode, Block)>,
+        r#else: Option<Block>
+    }
+}
+
+pub type PatternNode = Node<Pattern>;
+#[derive(Debug, Clone)]
+pub enum Pattern {
+    Table(Vec<(ExprNode, StringNode)>),
+    Array(Vec<StringNode>),
+    Eq(Expr),
+    Isof(Expr),
+    RawEq(Expr),
 }
 
 pub type MemberNode = Node<Member>;

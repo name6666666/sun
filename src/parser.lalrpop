@@ -9,7 +9,7 @@ match {
     "function", "return", "let", "break", "continue", "in", "do", "raw",
     "true", "false", "nil", "oneofnonnegativeintborderorstrlenof", "for", "while", "if", "else",
     "until", "const", "defer", "try", "catch", "by", "class", "throw", "isof",
-    "import", "extends", "as", "static", "enum", "label",
+    "import", "extends", "as", "static", "enum", "label", "match",
     "+=", "-=", "*=", "/=", "//=", "..=", "%=", "&=", "|=", "^=", ">>=", "<<=", "//",
     "&&=", "||=", "**=", "@",
     "...", "..", ":", ",", ";", "==", "=", ".", "!=", "->",
@@ -180,7 +180,8 @@ _Pair: (Node<Expr>, Node<Expr>) = {
     <l:@L> "function" <i:Ident> <args:ParenSeq<Arg>> <ret:("->" <Expr>)?> <body:Block> <r:@R> => (
         Node{node: Expr::String(i.node.into()), span: i.span},
         Node{node: Expr::Function{args, ret: ret.map(Into::into), body}, span: (l, r)}
-    )
+    ),
+    <i:Ident> => (Node{node: Expr::String(i.node.into()), span: i.span}, Node{node: Expr::Var(i.node), span: i.span})
 }
 
 _Atom: Expr = {
@@ -382,9 +383,24 @@ _Top: Top = {
     },
     "enum" <name:Ident> <members:BraceSeq<(<Ident> <("=" <@L> <NUMBER> <@R>)?>)>> => Top::Enum{name, members: members.into_iter().map(|x| {
         (x.0, x.1.map(|s| Node{node: s.1.into(), span: (s.0, s.2)}))
-    }).collect()}
+    }).collect()},
+    "match" <target:Expr> "{" <branches:(Pattern "->" Block)*> <r#else:("else" <Block>)?> "}" => Top::Match{target, branches, r#else}
 }
 Top = Node<_Top>;
+
+_Pattern: Pattern = {
+    "isof" <Expr> => Pattern::Isof(<>.node),
+    "==" <Expr> => Pattern::Eq(<>.node),
+    "raw" "==" <Expr> => Pattern::RawEq(<>.node),
+    SquareSeq<Ident> => Pattern::Array(<>),
+    BraceSeq<_TablePatterInner> => Pattern::Table(<>)
+}
+Pattern = Node<_Pattern>;
+
+_TablePatterInner: (ExprNode, StringNode) = {
+    "[" <x:Expr> "]" "=" <y:Ident> => (x, y),
+    <x:Ident> <y:("=" <Ident>)?> => (Node{node: Expr::String(x.node), span: x.span}, if let Some(s) = y {s} else {x})
+}
 
 _Member: Member = {
     <decorators:("@"<Expr>)*> <is_static:"static"?> <name:Ident> <args:ParenSeq<Arg>> <ret:("->" <Expr>)?> <body:Block> => Member::Method{
