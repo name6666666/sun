@@ -545,9 +545,28 @@ fn array_class_is_injected_only_when_used() {
 #[test]
 fn unary_ops() {
     assert_eq!(lua("let a = !b;"), "local a = not b\n");
-    assert_eq!(lua("let a = oneofnonnegativeintborderof t;"), "local a = #t\n");
+    assert_eq!(lua("let a = oneofnonnegativeintborderorstrlenof t;"), "local a = #t\n");
     assert_eq!(lua("let a = -b;"), "local a = -b\n");
     assert_eq!(lua("let a = ~b;"), "local a = ~b\n");
+}
+
+/// 彩蛋关键字是逃生舱：原样透传成 Lua 的 `#`，**不做任何修正**。
+///
+/// 所以它对字符串是长度（唯一正确的场景），对 `_SunArray` 是 `n-1`
+/// （Lua 的 `#` 只看数组部分，0 基的下标 0 不算；LuaJIT 又没有 `__len`）。
+/// 这条断言就是为了把这个「已知的错」钉死，免得以后有人拿它算数组长度
+/// 以为是编译器坏了 —— 数组请用 `a:len()`。
+#[test]
+fn len_operator_passes_through_unchanged() {
+    let src = r#"
+let s = "abc";
+let a = [1, 2];
+print(oneofnonnegativeintborderorstrlenof s);
+print(oneofnonnegativeintborderorstrlenof a);
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "3\n1");
+    }
 }
 
 // ---------------------------------------------------------------------------

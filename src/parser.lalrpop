@@ -7,7 +7,7 @@ grammar;
 
 match {
     "function", "return", "let", "break", "continue", "in", "do",
-    "true", "false", "nil", "oneofnonnegativeintborderof", "for", "while", "if", "else",
+    "true", "false", "nil", "oneofnonnegativeintborderorstrlenof", "for", "while", "if", "else",
     "until", "const", "defer", "try", "catch", "by", "class", "throw",
     "import", "extends", "as", "static", "enum", "label",
     "+=", "-=", "*=", "/=", "//=", "..=", "%=", "&=", "|=", "^=", ">>=", "<<=", "//",
@@ -247,7 +247,7 @@ RTmplEnd = Node<_RTmplEnd>;
 
 _PrefixOrAtom: Expr = {
     "!" <PrefixOrAtom> => Expr::Not(<>.into()),
-    "oneofnonnegativeintborderof" <PrefixOrAtom> => Expr::Len(<>.into()),
+    "oneofnonnegativeintborderorstrlenof" <PrefixOrAtom> => Expr::Len(<>.into()),
     "-" <PrefixOrAtom> => Expr::Neg(<>.into()),
     "~" <PrefixOrAtom> => Expr::BNot(<>.into()),
     _Atom

@@ -3,7 +3,7 @@
 //! 几条贯穿全局的约定：
 //!
 //! * **类型标注一律丢掉**（`let x: T`、`-> T`、`a: T`）——Lua 没有类型。
-//! * **语法糖就地展开**：`!` → `not`、`oneofnonnegativeintborderof` → `#`、
+//! * **语法糖就地展开**：`!` → `not`、`oneofnonnegativeintborderorstrlenof` → `#`、
 //!   `**` → `^`、`//` → `//`、`&&` → `and`、`+=` → `x = x + ...`、
 //!   `[...]` → 0 基 + `_G._SunArray` 元表、模板字符串 → 一串 `..`
 //!   （插值过 `_G.tostring`，见 [`Lowerer::template`]）。
