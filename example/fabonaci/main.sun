@@ -1,0 +1,30 @@
+let result1 = '';
+do {
+    const cache = {};
+    function fabonaco(n) {
+        if n in cache {
+            return cache[n];
+        }
+        const ret = 1 if n <= 2 else fabonaco(n - 1) + fabonaco(n - 2);
+        cache[n] = ret;
+        return ret;
+    }
+    for i = 1 -> 1000 by 1 {
+        result1 ..= `$i$: $fabonaco(i)$\n`;
+    }
+}
+
+let result2 = '';
+do {
+    const arr = [1, 1]; -- 从零开始索引
+    let counter = 0;
+    do {
+        arr:push(arr[arr:len() - 1] + arr[arr:len() - 2]);
+        counter += 1;
+    } until counter == 998;
+    for i, v in arr:iter() {
+        result2 ..= `$i + 1$: $v$\n`;
+    }
+}
+
+print(result1 == result2);

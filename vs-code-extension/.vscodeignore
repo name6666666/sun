@@ -1,0 +1,16 @@
+.vscode/**
+.vscode-test/**
+.gitignore
+
+# 源码和构建脚手架不进包：dist/extension.js 已经是 esbuild 打好的单体
+src/**
+scripts/**
+node_modules/**
+tsconfig.json
+esbuild.mjs
+**/*.map
+
+# bin/ 里只留二进制本身（stage-server.mjs 会把它放在 bin/<platform>-<arch>/）
+bin/**
+!bin/**/sun-lsp-server
+!bin/**/sun-lsp-server.exe

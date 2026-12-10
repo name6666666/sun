@@ -1,8 +1,8 @@
 {
     "comments": {
-        // symbol used for single line comment. Remove this entry if your language does not support line comments
-        "lineComment": "//",
-        // symbols used for start and end a block comment. Remove this entry if your language does not support block comments
+        // sun 的行注释是 `--`（和 Lua 一致，不是 `//`）
+        "lineComment": "--",
+        // 块注释 `/* … */`，lexer 和行注释一样都认
         "blockComment": [ "/*", "*/" ]
     },
     // symbols used as brackets
