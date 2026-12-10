@@ -181,7 +181,7 @@ _Pair: (Node<Expr>, Node<Expr>) = {
         Node{node: Expr::String(i.node.into()), span: i.span},
         Node{node: Expr::Function{args, ret: ret.map(Into::into), body}, span: (l, r)}
     ),
-    <i:Ident> => (Node{node: Expr::String(i.node.into()), span: i.span}, Node{node: Expr::Var(i.node), span: i.span})
+    <i:Ident> => (Node{node: Expr::String(i.node.clone()), span: i.span}, Node{node: Expr::Var(i.node), span: i.span})
 }
 
 _Atom: Expr = {
@@ -384,9 +384,17 @@ _Top: Top = {
     "enum" <name:Ident> <members:BraceSeq<(<Ident> <("=" <@L> <NUMBER> <@R>)?>)>> => Top::Enum{name, members: members.into_iter().map(|x| {
         (x.0, x.1.map(|s| Node{node: s.1.into(), span: (s.0, s.2)}))
     }).collect()},
-    "match" <target:Expr> "{" <branches:(Pattern "->" Block)*> <r#else:("else" <Block>)?> "}" => Top::Match{target, branches, r#else}
+    "match" <target:Expr> "{" <branches:MatchBranch*> <r#else:MatchElse?> "}" => Top::Match{target, branches, r#else}
 }
 Top = Node<_Top>;
+
+MatchBranch: (PatternNode, Block) = {
+    <p:Pattern> "->" <b:Block> => (p, b.node)
+}
+
+MatchElse: Block = {
+    "else" <b:Block> => b.node
+}
 
 _Pattern: Pattern = {
     "isof" <Expr> => Pattern::Isof(<>.node),
@@ -399,7 +407,7 @@ Pattern = Node<_Pattern>;
 
 _TablePatterInner: (ExprNode, StringNode) = {
     "[" <x:Expr> "]" "=" <y:Ident> => (x, y),
-    <x:Ident> <y:("=" <Ident>)?> => (Node{node: Expr::String(x.node), span: x.span}, if let Some(s) = y {s} else {x})
+    <x:Ident> <y:("=" <Ident>)?> => (Node{node: Expr::String(x.node.clone()), span: x.span}, y.unwrap_or(x))
 }
 
 _Member: Member = {

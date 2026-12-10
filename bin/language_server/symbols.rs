@@ -390,6 +390,75 @@ fn walk_top(top: &ast::TopNode, scope: (usize, usize), index: &mut Index) {
             }
         }
         Top::Break(_) | Top::Continue(_) => {}
+        // `match` 分支：模式里的表达式（`== 右侧`、计算键）在外层求值，
+        // 绑定的名字属于**那个分支**的块——作用域就是分支体的 span。
+        Top::Match {
+            target,
+            branches,
+            r#else,
+        } => {
+            walk_expr(target, index);
+            for (pattern, body) in branches {
+                walk_pattern(pattern, index);
+                // 分支体是裸 `Vec<TopNode>`（没有自己的 span 节点），
+                // 用它首尾语句的区间当作用域：绑定名和分支体里的 `let` 都落在这里。
+                let branch_span = match (body.first(), body.last()) {
+                    (Some(first), Some(last)) => (first.span.0, last.span.1),
+                    _ => pattern.span,
+                };
+                for name in pattern_names(pattern) {
+                    // 绑定的作用域要**从模式开始**：名字本身写在模式里，
+                    // 光标停在 `{ a }` 的 `a` 上时也得解析到这条声明。
+                    let scope = (pattern.span.0, branch_span.1.max(pattern.span.1));
+                    index.decls.push(
+                        Decl::new(&name.node, DeclKind::Variable, name.span, scope).at(top.span),
+                    );
+                }
+                for t in body {
+                    walk_top(t, branch_span, index);
+                }
+            }
+            if let Some(body) = r#else {
+                let else_span = match (body.first(), body.last()) {
+                    (Some(first), Some(last)) => (first.span.0, last.span.1),
+                    _ => top.span,
+                };
+                for t in body {
+                    walk_top(t, else_span, index);
+                }
+            }
+        }
+    }
+}
+
+/// 一个模式里绑定了哪些名字（表模式取右侧那列，数组模式取全部）。
+fn pattern_names(pattern: &ast::PatternNode) -> Vec<&ast::StringNode> {
+    match &pattern.node {
+        ast::Pattern::Table(fields) => fields.iter().map(|(_, name)| name).collect(),
+        ast::Pattern::Array(names) => names.iter().collect(),
+        ast::Pattern::Eq(_) | ast::Pattern::RawEq(_) | ast::Pattern::Isof(_) => Vec::new(),
+    }
+}
+
+/// 遍历模式里**就地求值**的表达式。
+///
+/// `Pattern::Eq(Expr)` 之类存的是裸表达式，没有节点外壳，补一个模式的 span
+/// 才能交给 [`walk_expr`]。
+fn walk_pattern(pattern: &ast::PatternNode, index: &mut Index) {
+    match &pattern.node {
+        ast::Pattern::Eq(e) | ast::Pattern::RawEq(e) | ast::Pattern::Isof(e) => walk_expr(
+            &ast::Node {
+                node: e.clone(),
+                span: pattern.span,
+            },
+            index,
+        ),
+        ast::Pattern::Table(fields) => {
+            for (key, _) in fields {
+                walk_expr(key, index);
+            }
+        }
+        ast::Pattern::Array(_) => {}
     }
 }
 

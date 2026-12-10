@@ -29,7 +29,7 @@
 			"patterns": [
 				{
 					"name": "keyword.control.sun",
-					"match": "\\b(function|return|let|break|continue|in|do|for|while|if|else|until|try|catch|by|class|throw|isof|import|extends|as|static|enum|label)\\b"
+					"match": "\\b(function|return|let|break|continue|in|do|for|while|if|else|until|try|catch|by|class|throw|isof|import|extends|as|static|enum|label|match)\\b"
 				},
 				{
 					"name": "storage.modifier.sun",

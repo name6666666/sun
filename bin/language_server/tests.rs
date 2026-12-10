@@ -689,6 +689,24 @@ fn isof_keyword_has_hover_docs() {
     assert!(value.contains("```sun"), "{value}");
 }
 
+/// `match` 也是关键字：hover 出的是关键字说明，不是变量；分支里绑定的名字
+/// 则按普通局部变量解析（能 hover 出声明、能重命名）。
+#[test]
+fn match_keyword_and_bindings_are_indexed() {
+    let text = "let t = { a = 1 };\nmatch t {\n    { a } -> {\n        print(a);\n    }\n}\n";
+    let analysis = analyzed(text);
+
+    let at = offset_of(text, "match", 0);
+    let keyword = hover_text(&analysis, text, at);
+    assert!(keyword.contains("### `match`"), "{keyword}");
+    assert!(keyword.contains("```sun"), "{keyword}");
+
+    // 分支体内的 `a` 指的是模式绑定的那个 `a`，不是外层的任何东西
+    let binding = offset_of(text, "{ a }", 0) + 2;
+    let value = hover_text(&analysis, text, binding);
+    assert!(value.contains("a"), "{value}");
+}
+
 /// `raw` / `in` / `by` 都是一词多用：文档必须把每个位置都讲到。
 ///
 /// 上一版 hover 里 `raw` 只说「取原始长度」、`in` 只说 `for … in`，
@@ -716,6 +734,21 @@ fn multi_meaning_keywords_document_every_usage() {
     let by = body("by");
     for needle in ["步长", "xpcall", "返回值"] {
         assert!(by.contains(needle), "`by` 漏了「{needle}」：\n{by}");
+    }
+
+    // match：六种模式 + 「多出来的不影响匹配」这条关键语义
+    let m = body("match");
+    for needle in [
+        "== 值",
+        "raw ==",
+        "isof",
+        "表模式",
+        "数组模式",
+        "rawget",
+        "多出来的键不影响匹配",
+        "子集匹配",
+    ] {
+        assert!(m.contains(needle), "`match` 漏了「{needle}」：\n{m}");
     }
 }
 

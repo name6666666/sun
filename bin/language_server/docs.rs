@@ -350,7 +350,8 @@ pub const KEYWORDS: &[Keyword] = &[
                  `!(a isof B)`。\n\
                降级成 `_G._SunIsof(a, B)` 函数调用：Lua 没有现成的「属于某类」运算符，\n\
                元方法也帮不上忙（`__eq` 只管两个值比较，拿不到类）。实现只有一处，\n\
-               见 `src/ir/runtime/isof.lua`，编译期压成一行注入。",
+               见 `src/ir/runtime/isof.lua`，编译期压成一行注入。\n\
+               它也是 `match` 的模式之一：`isof 类 -> { … }`，判定方式完全相同。",
         example: "class Animal { speak() { return \"...\"; } }\nclass Dog extends Animal { speak() { return \"woof\"; } }\n\nlet d = Dog.new();\nprint(d isof Dog);\nprint(d isof Animal);\nprint(!(d isof Animal));",
     },
     Keyword {
@@ -419,6 +420,38 @@ pub const KEYWORDS: &[Keyword] = &[
                哪一层。多层嵌套里只想跳出外面那层时用，比加标志变量干净。\n\
                标签只在这条语句上生效，不占变量名、也不进作用域。",
         example: "label outer: for row in rows {\n    for cell in row {\n        if cell == nil {\n            continue outer;\n        }\n    }\n}",
+    },
+    Keyword {
+        name: "match",
+        title: "按模式分支",
+        syntax: "match 目标 {\n    模式 -> { … }\n    …\n    else { … }\n}",
+        body: "把 `目标` 求值**一次**，然后从上往下试每个模式，第一条成立的就执行它的块；\n\
+               都不成立时执行 `else`（可以不写，不写就什么也不做）。\n\
+               目标先存进内部局部变量，模式里再引用它——所以 `match f() { … }` 里 `f`\n\
+               只跑一趟，带副作用的表达式不会被各分支重复求值。\n\
+               分支体**不是闭包**：`return` / `break` / `continue` 作用在外层，和 `if` 一样。\n\
+               \n\
+               六种模式，全部列出：\n\
+               * `== 值` —— 普通相等，会触发 `__eq`；\n\
+               * `raw == 值` —— `rawequal`，不看 `__eq`，和 `raw ==` 运算符同一套；\n\
+               * `isof 类` —— 沿元表链判断，子类实例对父类也成立（同 `isof` 运算符）；\n\
+               * `{ 键 = 名, 名, [表达式] = 名 }` —— **表模式**，只做绑定；\n\
+               * `[名, 名, …]` —— **数组模式**，按位置绑定（0 基）；\n\
+               * 空模式 `{}` / `[]` —— 只校验「是个表」，任何表都算匹配。\n\
+               \n\
+               **表/数组模式是子集匹配**（和 Python 的 mapping pattern 一致）：模式里的\n\
+               键必须都在、值不是 `nil`，但目标里**多出来的键不影响匹配**。数组同理，\n\
+               只看前 n 个位置在不在，元素多出来照样算匹配。\n\
+               读取一律走 `_G.rawget`（表）和 `rawget(t, 0..n)`（数组），**不触发\n\
+               `__index`**：判定的是「表里真有这个键」，否则数组取 `arr.len` 永远能拿到\n\
+               方法，`{ len }` 会把所有数组都匹配上。也因此表模式**只绑定、不做值比较**——\n\
+               要按值分支就嵌套一层 `match`，或者写成 `== 值`。\n\
+               表/数组模式前面有一道 `type(目标) == \"table\"` 守卫：拿数字、字符串进来\n\
+               只是不匹配，不会崩在 `rawget` 上。\n\
+               \n\
+               绑定的名字只在**那个分支的块**里可见，是普通局部变量（可以赋值、可以遮蔽\n\
+               外层同名变量）；同一个模式里绑两次同名是编译期错误。",
+        example: "class Error { message = \"\"; }\n\nlet msg = \"quit\";\nlet running = true;\nlet point = { x = 1, y = 2 };\n\nmatch msg {\n    == \"quit\" -> {\n        running = false;\n    }\n    isof Error -> {\n        print(msg.message);\n    }\n    [first, second] -> {\n        print(first, second);\n    }\n    else {\n        print(\"其它\");\n    }\n}\n\nmatch point {\n    { x, y } -> {\n        print(\"坐标\", x, y);\n    }\n    else {\n        print(\"不是点\");\n    }\n}",
     },
 ];
 

@@ -97,6 +97,7 @@ pub const KEYWORDS: &[&str] = &[
     "static",
     "enum",
     "label",
+    "match",
 ];
 
 pub fn is_keyword(s: &str) -> bool {

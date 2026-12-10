@@ -4,6 +4,9 @@
 use std::path::{Path, PathBuf};
 
 fn main() {
+    // 语法文件变了必须重跑：`process_src` 自己不声明这条依赖，
+    // 少了它改 `parser.lalrpop` 会用回上次生成的旧解析器。
+    println!("cargo:rerun-if-changed=src/parser.lalrpop");
     lalrpop::process_src().unwrap();
     emit_prelude(
         "src/ir/runtime/array.lua",

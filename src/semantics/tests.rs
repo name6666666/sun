@@ -298,6 +298,167 @@ print(42 isof Animal, nil isof Animal, "s" isof Animal);
     }
 }
 
+// ---------------------------------------------------------------------------
+// match / 表字面量简写
+// ---------------------------------------------------------------------------
+
+/// 目标只求值**一次**，分支展开成 `if / elseif / else` 链，整体包在 `do` 里。
+#[test]
+fn match_evaluates_the_target_once() {
+    let out = lua(
+        "let r = 1;\nmatch r {\n    == 1 -> { print(1); }\n    else { print(0); }\n}\n",
+    );
+    assert!(out.contains("local __sun_internal_match0 = r"), "{out}");
+    assert!(out.contains("if __sun_internal_match0 == 1 then"), "{out}");
+    assert!(out.contains("else"), "{out}");
+}
+
+/// 表模式是**子集匹配**：模式里的键必须都在，目标多出来的键不影响
+/// （和 Python 的 mapping pattern 一致）。
+#[test]
+fn match_table_pattern_is_a_subset_match() {
+    let src = r#"
+let t = { a = 1, b = 2, c = 3 };
+match t {
+    { a, b } -> { print("hit", a, b); }
+    else { print("miss"); }
+}
+match t {
+    { a, z } -> { print("wrong"); }
+    else { print("miss"); }
+}
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "hit\t1\t2\nmiss");
+    }
+}
+
+/// 计算键 `[expr] = 名` 和 `名 = 绑定名` 两种写法都要能取值。
+#[test]
+fn match_table_pattern_handles_computed_keys_and_renames() {
+    let src = r#"
+let t = { a = 1, b = 2 };
+let key = "b";
+match t {
+    { a = first, [key] = second } -> { print(first, second); }
+    else { print("miss"); }
+}
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "1\t2");
+    }
+}
+
+/// 数组模式按位置绑定（0 基），元素比模式多不影响匹配。
+#[test]
+fn match_array_pattern_binds_zero_based_positions() {
+    let src = r#"
+let arr = [10, 20, 30];
+match arr {
+    [x, y] -> { print(x, y); }
+    else { print("miss"); }
+}
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "10\t20");
+    }
+}
+
+/// 表/数组模式前面有 `type` 守卫：拿数字进来只是不匹配，不会崩在 `rawget` 上。
+#[test]
+fn match_guards_table_patterns_against_non_tables() {
+    let src = r#"
+match 42 {
+    { a } -> { print("table"); }
+    [x] -> { print("array"); }
+    == 42 -> { print("number"); }
+    else { print("miss"); }
+}
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "number");
+    }
+}
+
+/// `isof 类` 模式走 `_SunIsof`，子类实例对父类也成立。
+#[test]
+fn match_isof_pattern_uses_the_class_chain() {
+    let src = r#"
+class Animal { }
+class Dog extends Animal { }
+let d = Dog.new();
+match d {
+    isof Dog -> { print("dog"); }
+    isof Animal -> { print("animal"); }
+    else { print("miss"); }
+}
+match d {
+    isof Animal -> { print("animal"); }
+    else { print("miss"); }
+}
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "dog\nanimal");
+    }
+}
+
+/// 分支里的 `return` 作用于**外层函数**（分支体没被包进闭包）。
+#[test]
+fn match_return_escapes_the_enclosing_function() {
+    let src = r#"
+function pick(v) -> string {
+    match v {
+        == 1 -> { return "one"; }
+        == 2 -> { return "two"; }
+    }
+    return "other";
+}
+print(pick(1), pick(2), pick(3));
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "one\ttwo\tother");
+    }
+}
+
+/// 带副作用的目标表达式只跑一次，后面的模式不会各自再求值。
+#[test]
+fn match_target_runs_once_even_with_several_branches() {
+    let src = r#"
+let n = 0;
+function bump() { n += 1; return { k = 1 }; }
+match bump() {
+    { x } -> { print("first"); }
+    { k } -> { print("second"); }
+    else { print("miss"); }
+}
+print(n);
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "second\n1");
+    }
+}
+
+/// 同一个模式里绑两个同名变量是笔误，编译期直接拒绝。
+#[test]
+fn match_rejects_duplicate_bindings() {
+    assert!(err("match 1 { { a, b = a } -> { print(a); } }").contains("两次"));
+}
+
+/// 空 `match` 没有意义，也没有可生成的分支。
+#[test]
+fn match_needs_at_least_one_branch() {
+    assert!(err("match 1 { }").contains("至少"));
+}
+
+/// 表字面量的简写：`{ x }` 就是 `{ x = x }`，`{ x, y = 2 }` 里的 `y` 不简写。
+#[test]
+fn table_literal_shorthand_expands_to_key_value() {
+    assert_eq!(
+        lua("let x = 1;\nlet t = { x, y = 2 };"),
+        "local x = 1\nlocal t = {x = x, y = 2}\n"
+    );
+}
+
 #[test]
 fn plain_assign() {
     assert_eq!(lua("x = 1;"), "x = 1\n");

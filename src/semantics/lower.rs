@@ -157,6 +157,9 @@ pub struct Lowerer {
     /// `class` 用的计数器：每个类各拿一个号，派生类引父类的临时局部
     /// （`{prefix}super1`、`{prefix}parent1`）不会互相覆盖
     class_counter: usize,
+    /// `match` 用的计数器：每个 `match` 各拿一个号，保存目标的内部局部
+    /// （`{prefix}match1`）不会和外层嵌套的另一个 `match` 撞上
+    match_counter: usize,
     /// 内部标识符前缀（`__sun_internal_` 之类）。
     ///
     /// 由 [`crate::semantics::internal_prefix`] 在降级前按源码挑一个**源码里没出现过**
@@ -177,6 +180,7 @@ impl Lowerer {
             escapes: Vec::new(),
             import_counter: 0,
             class_counter: 0,
+            match_counter: 0,
             prefix,
         }
     }
@@ -535,6 +539,14 @@ impl Lowerer {
                 catch_body,
             } => {
                 return self.try_stmt(span, try_body, catch, by.as_ref(), catch_body);
+            }
+
+            ast::Top::Match {
+                target,
+                branches,
+                r#else,
+            } => {
+                return self.match_stmt(span, target, branches, r#else.as_ref());
             }
         };
 
@@ -1240,6 +1252,188 @@ impl Lowerer {
     /// **C 是内联的**（不在闭包里）：这样 catch 里的 `return` / `break` / `continue`
     /// 就是原生跳转，C 自己抛的错也原样往上冒（traceback 完整），行为和 JS 的
     /// catch 块一致；只有 B 因为必须进 `pcall` 才需要逃逸标志。
+    /// `match 目标 { 模式 -> { … } … else { … } }`
+    ///
+    /// 降级成一条 `do` 包住的「目标求值一次 + if/elseif 链」：
+    ///
+    /// ```lua
+    /// do
+    ///     local __match1 = <目标>
+    ///     if <条件1> then local a = …; <分支1>
+    ///     elseif <条件2> then …
+    ///     else <else 分支> end
+    /// end
+    /// ```
+    ///
+    /// 目标先存进内部局部、而不是内联进每个条件：目标只能求值一次
+    /// （可能带副作用），`match f() { … }` 里 `f` 只该跑一趟。
+    ///
+    /// 分支体不包闭包，`return` / `break` / `continue` 照旧作用在**外层**，
+    /// 和 `if` 一样——这也是用 if 链而不是循环的原因。
+    fn match_stmt(
+        &mut self,
+        span: ir::Span,
+        target: &ast::ExprNode,
+        branches: &[(ast::PatternNode, ast::Block)],
+        r#else: Option<&ast::Block>,
+    ) -> Result<Vec<ir::Stmt>, Error> {
+        let id = self.match_counter;
+        self.match_counter += 1;
+        let subject = self.internal(&format!("match{}", id), span);
+
+        // 空的 `match x { }` 生成出来是「求个值什么也不做」，没有意义；
+        // `if` 链本身也要求至少一条分支。
+        if branches.is_empty() {
+            return Err(Error::new(
+                "`match` 至少需要一个 `模式 -> { … }` 分支",
+                span,
+            ));
+        }
+
+        // 目标在前，模式里的表达式（`==` 右侧、计算键）按源码顺序跟在后面。
+        let value = self.expr(target)?;
+        let scrutinee = ir::Expr::name(subject.text.clone(), span);
+
+        let mut arms = Vec::with_capacity(branches.len());
+        for (pattern, body) in branches {
+            let mut conds: Vec<ir::Expr> = Vec::new();
+            let mut binds: Vec<(ir::Name, ir::Expr)> = Vec::new();
+            self.pattern(pattern, &scrutinee, &mut conds, &mut binds)?;
+
+            let branch_span = sp(pattern.span);
+            // 同一个模式里绑两次同名（`{ a, b = a }`）是笔误：Python 也直接报错，
+            // 否则生成出来的 `local a, a = …` 谁赢全靠 Lua 的赋值顺序，太隐蔽。
+            for (i, (name, _)) in binds.iter().enumerate() {
+                if binds[..i].iter().any(|(n, _)| n.text == name.text) {
+                    return Err(Error::new(
+                        format!("`{}` 在同一个模式里绑定了两次", name.text),
+                        name.span,
+                    ));
+                }
+            }
+            // 绑定的名字在分支体里是普通局部变量（可赋值、遮蔽外层）
+            let names: Vec<&str> = binds.iter().map(|(n, _)| n.text.as_str()).collect();
+            let mut block = self.scoped_block(body, branch_span, &names)?;
+            if !binds.is_empty() {
+                // 条件已经保证这些键存在（`rawget` 不是 nil），这里只取值绑定
+                let locals = binds
+                    .iter()
+                    .map(|(n, _)| ir::LocalName::plain(n.clone()))
+                    .collect();
+                let values = binds.iter().map(|(_, v)| v.clone()).collect();
+                block
+                    .stmts
+                    .insert(0, ir::Stmt::local(locals, values, branch_span));
+            }
+
+            arms.push(ir::Arm {
+                cond: and_all(conds, branch_span),
+                body: block,
+                span: branch_span,
+            });
+        }
+
+        let else_block = match r#else {
+            Some(b) => Some(self.scoped_block(b, span, &[])?),
+            None => None,
+        };
+
+        let body = ir::Block::new(
+            vec![
+                ir::Stmt::local(vec![ir::LocalName::plain(subject)], vec![value], span),
+                ir::Stmt::new(ir::StmtKind::If { arms, else_block }, span),
+            ],
+            span,
+        );
+        Ok(vec![ir::Stmt::new(ir::StmtKind::Do(body), span)])
+    }
+
+    /// 一个模式 → 若干条件 + 若干绑定。
+    ///
+    /// 条件之间 `and` 起来，全部成立才算匹配。绑定值在条件里已经用 `rawget`
+    /// 读过一次，分支体开头会再读一次——都是无副作用的下标读，
+    /// 不值得为省这一次而引入临时变量（那会让生成代码难读得多）。
+    fn pattern(
+        &mut self,
+        pattern: &ast::PatternNode,
+        subject: &ir::Expr,
+        conds: &mut Vec<ir::Expr>,
+        binds: &mut Vec<(ir::Name, ir::Expr)>,
+    ) -> Result<(), Error> {
+        let span = sp(pattern.span);
+        match &pattern.node {
+            // `== 值`：普通相等（会触发 `__eq`）
+            ast::Pattern::Eq(value) => {
+                let rhs = self.expr(&pattern_node(value, pattern.span))?;
+                conds.push(ir::Expr::bin(
+                    ir::BinOp::Eq,
+                    subject.clone(),
+                    rhs,
+                    span,
+                ));
+            }
+
+            // `raw == 值`：`rawequal`，不看 `__eq`
+            ast::Pattern::RawEq(value) => {
+                let rhs = self.expr(&pattern_node(value, pattern.span))?;
+                conds.push(ir::Expr::call(
+                    global("rawequal", span),
+                    ir::Args::list(vec![subject.clone(), rhs]),
+                    span,
+                ));
+            }
+
+            // `isof 类`：沿元表链上溯，和 `isof` 运算符共用 `_SunIsof`
+            ast::Pattern::Isof(class) => {
+                let cls = self.expr(&pattern_node(class, pattern.span))?;
+                conds.push(ir::Expr::call(
+                    global("_SunIsof", span),
+                    ir::Args::list(vec![subject.clone(), cls]),
+                    span,
+                ));
+            }
+
+            // `{ 键 = 名, 名, [expr] = 名 }`：**子集匹配**。
+            //
+            // 只要求模式里的键都在、值不是 nil；目标里**多出来的键不影响匹配**，
+            // 和 Python 的 mapping pattern 一致。读取走 `rawget`：判定的是
+            // 「表里真有这个键」，不触发 `__index`——否则数组取 `arr.len`
+            // 总能拿到方法，`{ len }` 会把所有数组都匹配上。
+            ast::Pattern::Table(fields) => {
+                conds.push(is_table(subject, span));
+                for (key, name) in fields {
+                    let key = self.expr(key)?;
+                    let got = rawget(subject, key, span);
+                    conds.push(ir::Expr::bin(
+                        ir::BinOp::Ne,
+                        got.clone(),
+                        ir::Expr::nil(span),
+                        span,
+                    ));
+                    binds.push((name_of(name), got));
+                }
+            }
+
+            // `[a, b, c]`：按位置绑定前 n 个元素（0 基，Sun 的数组就是 0 基）。
+            //
+            // 同样只看这些位置在不在，**元素比模式多不影响匹配**。
+            ast::Pattern::Array(names) => {
+                conds.push(is_table(subject, span));
+                for (i, name) in names.iter().enumerate() {
+                    let got = rawget(subject, ir::Expr::int(i as i64, span), span);
+                    conds.push(ir::Expr::bin(
+                        ir::BinOp::Ne,
+                        got.clone(),
+                        ir::Expr::nil(span),
+                        span,
+                    ));
+                    binds.push((name_of(name), got));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn try_stmt(
         &mut self,
         span: ir::Span,
@@ -2208,7 +2402,12 @@ fn with_done_label(mut stmts: Vec<ir::Stmt>, frame: &Frame, span: ir::Span) -> V
 /// try 的块要被包进 `function()`，用到 `...` 就得生成 `function(...)` 并在调用处
 /// 透传，否则生成的 Lua 是语法错误。
 fn block_uses_vararg(block: &ast::BlockNode) -> bool {
-    block.node.iter().any(top_uses_vararg)
+    tops_use_vararg(&block.node)
+}
+
+/// [`block_uses_vararg`] 的切片版：`match` 的分支体是裸 `Vec<TopNode>`。
+fn tops_use_vararg(tops: &[ast::TopNode]) -> bool {
+    tops.iter().any(top_uses_vararg)
 }
 
 fn top_uses_vararg(top: &ast::TopNode) -> bool {
@@ -2288,7 +2487,74 @@ fn top_uses_vararg(top: &ast::TopNode) -> bool {
         }
         // `enum` 的成员只有名字和数字字面量，碰不到 `...`
         ast::Top::Enum { .. } => false,
+        // `match` 就地求值：目标、模式里的表达式（`==` 右侧、计算键）都在外层；
+        // 分支体是内联的（不包闭包），所以也要按外层算。
+        ast::Top::Match {
+            target,
+            branches,
+            r#else,
+        } => {
+            uses_vararg(target)
+                || branches.iter().any(|(pattern, body)| {
+                    pattern_uses_vararg(pattern) || tops_use_vararg(body)
+                })
+                || r#else.as_ref().map_or(false, |b| tops_use_vararg(b))
+        }
     }
+}
+
+/// 模式里的表达式用不用 `...`（`{ 名 }` 这种纯绑定碰不到）。
+fn pattern_uses_vararg(pattern: &ast::PatternNode) -> bool {
+    match &pattern.node {
+        ast::Pattern::Eq(e) | ast::Pattern::RawEq(e) | ast::Pattern::Isof(e) => {
+            expr_uses_vararg(e)
+        }
+        ast::Pattern::Table(fields) => fields.iter().any(|(key, _)| uses_vararg(key)),
+        // `[a, b]` 只有名字
+        ast::Pattern::Array(_) => false,
+    }
+}
+
+/// 模式里的表达式是裸 [`ast::Expr`]（`Pattern::Eq(Expr)` 之类，不带节点外壳），
+/// 降级前补上模式自己的 span：报错定位落在模式上就够了。
+fn pattern_node(value: &ast::Expr, span: (usize, usize)) -> ast::ExprNode {
+    ast::Node {
+        node: value.clone(),
+        span,
+    }
+}
+
+/// `_G.rawget(t, k)`——按「表里真有的键」取值，不触发 `__index`。
+fn rawget(table: &ir::Expr, key: ir::Expr, span: ir::Span) -> ir::Expr {
+    ir::Expr::call(
+        global("rawget", span),
+        ir::Args::list(vec![table.clone(), key]),
+        span,
+    )
+}
+
+/// `_G.type(x) == "table"`——给表/数组模式做前置守卫。
+///
+/// 没有这道守卫，`match 42 { {x} -> … }` 会直接崩在 `rawget(42, "x")` 上；
+/// 有不匹配才是模式匹配该有的行为。
+fn is_table(subject: &ir::Expr, span: ir::Span) -> ir::Expr {
+    let ty = ir::Expr::call(global("type", span), ir::Args::list(vec![subject.clone()]), span);
+    ir::Expr::bin(
+        ir::BinOp::Eq,
+        ty,
+        ir::Expr::string("table", span),
+        span,
+    )
+}
+
+/// 把若干条件用 `and` 串起来（左结合，和 `a and b and c` 一致）。
+///
+/// 至少有一条——每个模式都会往里放东西（表/数组模式先放 `type` 守卫）。
+fn and_all(mut conds: Vec<ir::Expr>, span: ir::Span) -> ir::Expr {
+    let first = conds.remove(0);
+    conds
+        .into_iter()
+        .fold(first, |acc, next| ir::Expr::bin(ir::BinOp::And, acc, next, span))
 }
 
 fn target_uses_vararg(target: &ast::AssignTargetNode) -> bool {
@@ -2361,7 +2627,15 @@ fn assign_binop(op: &ast::AssignOp) -> Option<ir::BinOp> {
 ///
 /// 只为一件事服务：三元表达式会展开成闭包，闭包得知道自己要不要 `...`。
 fn uses_vararg(expr: &ast::ExprNode) -> bool {
-    match &expr.node {
+    expr_uses_vararg(&expr.node)
+}
+
+/// 裸 [`ast::Expr`]（没有节点外壳）的版本。
+///
+/// `match` 的模式里存的就是裸表达式（`Pattern::Eq(Expr)` 之类），
+/// 降级时没有 `ExprNode` 可传。
+fn expr_uses_vararg(expr: &ast::Expr) -> bool {
+    match expr {
         ast::Expr::Vararg => true,
         ast::Expr::Number(_)
         | ast::Expr::String(_)
