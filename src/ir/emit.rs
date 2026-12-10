@@ -10,6 +10,7 @@
 use super::ast::*;
 use super::map::{Mapping, Seg};
 use super::Span;
+use crate::semantics::Needs;
 
 /// 生成结果。
 pub struct Output {
@@ -39,7 +40,7 @@ impl Output {
     /// 下移 1 行（`delta`），行号翻译照旧准确。
     ///
     /// `path` 为空表示不注入——内存里编译、只看代码时用。
-    pub fn inject_position_map(mut self, src: &str, path: &str, array: bool) -> Self {
+    pub fn inject_position_map(mut self, src: &str, path: &str, needs: Needs) -> Self {
         if path.is_empty() {
             return self;
         }
@@ -47,11 +48,14 @@ impl Output {
         let rows = self.map.to_rows(&index);
 
         // 注入的内容插在最前面，后面所有行都会下移；先按 0 排一遍数出行数。
-        // `_SunArray` 段在 `_sun` 段之前，用户代码的偏移要把两段都算上。
-        let array_prelude = if array { array_helper() } else { String::new() };
-        let array_lines = array_prelude.matches('\n').count() as u32;
-        let delta = array_lines + position_helper(path, &rows, 0).matches('\n').count() as u32;
-        let prelude = format!("{array_prelude}{}", position_helper(path, &rows, delta));
+        // 运行时支持段都在 `_sun` 段之前，用户代码的偏移要把它们都算上。
+        let mut runtime = String::new();
+        if needs.array {
+            runtime.push_str(&array_helper());
+        }
+        let runtime_lines = runtime.matches('\n').count() as u32;
+        let delta = runtime_lines + position_helper(path, &rows, 0).matches('\n').count() as u32;
+        let prelude = format!("{runtime}{}", position_helper(path, &rows, delta));
 
         self.map.shift_lines(delta);
         self.map.set_file(path);

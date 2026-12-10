@@ -10,14 +10,14 @@ pub fn solve_str(s: &str) -> Expr {
     Expr::String(unescape(s))
 }
 
-/// 原始字符串（`*"…"` / `*'…'`）**内容**的解码。
+/// 原始字符串（`raw "…"` / `raw '…'`）**内容**的解码。
 ///
 /// 原串不认转义：反斜杠就是反斜杠。唯一的例外是**定界引号本身**——
 /// 词法器的 `"([^"\\]|\\[\S\s])*"` 不允许内容里出现裸引号，`\"`（或 `\'`）是
 /// 唯一写进引号的办法，所以这一个序列要还原，其余原样保留。
 ///
 /// 因为要区分 `\"` 和 `\'`，这里必须知道定界符，参数 `quote` 就是它。
-/// （`*` 前缀是**独立的 token**，不会混进 `s` 里，所以这里不用管它。）
+/// （`raw` 是**独立的 token**，不会混进 `s` 里，所以这里不用管它。）
 pub fn solve_r_str(s: &str, quote: char) -> Expr {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -34,7 +34,7 @@ pub fn solve_r_str(s: &str, quote: char) -> Expr {
 
 /// 剥掉定界符。`prefix` 是前缀长度（`"` / `'` 是 1 字节），尾部引号固定 1 字节。
 ///
-/// 原始字符串的 `*` 是独立 token，不在内容里；模板的四种 token 也都是
+/// 原始字符串的 `raw` 是独立 token，不在内容里；模板的四种 token 也都是
 /// 「1 字节前缀 + 文本 + 1 字节后缀」（见 [`solve_tmpl`]），所以传 `1` 永远是对的。
 ///
 /// 用 `get` 而不是直接索引：词法器不会给出畸形 token，但这里没必要为它 panic。
@@ -345,13 +345,13 @@ mod tests {
 
     #[test]
     fn raw_strings_keep_backslashes() {
-        // 原始字符串用 `*` 前缀：`*"…"` / `*'…'`
-        assert_eq!(value_of(r#"*"a\nb""#), r"a\nb");
-        assert_eq!(value_of(r#"*'a\tb'"#), r"a\tb");
+        // 原始字符串用 `raw` 前缀：`raw "…"` / `raw '…'`
+        assert_eq!(value_of(r#"raw "a\nb""#), r"a\nb");
+        assert_eq!(value_of(r#"raw 'a\tb'"#), r"a\tb");
         // 只有定界引号能被还原，另一种引号的 `\` 属于字面量
-        assert_eq!(value_of(r#"*"a\"b""#), "a\"b");
-        assert_eq!(value_of(r#"*'a\'b'"#), "a'b");
-        assert_eq!(value_of(r#"*'a\"b'"#), r#"a\"b"#);
+        assert_eq!(value_of(r#"raw "a\"b""#), "a\"b");
+        assert_eq!(value_of(r#"raw 'a\'b'"#), "a'b");
+        assert_eq!(value_of(r#"raw 'a\"b'"#), r#"a\"b"#);
     }
 
     #[test]
@@ -367,8 +367,8 @@ mod tests {
     fn empty_strings() {
         assert_eq!(value_of(r#""""#), "");
         assert_eq!(value_of("''"), "");
-        assert_eq!(value_of(r#"*"""#), "");
-        assert_eq!(value_of("*''"), "");
+        assert_eq!(value_of("raw \"\""), "");
+        assert_eq!(value_of("raw ''"), "");
     }
 
     // -----------------------------------------------------------------------

@@ -9,6 +9,7 @@
 //! sun src/ -o build/           # 整个目录，按相对路径镜像到 build/
 //! sun *.sun --check            # 只检查，不落地
 //! sun old.sun --no-var-attrs   # 目标不认 <const>/<close> 时用
+//! sun old.sun --no-rawlen      # 目标没有 rawlen（5.1 / LuaJIT）时用
 //! ```
 //!
 //! 退出码：0 全部成功，1 至少一个文件失败（错误信息走 stderr）。
@@ -80,6 +81,14 @@ fn cli() -> Command {
                 .action(ArgAction::SetTrue),
         )
         .arg(
+            Arg::new("no-rawlen")
+                .long("no-rawlen")
+                .help(
+                    "关掉 `rawlen`：`raw oneof…` 降级成 `#`，不注入运行时兜底（给 Lua 5.1/LuaJIT）",
+                )
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
             Arg::new("quiet")
                 .short('q')
                 .long("quiet")
@@ -102,10 +111,14 @@ fn main() -> ExitCode {
     let check = m.get_flag("check");
     let quiet = m.get_flag("quiet");
 
-    let opts = if m.get_flag("no-var-attrs") {
-        semantics::Options::without_var_attrs()
-    } else {
-        semantics::Options::default()
+    let opts = match (
+        m.get_flag("no-var-attrs"),
+        m.get_flag("no-rawlen"),
+    ) {
+        (false, false) => semantics::Options::default(),
+        (true, false) => semantics::Options::without_var_attrs(),
+        (false, true) => semantics::Options::without_rawlen(),
+        (true, true) => semantics::Options::for_lua51(),
     };
 
     // `-o` / `--map` 在多个输入时没有明确含义，直接拒绝而不是猜。

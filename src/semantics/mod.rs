@@ -47,12 +47,19 @@
 //! `insert` / `remove` 的负下标从末尾算（`-1` 是最后一个）。`shift` / `unshift` /
 //! `insert` / `remove` / `splice` 是 `O(n)` 搬移，长数组上频繁用要自己换 deque。
 //!
-//! 三种字符串字面量：`"…"` / `'…'`（认转义）、`*"…"` / `*'…'`（原始串，`*` 是独立
-//! 前缀 token，内容里的反斜杠原样保留）、`` `…` ``（模板串）。模板在词法上被 `$…$`
+//! 三种字符串字面量：`"…"` / `'…'`（认转义）、`raw "…"` / `raw '…'`（原始串，`raw`
+//! 是关键字，内容里的反斜杠原样保留）、`` `…` ``（模板串，原始版是 `raw` 加反引号）。
+//! 模板在词法上被 `$…$`
 //! 切成四段（见 [`crate::solve_str`]），降级成一串 `..`，插值一律过 `_G.tostring`
 //! ——Lua 的 `..` 遇到 `nil` / 表会直接报错，模板的语义是把值写成文本（详见 [`lower`]）。
 //! 插值用 `$` 而不用 `${…}` 是为了词法：文本段 token 必须以 `$` 这种「代码里不出现」
 //! 的字符开头，否则内置 lexer 的最长匹配会把代码里的 `}` 吞进模板段。
+//!
+//! 同一个 `raw` 前缀还兼作「绕过元方法」的运算符修饰：`a raw == b`（`_G.rawequal`）、
+//! `k raw in t`（`_G.rawget`）、`raw oneofnonnegativeintborderorstrlenof x`
+//!（`_G.rawlen`）。`rawlen` 是 Lua 5.2 才有的标准函数，LuaJIT / 5.1 没有：
+//! 目标没有它就加 `--no-rawlen`，降级改成 `#`（那两版的 `#` 对表本来就不看 `__len`，
+//! 和 `rawlen` 等价）。**编译期决定，不注入任何运行时兜底**。
 //!
 //! 标签（`label L: while ...`，引用时写 `break L` / `continue L`）只服务于这两个跳转：
 //! `break L` 落在构造**后面**，`continue L` 落在循环体**末尾**，都落成 `goto`
@@ -86,18 +93,49 @@ pub struct Options {
     ///   退化成**编译期检查**——降级时记住哪些局部变量是 `const`，
     ///   后面再赋值就报错。给只支持 5.1/LuaJIT 的目标用。
     pub var_attrs: bool,
+    /// 目标运行时有没有 `rawlen`（Lua **5.2** 才进标准库，5.1 / LuaJIT 没有）。
+    ///
+    /// * 开（默认）：`raw oneof… x` → `_G.rawlen(x)`；
+    /// * 关（`--no-rawlen`）：降级成 `#x`。5.1 / LuaJIT 的 `#` 对表本来就不看
+    ///   `__len`，和 `rawlen` 等价，所以不需要任何运行时兜底。
+    ///
+    /// 反过来，**5.2+ 上别关**：那几版的 `#` 会先看 `__len`（`_SunArray` 就带
+    /// `__len`），和 `rawlen` 不是一回事。
+    pub rawlen: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { var_attrs: true }
+        Options {
+            var_attrs: true,
+            rawlen: true,
+        }
     }
 }
 
 impl Options {
     /// 关掉变量属性（Lua 5.4 之前的运行时不认 `<const>`/`<close>`）。
     pub fn without_var_attrs() -> Self {
-        Options { var_attrs: false }
+        Options {
+            var_attrs: false,
+            ..Options::default()
+        }
+    }
+
+    /// 关掉 `rawlen`（Lua 5.2 之前的运行时没有这个函数）。
+    pub fn without_rawlen() -> Self {
+        Options {
+            rawlen: false,
+            ..Options::default()
+        }
+    }
+
+    /// 目标是最老的 Lua 5.1 / LuaJIT：变量属性和 `rawlen` 都没有。
+    pub fn for_lua51() -> Self {
+        Options {
+            var_attrs: false,
+            rawlen: false,
+        }
     }
 }
 
@@ -106,16 +144,16 @@ impl Options {
 /// `path` 是 Sun 源文件路径：编译期报错会带上它（`path:行:列: 消息`），
 /// 生成的 Lua 顶部还会往全局 `_G._sun` 里登记本文件（键是 `debug.getinfo` 的 source
 /// 原文，值是 `path` / `transformLine`），供运行时回溯使用。
-/// 传空串表示"没有文件"——不注入 `_sun` 映射和 `_SunArray` 类、报错也不带路径
-///（测试/内存编译用；这时数组字面量引用的 `_G._SunArray` 要由调用方自己提供）。
+/// 传空串表示"没有文件"——不注入 `_sun` 映射和 `_SunArray` 类、
+/// 报错也不带路径（测试/内存编译用；这时生成代码里引用的这两个全局要由调用方自己提供）。
 pub fn emit(source: &str, path: &str) -> Result<ir::Output, Error> {
     emit_with(source, path, &Options::default())
 }
 
 /// 同 [`emit`]，但可以指定 [`Options`]。
 pub fn emit_with(source: &str, path: &str, opts: &Options) -> Result<ir::Output, Error> {
-    let (block, uses_array) = lower_with_array(source, opts).map_err(|e| e.with_path(path))?;
-    Ok(block.to_lua().inject_position_map(source, path, uses_array))
+    let (block, needs) = lower_with_needs(source, opts).map_err(|e| e.with_path(path))?;
+    Ok(block.to_lua().inject_position_map(source, path, needs))
 }
 
 /// 只降级、不生成代码（想自己检查 IR 或再遍历一遍时用）。
@@ -125,19 +163,34 @@ pub fn lower(source: &str) -> Result<ir::Block, Error> {
 
 /// 同 [`lower`]，但可以指定 [`Options`]。
 pub fn lower_with(source: &str, opts: &Options) -> Result<ir::Block, Error> {
-    lower_with_array(source, opts).map(|(block, _)| block)
+    lower_with_needs(source, opts).map(|(block, _)| block)
 }
 
-/// 同 [`lower_with`]，顺带告诉调用方源码里有没有数组字面量
-///（`emit` 据此决定要不要注入全局 `_SunArray` 类）。
-fn lower_with_array(source: &str, opts: &Options) -> Result<(ir::Block, bool), Error> {
+/// 生成代码需要哪些运行时支持：[`emit`] 据此决定在文件开头注入哪几段。
+///
+/// 只有真的用到时才注入——`_SunArray` 已经有 300 行，能不带就不带。
+/// 原始取长度（`rawlen`）不在这里：它在降级时按 [`Options::rawlen`] 直接选
+/// `_G.rawlen` 还是 `#`，不涉及任何运行时支持段。
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Needs {
+    /// 源码里有数组字面量 `[...]` → 注入全局 `_SunArray` 类。
+    pub array: bool,
+}
+
+/// 同 [`lower_with`]，顺带把 [`Needs`] 交给调用方。
+fn lower_with_needs(source: &str, opts: &Options) -> Result<(ir::Block, Needs), Error> {
     let sun = ast::parse(source)?;
     let prefix = internal_prefix(source);
     let mut lowerer = Lowerer::new(opts, prefix.clone());
     let mut block = lowerer.lower(&sun)?;
     // 用户可能拿 Lua 关键字当标识符（`let end = 1`），这里统一改名
     ir::rename_lua_keywords(&mut block, &prefix);
-    Ok((block, lowerer.uses_array()))
+    Ok((
+        block,
+        Needs {
+            array: lowerer.uses_array(),
+        },
+    ))
 }
 
 /// 生成代码里内部标识符用的前缀（逃逸标志、`pcall` 的两个返回值、import 临时名……）。

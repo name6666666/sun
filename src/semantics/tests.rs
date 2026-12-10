@@ -133,6 +133,112 @@ print("a" in u, "b" in u);
     }
 }
 
+// ---------------------------------------------------------------------------
+// 原始操作（`raw`）：全部绕过元方法
+// ---------------------------------------------------------------------------
+
+/// `raw ==` → `_G.rawequal(a, b)`：比较原值，不看 `__eq`。
+#[test]
+fn raw_equality_bypasses_eq() {
+    assert_eq!(lua("let r = a raw == b;"), "local r = _G.rawequal(a, b)\n");
+    // 和 `==` 同一层、左结合：`a raw == b == c` 是 `(a raw == b) == c`
+    assert_eq!(
+        lua("let r = a raw == b == c;"),
+        "local r = _G.rawequal(a, b) == c\n"
+    );
+    let src = r#"
+let mt = {__eq = function (x, y) { return true; }};
+let p = setmetatable({}, mt);
+let q = setmetatable({}, mt);
+print(p == q, p raw == q);
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "true\tfalse");
+    }
+}
+
+/// `raw in` → `_G.rawget(t, k) ~= nil`：只看表里真有的键，不看 `__index`。
+#[test]
+fn raw_in_bypasses_index() {
+    assert_eq!(
+        lua("let r = k raw in t;"),
+        "local r = _G.rawget(t, k) ~= nil\n"
+    );
+    let src = r#"
+let base = {greet = "hi"};
+let t = setmetatable({}, {__index = base});
+print("greet" in t, "greet" raw in t);
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "true\tfalse");
+    }
+}
+
+/// `raw oneofnonnegativeintborderorstrlenof` → `_G.rawlen(x)`：不看 `__len`。
+///
+/// 目标没有 `rawlen`（5.1 / LuaJIT）时加 `--no-rawlen`，降级成 `#x`——两边都只在
+/// 编译期选，生成代码里不出现任何运行时兜底。
+#[test]
+fn raw_len_lowers_to_rawlen() {
+    assert_eq!(
+        lua("let n = raw oneofnonnegativeintborderorstrlenof s;"),
+        "local n = _G.rawlen(s)\n"
+    );
+    // 生成代码只有这一句：不注入任何运行时支持段
+    assert_eq!(
+        emit(
+            "let n = raw oneofnonnegativeintborderorstrlenof \"ab\";",
+            "",
+        )
+        .unwrap()
+        .code,
+        "local n = _G.rawlen(\"ab\")\n"
+    );
+    // 真编译（有 path）时也只多 `_sun` 那一段，没有 `_SunRawLen`
+    let used = emit("let n = raw oneofnonnegativeintborderorstrlenof \"ab\";", "test.sun")
+        .unwrap()
+        .code;
+    assert!(!used.contains("_SunRawLen"));
+}
+
+/// `--no-rawlen`：降级成 `#x`，不注入兜底，能在 LuaJIT 上跑。
+#[test]
+fn raw_len_can_target_runtimes_without_rawlen() {
+    let code = emit_with(
+        "let n = raw oneofnonnegativeintborderorstrlenof s;",
+        "",
+        &Options::without_rawlen(),
+    )
+    .unwrap()
+    .code;
+    assert_eq!(code, "local n = #s\n");
+
+    // LuaJIT 没有 rawlen，这条只有走 `#` 才跑得起来
+    let out = emit_with(
+        r#"print(raw oneofnonnegativeintborderorstrlenof "abcdef");"#,
+        "test.sun",
+        &Options::without_rawlen(),
+    )
+    .unwrap()
+    .code;
+    assert!(!out.contains("rawlen"));
+    if let Some(r) = luajit(&out) {
+        assert!(
+            r.status.success(),
+            "生成的 Lua 跑挂了：\n{}\n--- stderr ---\n{}",
+            out,
+            String::from_utf8_lossy(&r.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), "6");
+    }
+}
+
+/// `raw` 现在是关键字，不能再当标识符（和 `in` / `do` 一样）。
+#[test]
+fn raw_is_a_keyword() {
+    assert!(err("let raw = 1;").contains("raw"));
+}
+
 #[test]
 fn plain_assign() {
     assert_eq!(lua("x = 1;"), "x = 1\n");
@@ -573,13 +679,13 @@ print(oneofnonnegativeintborderorstrlenof a);
 // 字符串
 // ---------------------------------------------------------------------------
 
-/// 原始字符串用 `*` 前缀（`*"…"` / `*'…'`）：反斜杠**不成对**，`\n` 就是两个字符。
+/// 原始字符串用 `raw` 前缀（`raw "…"` / `raw '…'`）：反斜杠**不成对**，`\n` 就是两个字符。
 #[test]
 fn raw_string_literals_keep_backslashes() {
     // `\` 在生成出来的 Lua 里要再转义一次，所以字面量写成 `\\`
-    assert_eq!(lua(r#"let s = *"a\nb";"#), "local s = \"a\\\\nb\"\n");
-    // 顺手验值：`*'…'` 的点号和普通字符串一样
-    if let Some(stdout) = run(r#"print(*"a\nb");"#) {
+    assert_eq!(lua(r#"let s = raw "a\nb";"#), "local s = \"a\\\\nb\"\n");
+    // 顺手验值：`raw '…'` 的点号和普通字符串一样
+    if let Some(stdout) = run(r#"print(raw "a\nb");"#) {
         assert_eq!(stdout, r"a\nb");
     }
 }
@@ -631,14 +737,14 @@ fn template_drops_empty_segments() {
     assert_eq!(lua("let s = `a$x$`;"), "local s = \"a\" .. _G.tostring(x)\n");
 }
 
-/// 原始模板 `*` + 反引号：普通转义不还原，但定界符相关的三个仍然要还原。
+/// 原始模板 `raw` + 反引号：普通转义不还原，但定界符相关的三个仍然要还原。
 #[test]
 fn raw_template_keeps_escapes() {
     assert_eq!(
-        lua(r"let s = *`a\n$x$`;"),
+        lua(r"let s = raw `a\n$x$`;"),
         "local s = \"a\\\\n\" .. _G.tostring(x)\n"
     );
-    if let Some(stdout) = run(r#"print(*`a\n$1$`);"#) {
+    if let Some(stdout) = run(r#"print(raw `a\n$1$`);"#) {
         assert_eq!(stdout, r"a\n1");
     }
 }

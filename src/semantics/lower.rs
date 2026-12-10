@@ -7,6 +7,11 @@
 //!   `**` → `^`、`//` → `//`、`&&` → `and`、`+=` → `x = x + ...`、
 //!   `[...]` → 0 基 + `_G._SunArray` 元表、模板字符串 → 一串 `..`
 //!   （插值过 `_G.tostring`，见 [`Lowerer::template`]）。
+//! * **`raw` 是「绕过元方法」前缀，一律落成 C 函数调用**：
+//!   `a raw == b` → `_G.rawequal(a, b)`、`k raw in t` → `_G.rawget(t, k) ~= nil`、
+//!   `raw oneof… x` → `_G.rawlen(x)`（目标没有 `rawlen` 就加 `--no-rawlen`，
+//!   降级成 `#`；编译期就定死，不注入运行时兜底）。`raw "…"` / `` raw `…` `` 则是原始字符串，
+//!   只走词法、不在这里处理。
 //! * **装饰器变成重绑定**：`@a @b function f` → `local function f ... end`
 //!   外加逆序的 `f = b(f)`、`f = a(f)`（离函数最近的先套，同 Python）。
 //!   一条 Sun 语句因此可能对应多条 Lua 语句。
@@ -1739,6 +1744,19 @@ impl Lowerer {
 
             ast::Expr::Not(inner) => ir::Expr::un(ir::UnOp::Not, self.expr(inner)?, span),
             ast::Expr::Len(inner) => ir::Expr::un(ir::UnOp::Len, self.expr(inner)?, span),
+            // `raw oneofnonnegativeintborderorstrlenof x` → `_G.rawlen(x)`：同样是
+            // 「边界」，只是**不看元表**（绕开 `__len`）。`rawlen` 是 5.2 才有的标准
+            // 函数，LuaJIT / 5.1 没有——那两版加 `--no-rawlen`，这里改成 `#x`
+            // （它们的 `#` 对表本来就不看 `__len`，和 `rawlen` 等价）。
+            // 走的是编译期开关，**不注入任何运行时兜底**（见 [`Options::rawlen`]）。
+            ast::Expr::RawLen(inner) => {
+                let value = self.expr(inner)?;
+                if self.opts.rawlen {
+                    ir::Expr::call(global("rawlen", span), ir::Args::Paren(vec![value]), span)
+                } else {
+                    ir::Expr::un(ir::UnOp::Len, value, span)
+                }
+            }
             ast::Expr::Neg(inner) => ir::Expr::un(ir::UnOp::Neg, self.expr(inner)?, span),
             ast::Expr::BNot(inner) => ir::Expr::un(ir::UnOp::BNot, self.expr(inner)?, span),
 
@@ -1755,6 +1773,39 @@ impl Lowerer {
                 let table = self.expr(rhs)?;
                 let index = ir::Expr::index(table, item, span);
                 ir::Expr::bin(ir::BinOp::Ne, index, ir::Expr::nil(span), span)
+            }
+
+            // `raw a == b` → `_G.rawequal(a, b)`：比较原值，不看 `__eq`。
+            // 求值顺序和 Lua 的 `rawequal(a, b)` 一致（先 a 后 b）。
+            ast::Expr::TwoUnitOp {
+                lhs,
+                op: ast::TwoUnitOp::RawEq,
+                rhs,
+            } => {
+                let left = self.expr(lhs)?;
+                let right = self.expr(rhs)?;
+                ir::Expr::call(
+                    global("rawequal", span),
+                    ir::Args::Paren(vec![left, right]),
+                    span,
+                )
+            }
+
+            // `raw a in t` → `_G.rawget(t, a) ~= nil`：和 `in` 同构，只是绕开
+            // `__index`（`in` 会触发元方法，`raw in` 只看表里真有的键）。
+            ast::Expr::TwoUnitOp {
+                lhs,
+                op: ast::TwoUnitOp::RawIn,
+                rhs,
+            } => {
+                let key = self.expr(lhs)?;
+                let table = self.expr(rhs)?;
+                let value = ir::Expr::call(
+                    global("rawget", span),
+                    ir::Args::Paren(vec![table, key]),
+                    span,
+                );
+                ir::Expr::bin(ir::BinOp::Ne, value, ir::Expr::nil(span), span)
             }
 
             ast::Expr::TwoUnitOp { lhs, op, rhs } => {
@@ -2281,8 +2332,12 @@ fn binop(op: &ast::TwoUnitOp) -> ir::BinOp {
         S::Eq => L::Eq,
         S::And => L::And,
         S::Or => L::Or,
-        // `in` 要在 expr() 里单独展开成 `t[x] ~= nil`，没有一对一的 Lua 运算符
+        // `in` / `raw in` / `raw ==` 都要在 expr() 里展开成别的形状
+        // （`t[x] ~= nil` / `_G.rawget(t, x) ~= nil` / `_G.rawequal(a, b)`），
+        // 没有一对一的 Lua 运算符，走不到这里。
         S::In => unreachable!("`in` 由 expr() 单独降级，不走 binop"),
+        S::RawIn => unreachable!("`raw in` 由 expr() 单独降级成 _G.rawget，不走 binop"),
+        S::RawEq => unreachable!("`raw ==` 由 expr() 单独降级成 _G.rawequal，不走 binop"),
     }
 }
 
@@ -2327,6 +2382,8 @@ fn uses_vararg(expr: &ast::ExprNode) -> bool {
         ast::Expr::BNot(e) | ast::Expr::Not(e) | ast::Expr::Len(e) | ast::Expr::Neg(e) => {
             uses_vararg(e)
         }
+        // `raw oneofnonnegativeintborderorstrlenof e` 降级成 `_G.rawlen(e)` / `#e`，同样只看 `e`
+        ast::Expr::RawLen(e) => uses_vararg(e),
         ast::Expr::TwoUnitOp { lhs, rhs, .. } => uses_vararg(lhs) || uses_vararg(rhs),
         ast::Expr::Index { target, index } => uses_vararg(target) || uses_vararg(index),
         ast::Expr::Call { target, args } | ast::Expr::MethodCall { target, args, .. } => {
