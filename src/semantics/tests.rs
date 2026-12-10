@@ -613,16 +613,42 @@ fn calls_and_indexing() {
     assert_eq!(lua("let x = a.b[0].c;"), "local x = a.b[0].c\n");
 }
 
-/// Sun 的优先级阶梯和 Lua 不一样（`..` 在 Sun 里跟 `+` 同级、`&&`/`||` 同级、
-/// `**` 左结合且比一元松），所以这里重点看括号有没有保住原来的树形。
+/// 二元运算符的阶梯和 Lua 完全一致（`**` 与一元的关系仍是 Sun 自己的规则），
+/// 这里既验证结合方向，也验证构出来的树和 Lua 的优先级表对得上。
 #[test]
 fn precedence_is_preserved() {
     assert_eq!(lua("let a = 1 + 2 * 3;"), "local a = 1 + 2 * 3\n");
-    assert_eq!(lua("let a = 1 .. 2 + 3;"), "local a = (1 .. 2) + 3\n");
-    assert_eq!(lua("let a = 1 || 2 && 3;"), "local a = (1 or 2) and 3\n");
+    // `..` 比 `+` 松、右结合
+    assert_eq!(lua("let a = 1 .. 2 + 3;"), "local a = 1 .. 2 + 3\n");
+    assert_eq!(lua("let a = 1 + 2 .. 3;"), "local a = 1 + 2 .. 3\n");
+    assert_eq!(
+        lua(r#"let a = "a" .. "b" .. "c";"#),
+        "local a = \"a\" .. \"b\" .. \"c\"\n"
+    );
+    // `&&` 比 `||` 紧
+    assert_eq!(lua("let a = 1 || 2 && 3;"), "local a = 1 or 2 and 3\n");
+    assert_eq!(lua("let a = 1 && 2 || 3;"), "local a = 1 and 2 or 3\n");
+    // 位运算：`|` < `^`（异或）< `&`
+    assert_eq!(lua("let a = 1 | 2 ^ 3 & 4;"), "local a = 1 | 2 ~ 3 & 4\n");
+    assert_eq!(lua("let a = 1 & 2 | 3;"), "local a = 1 & 2 | 3\n");
+    // 这两条仍是 Sun 和 Lua 的差异：`**` 左结合、且比一元松
     assert_eq!(lua("let a = -2 ** 2;"), "local a = (-2) ^ 2\n");
     assert_eq!(lua("let a = 2 ** 3 ** 2;"), "local a = (2 ^ 3) ^ 2\n");
     assert_eq!(lua("let a = (1 + 2) * 3;"), "local a = (1 + 2) * 3\n");
+}
+
+/// 真跑一遍，确认改完的优先级和 Lua 的语义一致（没有 lua/luajit 就跳过）。
+#[test]
+fn precedence_matches_lua_at_runtime() {
+    let src = r#"
+let a, b, c = true, false, true;
+print(a || b && c);
+print("a" .. 1 + 2);
+print(7 & 3 | 8 ^ 1);
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "true\na3\n11");
+    }
 }
 
 // ---------------------------------------------------------------------------

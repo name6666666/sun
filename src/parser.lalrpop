@@ -98,20 +98,46 @@ OpExpr0 = Node<OpExpr<Op0, OpExpr0, OpExpr_1>>;
 Op1: TwoUnitOp = {
     "+" => TwoUnitOp::Add,
     "-" => TwoUnitOp::Sub,
-    ".." => TwoUnitOp::Concat
 }
 OpExpr1 = Node<OpExpr<Op1, OpExpr1, OpExpr0>>;
+/* 右结合处理由AI负责 */
+Concat: Node<Expr> = {
+    <first:OpExpr1> <rest:(".." <OpExpr1>)*> => {
+        let mut items = vec![first];
+        items.extend(rest);
+        let mut acc = items.pop().expect("至少有一个操作数");
+        while let Some(left) = items.pop() {
+            let span = (left.span.0, acc.span.1);
+            acc = Node {
+                node: Expr::TwoUnitOp {
+                    lhs: left.into(),
+                    op: TwoUnitOp::Concat,
+                    rhs: acc.into(),
+                },
+                span,
+            };
+        }
+        acc
+    }
+};
+/* 结束 */
 Op2: TwoUnitOp = {
     ">>" => TwoUnitOp::RShift,
     "<<" => TwoUnitOp::LShift,
 }
-OpExpr2 = Node<OpExpr<Op2, OpExpr2, OpExpr1>>;
+OpExpr2 = Node<OpExpr<Op2, OpExpr2, Concat>>;
 Op3: TwoUnitOp = {
-    "&" => TwoUnitOp::BAnd,
     "|" => TwoUnitOp::BOr,
+}
+OpExpr3 = Node<OpExpr<Op3, OpExpr3, OpExpr_BXor>>;
+Op_BXor: TwoUnitOp = {
     "^" => TwoUnitOp::BXor,
 }
-OpExpr3 = Node<OpExpr<Op3, OpExpr3, OpExpr2>>;
+OpExpr_BXor = Node<OpExpr<Op_BXor, OpExpr_BXor, OpExpr_BAnd>>;
+Op_BAnd: TwoUnitOp = {
+    "&" => TwoUnitOp::BAnd,
+}
+OpExpr_BAnd = Node<OpExpr<Op_BAnd, OpExpr_BAnd, OpExpr2>>;
 Op4: TwoUnitOp = {
     "!=" => TwoUnitOp::NE,
     "==" => TwoUnitOp::Eq,
@@ -123,10 +149,13 @@ Op4: TwoUnitOp = {
 }
 OpExpr4 = Node<OpExpr<Op4, OpExpr4, OpExpr3>>;
 Op5: TwoUnitOp = {
-    "&&" => TwoUnitOp::And,
     "||" => TwoUnitOp::Or,
 }
-_OpExpr5 = OpExpr<Op5, OpExpr5, OpExpr4>;
+_OpExpr5 = OpExpr<Op5, OpExpr5, OpExpr_And>;
+OpExpr_And = Node<OpExpr<Op_And, OpExpr_And, OpExpr4>>;
+Op_And: TwoUnitOp = {
+    "&&" => TwoUnitOp::And,
+}
 OpExpr5 = Node<_OpExpr5>;
 
 _String: Expr = {
