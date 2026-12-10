@@ -39,7 +39,7 @@ impl Output {
     /// 下移 1 行（`delta`），行号翻译照旧准确。
     ///
     /// `path` 为空表示不注入——内存里编译、只看代码时用。
-    pub fn inject_position_map(mut self, src: &str, path: &str) -> Self {
+    pub fn inject_position_map(mut self, src: &str, path: &str, array: bool) -> Self {
         if path.is_empty() {
             return self;
         }
@@ -47,14 +47,57 @@ impl Output {
         let rows = self.map.to_rows(&index);
 
         // 注入的内容插在最前面，后面所有行都会下移；先按 0 排一遍数出行数。
-        let delta = position_helper(path, &rows, 0).matches('\n').count() as u32;
-        let prelude = position_helper(path, &rows, delta);
+        // `Array` 段在 `_sun` 段之前，用户代码的偏移要把两段都算上。
+        let array_prelude = if array { array_helper() } else { String::new() };
+        let array_lines = array_prelude.matches('\n').count() as u32;
+        let delta = array_lines + position_helper(path, &rows, 0).matches('\n').count() as u32;
+        let prelude = format!("{array_prelude}{}", position_helper(path, &rows, delta));
 
         self.map.shift_lines(delta);
         self.map.set_file(path);
         self.code.insert_str(0, &prelude);
         self
     }
+}
+
+/// 数组字面量（`[...]`）用的全局 `Array` 类。
+///
+/// 语义要点（和 `lower` 里数组字面量的生成对应）：
+///
+/// * 索引从 **0** 开始，长度单独记在实例的 `__sun_len` 上（Lua 的 `#` 只看
+///   数组部分，对 0 基表不可靠）；
+/// * 只能通过 `push` 新增元素：`a[5] = v` 走 `__newindex`，键是数字就报错；
+///   已存在的下标赋值是普通赋值，不触发 `__newindex`，所以能改；
+/// * 非数字键（`a.name = v`）允许，方便挂附属字段；
+/// * `_G.Array` 已经有值就整段跳过，不覆盖使用者自己的实现。
+///
+/// 生成代码一律用 `_G.` 访问 `type` / `error` / `rawset`：用户完全可以声明
+/// 同名局部变量，裸写会被遮住。
+fn array_helper() -> String {
+    "\
+if _G.Array==nil then
+    local A={}
+    A.__index=A
+    A.__sun_len=0
+    function A:push(value)
+        _G.rawset(self,self.__sun_len,value)
+        self.__sun_len=self.__sun_len+1
+        return self.__sun_len
+    end
+    function A:len()
+        return self.__sun_len
+    end
+    function A:__newindex(key,value)
+        if _G.type(key)=='number' then
+            _G.error('Array: cannot add an element by index; use push() instead',2)
+        end
+        _G.rawset(self,key,value)
+    end
+    A.__len=A.len
+    _G.Array=A
+end
+"
+    .to_string()
 }
 
 /// 生成注入到 Lua 的 `_sun` 登记代码（按 Lua 侧 source 索引，值是 `path` + `transformLine`）。

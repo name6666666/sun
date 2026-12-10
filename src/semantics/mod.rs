@@ -25,6 +25,13 @@
 //! `enum` 也是一张普通表，只不过同时带正反两向：`{A = 0, [0] = "A"}`，
 //! 隐式的值在编译期数好（详见 [`lower`]）。
 //!
+//! 数组字面量 `[...]` 是 **0 基**表，元表指向全局 `Array`，长度记在 `__sun_len`
+//! 上（Lua 的 `#` 只看数组部分，对 0 基表不可靠）：`[a, b]` 降级成
+//! `_G.setmetatable({[0] = a, [1] = b, __sun_len = 2}, _G.Array)`。源码里出现过
+//! 数组时，[`emit`] 会在文件开头注入 `Array` 类（`push` / `len` / `__newindex`），
+//! `_G.Array` 已经有值就整段跳过，不覆盖使用者自己的实现。注入代码见
+//! `ir/emit.rs` 的 `array_helper`。
+//!
 //! 三种字符串字面量：`"…"` / `'…'`（认转义）、`*"…"` / `*'…'`（原始串，`*` 是独立
 //! 前缀 token，内容里的反斜杠原样保留）、`` `…` ``（模板串）。模板在词法上被 `$…$`
 //! 切成四段（见 [`crate::solve_str`]），降级成一串 `..`，插值一律过 `_G.tostring`
@@ -84,15 +91,16 @@ impl Options {
 /// `path` 是 Sun 源文件路径：编译期报错会带上它（`path:行:列: 消息`），
 /// 生成的 Lua 顶部还会往全局 `_G._sun` 里登记本文件（键是 `debug.getinfo` 的 source
 /// 原文，值是 `path` / `transformLine`），供运行时回溯使用。
-/// 传空串表示"没有文件"——不注入辅助函数、报错也不带路径（测试/内存编译用）。
+/// 传空串表示"没有文件"——不注入 `_sun` 映射和 `Array` 类、报错也不带路径
+///（测试/内存编译用；这时数组字面量引用的 `_G.Array` 要由调用方自己提供）。
 pub fn emit(source: &str, path: &str) -> Result<ir::Output, Error> {
     emit_with(source, path, &Options::default())
 }
 
 /// 同 [`emit`]，但可以指定 [`Options`]。
 pub fn emit_with(source: &str, path: &str, opts: &Options) -> Result<ir::Output, Error> {
-    let block = lower_with(source, opts).map_err(|e| e.with_path(path))?;
-    Ok(block.to_lua().inject_position_map(source, path))
+    let (block, uses_array) = lower_with_array(source, opts).map_err(|e| e.with_path(path))?;
+    Ok(block.to_lua().inject_position_map(source, path, uses_array))
 }
 
 /// 只降级、不生成代码（想自己检查 IR 或再遍历一遍时用）。
@@ -102,12 +110,19 @@ pub fn lower(source: &str) -> Result<ir::Block, Error> {
 
 /// 同 [`lower`]，但可以指定 [`Options`]。
 pub fn lower_with(source: &str, opts: &Options) -> Result<ir::Block, Error> {
+    lower_with_array(source, opts).map(|(block, _)| block)
+}
+
+/// 同 [`lower_with`]，顺带告诉调用方源码里有没有数组字面量
+///（`emit` 据此决定要不要注入全局 `Array` 类）。
+fn lower_with_array(source: &str, opts: &Options) -> Result<(ir::Block, bool), Error> {
     let sun = ast::parse(source)?;
     let prefix = internal_prefix(source);
-    let mut block = Lowerer::new(opts, prefix.clone()).lower(&sun)?;
+    let mut lowerer = Lowerer::new(opts, prefix.clone());
+    let mut block = lowerer.lower(&sun)?;
     // 用户可能拿 Lua 关键字当标识符（`let end = 1`），这里统一改名
     ir::rename_lua_keywords(&mut block, &prefix);
-    Ok(block)
+    Ok((block, lowerer.uses_array()))
 }
 
 /// 生成代码里内部标识符用的前缀（逃逸标志、`pcall` 的两个返回值、import 临时名……）。

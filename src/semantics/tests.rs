@@ -112,11 +112,11 @@ fn in_is_a_membership_test() {
         lua("if k in t { print(1); }"),
         "if t[k] ~= nil then\n    print(1)\nend\n"
     );
-    // 数组下标从 1 开始，"在不在" 就是下标有没有值
-    // （表构造当左操作数时 printer 会自动补括号：`{...}[2]` 在 Lua 里是语法错误）
+    // 数组字面量是 0 基：`[10, 20]` 的 1 号是第二个元素
+    // （表构造当左操作数时 printer 会自动补括号：`{...}[1]` 在 Lua 里是语法错误）
     assert_eq!(
-        lua("let r = 2 in [10, 20];"),
-        "local r = ({10, 20})[2] ~= nil\n"
+        lua("let r = 1 in [10, 20];"),
+        "local r = _G.setmetatable({[0] = 10, [1] = 20, __sun_len = 2}, _G.Array)[1] ~= nil\n"
     );
 }
 
@@ -124,7 +124,7 @@ fn in_is_a_membership_test() {
 fn in_runs() {
     let src = r#"
 let t = [10, 20];
-print(1 in t, 2 in t, 3 in t);
+print(0 in t, 1 in t, 2 in t);
 let u = {a = 1};
 print("a" in u, "b" in u);
 "#;
@@ -373,8 +373,16 @@ fn decorator_statement_maps_to_the_at_line() {
 
 #[test]
 fn literals_and_containers() {
-    // Sun 的 `[...]` 是数组字面量 → Lua 位置字段表
-    assert_eq!(lua("let a = [1, 2];"), "local a = {1, 2}\n");
+    // Sun 的 `[...]` 是数组字面量：0 基、挂 `_G.Array` 元表、带 `__sun_len`
+    assert_eq!(
+        lua("let a = [1, 2];"),
+        "local a = _G.setmetatable({[0] = 1, [1] = 2, __sun_len = 2}, _G.Array)\n"
+    );
+    assert_eq!(
+        lua("let a = [];"),
+        "local a = _G.setmetatable({__sun_len = 0}, _G.Array)\n"
+    );
+    // `{}` 仍是普通记录表，没有元表
     assert_eq!(lua("let a = {};"), "local a = {}\n");
     assert_eq!(
         lua("let a = {x = 1, [2] = 3};"),
@@ -384,6 +392,60 @@ fn literals_and_containers() {
     assert_eq!(lua("let a = nil;"), "local a = nil\n");
     // 数字原样保留写法
     assert_eq!(lua("let a = 1.5;"), "local a = 1.5\n");
+}
+
+/// 数组：0 基、`push` 追加、`len` 取 `__sun_len`、下标只能改不能增。
+#[test]
+fn arrays_are_zero_based_with_array_metatable() {
+    let src = r#"
+let a = [10, 20];
+print(a[0], a[1], a:len());
+a[0] = 11;
+print(a[0]);
+a:push(30);
+print(a[2], a:len());
+a.name = "x";
+print(a.name);
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "10\t20\t2\n11\n30\t3\nx");
+    }
+}
+
+/// `a[5] = v` 走 `__newindex`：数字键新增直接报错（只能改已存在的下标）。
+#[test]
+fn array_index_assignment_cannot_add() {
+    let src = "let a = [1];\na[5] = 9;\n";
+    let out = emit(src, "test.sun").unwrap();
+    if let Some(r) = luajit(&out.code) {
+        assert!(!r.status.success(), "下标新增应该报错，但跑成功了");
+        // 文案用 ASCII：luajit 在 Windows 控制台按 GBK 输出，中文会乱码
+        let msg = String::from_utf8_lossy(&r.stderr);
+        assert!(msg.contains("cannot add an element by index"), "报错文案不对：{msg}");
+    }
+}
+
+/// 生成代码一律用 `_G.` 取 `Array` / `setmetatable`，用户的同名局部变量遮不住。
+#[test]
+fn array_ignores_shadowing_locals() {
+    let src = r#"
+let Array = 0;
+let setmetatable = 0;
+let a = [1, 2];
+print(a:len());
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "2");
+    }
+}
+
+/// `Array` 类只在源码真的写了 `[...]` 时注入；`_G.Array` 已存在就整段跳过。
+#[test]
+fn array_class_is_injected_only_when_used() {
+    let with = emit("let a = [1];", "a.sun").unwrap().code;
+    assert!(with.starts_with("if _G.Array==nil then"), "{with}");
+    let without = emit("let x = 1;", "a.sun").unwrap().code;
+    assert!(!without.contains("_G.Array"), "{without}");
 }
 
 #[test]
@@ -920,8 +982,11 @@ fn node(js: &str) -> Option<std::process::Output> {
 }
 
 /// 生成 + 执行，返回标准输出；没装 luajit 时返回 None。
+///
+/// 传非空 path：真实编译会注入 `_sun` 映射和（用到数组时的）全局 `Array`，
+/// 数组字面量的元表才有东西可挂。
 fn run(src: &str) -> Option<String> {
-    let out = emit(src, "").unwrap();
+    let out = emit(src, "test.sun").unwrap();
     match luajit(&out.code) {
         Some(r) => {
             assert!(
