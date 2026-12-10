@@ -6,7 +6,7 @@ grammar;
 
 
 match {
-    "function", "return", "let", "break", "continue", "in", "do",
+    "function", "return", "let", "break", "continue", "in", "do", "raw",
     "true", "false", "nil", "oneofnonnegativeintborderorstrlenof", "for", "while", "if", "else",
     "until", "const", "defer", "try", "catch", "by", "class", "throw",
     "import", "extends", "as", "static", "enum", "label",
@@ -147,11 +147,13 @@ OpExpr_BAnd = Node<OpExpr<Op_BAnd, OpExpr_BAnd, OpExpr2>>;
 Op4: TwoUnitOp = {
     "!=" => TwoUnitOp::NE,
     "==" => TwoUnitOp::Eq,
+    "raw" "==" => TwoUnitOp::RawEq,
     ">" => TwoUnitOp::GT,
     "<" => TwoUnitOp::LT,
     ">=" => TwoUnitOp::GTE,
     "<=" => TwoUnitOp::LTE,
     "in" => TwoUnitOp::In,
+    "raw" "in" => TwoUnitOp::RawIn
 }
 OpExpr4 = Node<OpExpr<Op4, OpExpr4, OpExpr3>>;
 Op5: TwoUnitOp = {
@@ -166,9 +168,9 @@ OpExpr5 = Node<_OpExpr5>;
 
 _String: Expr = {
     SINGLE_STR => Expr::solve_single_str(<>),
-    "*" <SINGLE_STR> => Expr::solve_r_single_str(<>),
+    "raw" <SINGLE_STR> => Expr::solve_r_single_str(<>),
     DOUBLE_STR => Expr::solve_double_str(<>),
-    "*" <DOUBLE_STR> => Expr::solve_r_double_str(<>)
+    "raw" <DOUBLE_STR> => Expr::solve_r_double_str(<>)
 }
 
 _Pair: (Node<Expr>, Node<Expr>) = {
@@ -200,7 +202,7 @@ _Atom: Expr = {
     <target:Atom> <args:ParenSeq<Expr>> => Expr::Call{target: target.into(), args},
     <target:Atom> ":" <name:Ident> <args:ParenSeq<Expr>> => Expr::MethodCall{target: target.into(), name, args},
     <t:Tmpl> => Expr::Tmpl{former: vec![], last: t},
-    "*" <t:RTmpl> => Expr::Tmpl{former: vec![], last: t},
+    "raw" <t:RTmpl> => Expr::Tmpl{former: vec![], last: t},
     <begin:TmplBegin> <first:Expr> <rest:(<TmplMiddle> <Expr>)*> <last:TmplEnd> => Expr::Tmpl{
         former: {
             let mut vec = vec![(begin, first)];
@@ -208,7 +210,7 @@ _Atom: Expr = {
             vec
         }, last
     },
-    "*" <begin:RTmplBegin> <first:Expr> <rest:(<RTmplMiddle> <Expr>)*> <last:RTmplEnd> => Expr::Tmpl{
+    "raw" <begin:RTmplBegin> <first:Expr> <rest:(<RTmplMiddle> <Expr>)*> <last:RTmplEnd> => Expr::Tmpl{
         former: {
             let mut vec = vec![(begin, first)];
             vec.extend(rest);
@@ -254,6 +256,7 @@ RTmplEnd = Node<_RTmplEnd>;
 _PrefixOrAtom: Expr = {
     "!" <PrefixOrAtom> => Expr::Not(<>.into()),
     "oneofnonnegativeintborderorstrlenof" <PrefixOrAtom> => Expr::Len(<>.into()),
+    "raw" "oneofnonnegativeintborderorstrlenof" <PrefixOrAtom> => Expr::RawLen(<>.into()),
     "-" <PrefixOrAtom> => Expr::Neg(<>.into()),
     "~" <PrefixOrAtom> => Expr::BNot(<>.into()),
     _Atom

@@ -19,7 +19,7 @@ pub type StringNode = Node<String>;
 #[derive(Debug, Clone)]
 pub enum TwoUnitOp {
     Pow, Mul, Div, FloorDiv, Rem, Add, Sub, Concat, LShift, RShift, BAnd, BOr, BXor,
-    GT, LT, GTE, LTE, NE, Eq, And, Or, In
+    GT, LT, GTE, LTE, NE, Eq, And, Or, In, RawEq, RawIn
 }
 
 pub type ExprNode = Node<Expr>;
@@ -40,6 +40,7 @@ pub enum Expr {
     BNot(ExprBox),
     Not(ExprBox),
     Len(ExprBox),
+    RawLen(ExprBox),
     Neg(ExprBox),
     TwoUnitOp{lhs: ExprBox, op: TwoUnitOp, rhs: ExprBox},
     Index{target: ExprBox, index: ExprBox},
