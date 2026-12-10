@@ -1786,6 +1786,11 @@ impl Lowerer {
 
             // 模板字符串：文本段 + 插值段拼成一串 `..`
             ast::Expr::Tmpl { former, last } => self.template(former, last, span)?,
+
+            // 语法层唯一的「错误节点」：只在它自己没路可走时才被构造出来
+            //（现在只有 `Concat` 的兜底分支会产它）。树里可以留错，编译器不该崩，
+            // 所以这里照常报一条普通编译错误，位置就用节点自己的 span。
+            ast::Expr::Err(message) => return Err(Error::new(message.clone(), span)),
         };
 
         Ok(lowered)
@@ -2314,7 +2319,9 @@ fn uses_vararg(expr: &ast::ExprNode) -> bool {
         | ast::Expr::String(_)
         | ast::Expr::Boolean(_)
         | ast::Expr::Nil
-        | ast::Expr::Var(_) => false,
+        | ast::Expr::Var(_)
+        // 错误节点没有子表达式；它自己的报错发生在 `expr()` 里
+        | ast::Expr::Err(_) => false,
         // 嵌套函数自己的 `...` 由它自己负责
         ast::Expr::Function { .. } => false,
         ast::Expr::BNot(e) | ast::Expr::Not(e) | ast::Expr::Len(e) | ast::Expr::Neg(e) => {

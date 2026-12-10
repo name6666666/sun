@@ -103,9 +103,15 @@ OpExpr1 = Node<OpExpr<Op1, OpExpr1, OpExpr0>>;
 /* 右结合处理由AI负责 */
 Concat: Node<Expr> = {
     <first:OpExpr1> <rest:(".." <OpExpr1>)*> => {
+        let bad_span = (first.span.0, rest.last().map(|n| n.span.1).unwrap_or(first.span.1));
         let mut items = vec![first];
         items.extend(rest);
-        let mut acc = items.pop().expect("至少有一个操作数");
+        let Some(mut acc) = items.pop() else {
+            return Node {
+                node: Expr::Err("解析拼接运算符时出错".to_string()),
+                span: bad_span,
+            };
+        };
         while let Some(left) = items.pop() {
             let span = (left.span.0, acc.span.1);
             acc = Node {
