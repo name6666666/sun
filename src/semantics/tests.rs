@@ -407,6 +407,30 @@ print(even(10), odd(10));
     }
 }
 
+/// `return;` 可以不返回值：早退时调用方拿到 0 个值（和 Lua 的裸 `return` 一致）。
+///
+/// 语法侧以前写的是 `"return" <Seq<Expr>> ";"`，`Seq` 至少要一个元素，
+/// 于是最常用的「提前结束」反而成了语法错误。
+#[test]
+fn return_may_be_empty() {
+    assert_eq!(
+        lua("function f() { return; }"),
+        "local function f()\n    return\nend\n"
+    );
+    let src = r#"
+function f(x) {
+    if x { return; }
+    return 1;
+}
+print(f(true) == nil, f(false));
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "true\t1");
+    }
+    // try 体里的裸 return 也要能穿出 pcall 闭包（`{n = 0}` + 解包 0 个值）
+    lua("function f() { try { return; } catch e { print(e); } }");
+}
+
 // ---------------------------------------------------------------------------
 // 装饰器
 // ---------------------------------------------------------------------------
@@ -737,7 +761,8 @@ fn template_drops_empty_segments() {
     assert_eq!(lua("let s = `a$x$`;"), "local s = \"a\" .. _G.tostring(x)\n");
 }
 
-/// 原始模板 `raw` + 反引号：普通转义不还原，但定界符相关的三个仍然要还原。
+/// 原始模板 `raw` + 反引号：普通转义不还原，但定界符相关的两个仍然要还原
+///（`` \` ``、`\$`）。反斜杠不参与转义，`\\` 就是两个反斜杠。
 #[test]
 fn raw_template_keeps_escapes() {
     assert_eq!(
@@ -746,6 +771,10 @@ fn raw_template_keeps_escapes() {
     );
     if let Some(stdout) = run(r#"print(raw `a\n$1$`);"#) {
         assert_eq!(stdout, r"a\n1");
+    }
+    // `\\` 在两个原始串里给出同一个值（曾经不一样：模板还原成一个反斜杠）
+    if let Some(stdout) = run(r#"print(raw `a\\b` == raw "a\\b");"#) {
+        assert_eq!(stdout, "true");
     }
 }
 

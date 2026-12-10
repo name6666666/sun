@@ -79,10 +79,16 @@ pub fn solve_tmpl(s: &str) -> String {
 
 /// 原始模板段的内容：剥掉定界符，**不做普通转义**。
 ///
-/// `\n` 就是反斜杠加 `n`（和 [`solve_r_str`] 一样）。只有下面三个要还原，
-/// 因为它们参与词法分组，不还原的话文本里根本写不出这些字符：
+/// `\n` 就是反斜杠加 `n`，`\\` 就是两个反斜杠（和 [`solve_r_str`] 一致：原始串里
+/// 反斜杠不参与转义）。只有下面两个要还原，因为它们参与词法分组，不还原的话
+/// 文本里根本写不出这些字符：
 ///
-/// * `` \` `` → `` ` ``、`\$` → `$`、`\\` → `\`。
+/// * `` \` `` → `` ` ``：否则会提前结束模板；
+/// * `\$` → `$`：否则会被当成插值边界。
+///
+/// 单个 `\` 直接写就行（后面跟的不是 `$` / `` ` `` 时原样保留），所以「`\\` 还原成
+/// 一个反斜杠」这条规则并不需要——有它反而让 `raw "a\\b"` 和 `` raw `a\\b` `` 给出
+/// 不同的值。
 pub fn solve_r_tmpl(s: &str) -> String {
     raw_tmpl(strip_tmpl(s))
 }
@@ -121,7 +127,7 @@ fn unescape_tmpl(s: &str) -> String {
     unescape_with(s, "`$")
 }
 
-/// 原始模板文本：只还原 `` \` ``、`\$`、`\\`，其余原样。
+/// 原始模板文本：只还原 `` \` `` 和 `\$`，其余原样（`\\` 也是两个反斜杠）。
 fn raw_tmpl(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -131,12 +137,12 @@ fn raw_tmpl(s: &str) -> String {
             continue;
         }
         match chars.peek().copied() {
-            // 定界符相关：必须还原，否则文本里写不出这些字符
-            Some(next) if matches!(next, '`' | '$' | '\\') => {
+            // 定界符相关：必须还原，否则文本里写不出这两个字符
+            Some(next) if matches!(next, '`' | '$') => {
                 chars.next();
                 out.push(next);
             }
-            // 其余 `\x` 两个字符都留着（原始字符串不认转义）
+            // 其余 `\x` 两个字符都留着（原始模板不认转义）
             Some(next) => {
                 chars.next();
                 out.push('\\');
@@ -412,15 +418,17 @@ mod tests {
         assert_eq!(solve_tmpl("`a\nb$"), "a\nb");
     }
 
-    /// 原始模板：普通转义不还原，但定界符相关的三个必须还原。
+    /// 原始模板：普通转义不还原，但定界符相关的两个必须还原。
     #[test]
     fn raw_tmpl_keeps_escapes_but_strips_delimiters() {
         assert_eq!(solve_r_tmpl(r"`a\nb$"), r"a\nb");
         assert_eq!(solve_r_tmpl(r"`\u{4F60}$"), r"\u{4F60}");
         assert_eq!(solve_r_tmpl(r"`a\`b$"), "a`b");
         assert_eq!(solve_r_tmpl(r"`a\$b$"), "a$b");
-        // `\\` 还原成一个反斜杠（不还原的话文本里写不出单个 `\`）
-        assert_eq!(solve_r_tmpl(r"`a\\b$"), r"a\b");
+        // `\\` 是两个反斜杠（和 raw 串一致，不再「还原成一个」）
+        assert_eq!(solve_r_tmpl(r"`a\\b$"), r"a\\b");
+        // 单个反斜杠后面跟普通字符时原样保留，所以「一个 `\`」写成 `\` 就够了
+        assert_eq!(solve_r_tmpl(r"`a\b$"), r"a\b");
         // `}` 本来就不用转义
         assert_eq!(solve_r_tmpl("$a}b$"), "a}b");
     }

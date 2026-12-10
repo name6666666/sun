@@ -341,7 +341,7 @@ _Top: Top = {
         }, values
     },
     <targets:Seq<AssignTarget>> <op:AssignOp> <values:Seq<Expr>> ";" => Top::Assign{targets, op, values},
-    "return" <Seq<Expr>> ";" => Top::Return{values: <>},
+    "return" <values:Seq<Expr>?> ";" => Top::Return{values: values.unwrap_or_default()},
     "break" <Ident?> ";" => Top::Break(<>),
     "continue" <Ident?> ";" => Top::Continue(<>),
     <label:("label" <Ident> ":")?> "do" <body:Block> <until:("until" <Expr> ";")?> => match until {
