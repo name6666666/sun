@@ -26,6 +26,10 @@
         "extensions": [
           ".sun"
         ],
+        "icon": {
+          "light": "./icons/sun-light.png",
+          "dark": "./icons/sun-dark.png"
+        },
         "configuration": "./language-configuration.json"
       }
     ],
