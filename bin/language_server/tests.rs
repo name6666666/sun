@@ -693,7 +693,7 @@ fn isof_keyword_has_hover_docs() {
 /// 则按普通局部变量解析（能 hover 出声明、能重命名）。
 #[test]
 fn match_keyword_and_bindings_are_indexed() {
-    let text = "let t = { a = 1 };\nmatch t {\n    { a } -> {\n        print(a);\n    }\n}\n";
+    let text = "let t = { a = 1 };\nmatch t {\n    { a } {\n        print(a);\n    }\n}\n";
     let analysis = analyzed(text);
 
     let at = offset_of(text, "match", 0);
@@ -744,9 +744,12 @@ fn multi_meaning_keywords_document_every_usage() {
         "isof",
         "表模式",
         "数组模式",
+        "变量模式",
         "rawget",
-        "多出来的键不影响匹配",
+        "多出来的键或元素不影响匹配",
         "子集匹配",
+        "_SunArray",
+        "守卫",
     ] {
         assert!(m.contains(needle), "`match` 漏了「{needle}」：\n{m}");
     }

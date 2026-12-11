@@ -424,34 +424,38 @@ pub const KEYWORDS: &[Keyword] = &[
     Keyword {
         name: "match",
         title: "按模式分支",
-        syntax: "match 目标 {\n    模式 -> { … }\n    …\n    else { … }\n}",
-        body: "把 `目标` 求值**一次**，然后从上往下试每个模式，第一条成立的就执行它的块；\n\
-               都不成立时执行 `else`（可以不写，不写就什么也不做）。\n\
-               目标先存进内部局部变量，模式里再引用它——所以 `match f() { … }` 里 `f`\n\
+        syntax: "match 目标 { 模式 [ if 守卫 ] { … }  … }",
+        body: "把 `目标` 求值**一次**，然后从上往下试每一条分支，第一条成立的就执行它的块；\n\
+               全都不成立就什么也不做（**没有 `else`**，兜底写变量模式 `x { … }`）。\n\
+               目标先存进内部局部变量，分支里再引用它——所以 `match f() { … }` 里 `f`\n\
                只跑一趟，带副作用的表达式不会被各分支重复求值。\n\
-               分支体**不是闭包**：`return` / `break` / `continue` 作用在外层，和 `if` 一样。\n\
                \n\
-               六种模式，全部列出：\n\
+               模式（全部列出）：\n\
                * `== 值` —— 普通相等，会触发 `__eq`；\n\
                * `raw == 值` —— `rawequal`，不看 `__eq`，和 `raw ==` 运算符同一套；\n\
                * `isof 类` —— 沿元表链判断，子类实例对父类也成立（同 `isof` 运算符）；\n\
                * `{ 键 = 名, 名, [表达式] = 名 }` —— **表模式**，只做绑定；\n\
-               * `[名, 名, …]` —— **数组模式**，按位置绑定（0 基）；\n\
-               * 空模式 `{}` / `[]` —— 只校验「是个表」，任何表都算匹配。\n\
+               * `[名, 名, …]` —— **数组模式**，按位置绑定（0 基），**只匹配 `_SunArray`\n\
+                 实例**（数组字面量那种）；普通表哪怕有 `[0]`/`[1]` 也不算数组；\n\
+               * `名字` —— **变量模式**，无条件匹配并绑定整个目标，通常放最后当兜底；\n\
+               * 空模式 `{}` / `[]` —— 表模式只校验「是个表」，数组模式只校验「是数组」。\n\
                \n\
                **表/数组模式是子集匹配**（和 Python 的 mapping pattern 一致）：模式里的\n\
-               键必须都在、值不是 `nil`，但目标里**多出来的键不影响匹配**。数组同理，\n\
-               只看前 n 个位置在不在，元素多出来照样算匹配。\n\
-               读取一律走 `_G.rawget`（表）和 `rawget(t, 0..n)`（数组），**不触发\n\
-               `__index`**：判定的是「表里真有这个键」，否则数组取 `arr.len` 永远能拿到\n\
-               方法，`{ len }` 会把所有数组都匹配上。也因此表模式**只绑定、不做值比较**——\n\
-               要按值分支就嵌套一层 `match`，或者写成 `== 值`。\n\
-               表/数组模式前面有一道 `type(目标) == \"table\"` 守卫：拿数字、字符串进来\n\
-               只是不匹配，不会崩在 `rawget` 上。\n\
+               键/位置必须都在、值不是 `nil`，但目标里**多出来的键或元素不影响匹配**。\n\
+               读取一律走 `_G.rawget`，**不触发 `__index`**：判定的是「表里真有这个键」，\n\
+               否则数组取 `arr.len` 永远能拿到方法，`{ len }` 会把所有数组都匹配上。\n\
+               也因此表模式**只绑定、不做值比较**——要按值分支就嵌套一层 `match`，\n\
+               或者把它写成 `== 值`。\n\
+               表模式前面有一道 `type(目标) == \"table\"` 守卫，数组模式用\n\
+               `getmetatable(目标) == _SunArray`：拿数字、字符串进来只是不匹配，\n\
+               不会崩在 `rawget` 上。\n\
                \n\
-               绑定的名字只在**那个分支的块**里可见，是普通局部变量（可以赋值、可以遮蔽\n\
-               外层同名变量）；同一个模式里绑两次同名是编译期错误。",
-        example: "class Error { message = \"\"; }\n\nlet msg = \"quit\";\nlet running = true;\nlet point = { x = 1, y = 2 };\n\nmatch msg {\n    == \"quit\" -> {\n        running = false;\n    }\n    isof Error -> {\n        print(msg.message);\n    }\n    [first, second] -> {\n        print(first, second);\n    }\n    else {\n        print(\"其它\");\n    }\n}\n\nmatch point {\n    { x, y } -> {\n        print(\"坐标\", x, y);\n    }\n    else {\n        print(\"不是点\");\n    }\n}",
+               守卫 `模式 if 条件` 在**绑定之后**求值，可以直接用模式绑定的名字；\n\
+               守卫失败**继续试下一条分支**（不是就此放弃整个 `match`）。\n\
+               绑定的名字只在**那条分支的块**里可见，是普通局部变量（可赋值、可遮蔽\n\
+               外层同名变量）；同一个模式里绑两次同名是编译期错误。\n\
+               分支体**不是闭包**：`return` / `break` / `continue` 作用在外层，和 `if` 一样。",
+        example: "class Error { message = \"\"; }\n\nlet shape = { kind = \"circle\", r = 2 };\nlet nums = [10, 20, 30];\nlet msg = \"quit\";\n\nmatch shape {\n    { kind, r } if r > 1 {\n        print(\"大圆\", kind, r);\n    }\n    { kind } {\n        print(\"有 kind\", kind);\n    }\n    other {\n        print(\"不是带 kind 的表\");\n    }\n}\n\nmatch nums {\n    [first, second] {\n        print(first, second);\n    }\n    other {\n        print(\"不是数组\");\n    }\n}\n\nmatch msg {\n    == \"quit\" {\n        print(\"退出\");\n    }\n    isof Error {\n        print(\"出错\");\n    }\n    text {\n        print(\"其它\", text);\n    }\n}",
     },
 ];
 

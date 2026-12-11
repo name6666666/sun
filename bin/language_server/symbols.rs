@@ -392,50 +392,45 @@ fn walk_top(top: &ast::TopNode, scope: (usize, usize), index: &mut Index) {
         Top::Break(_) | Top::Continue(_) => {}
         // `match` 分支：模式里的表达式（`== 右侧`、计算键）在外层求值，
         // 绑定的名字属于**那个分支**的块——作用域就是分支体的 span。
-        Top::Match {
-            target,
-            branches,
-            r#else,
-        } => {
+        Top::Match { target, branches } => {
             walk_expr(target, index);
-            for (pattern, body) in branches {
+            for (pattern, guard, body) in branches {
+                // 守卫在外层语法位置，但语义上要能看见模式绑定的名字，
+                // 所以它和分支体一起被降级进绑定所在的那层作用域。
                 walk_pattern(pattern, index);
-                // 分支体是裸 `Vec<TopNode>`（没有自己的 span 节点），
-                // 用它首尾语句的区间当作用域：绑定名和分支体里的 `let` 都落在这里。
-                let branch_span = match (body.first(), body.last()) {
-                    (Some(first), Some(last)) => (first.span.0, last.span.1),
-                    _ => pattern.span,
-                };
-                for name in pattern_names(pattern) {
+                if let Some(guard) = guard {
+                    walk_expr(guard, index);
+                }
+                let branch_span = body.span;
+                for (name, name_span) in pattern_names(pattern) {
                     // 绑定的作用域要**从模式开始**：名字本身写在模式里，
                     // 光标停在 `{ a }` 的 `a` 上时也得解析到这条声明。
                     let scope = (pattern.span.0, branch_span.1.max(pattern.span.1));
                     index.decls.push(
-                        Decl::new(&name.node, DeclKind::Variable, name.span, scope).at(top.span),
+                        Decl::new(name, DeclKind::Variable, name_span, scope).at(top.span),
                     );
                 }
-                for t in body {
-                    walk_top(t, branch_span, index);
-                }
-            }
-            if let Some(body) = r#else {
-                let else_span = match (body.first(), body.last()) {
-                    (Some(first), Some(last)) => (first.span.0, last.span.1),
-                    _ => top.span,
-                };
-                for t in body {
-                    walk_top(t, else_span, index);
-                }
+                walk_block(body, branch_span, index);
             }
         }
     }
 }
 
-/// 一个模式里绑定了哪些名字（表模式取右侧那列，数组模式取全部）。
-fn pattern_names(pattern: &ast::PatternNode) -> Vec<&ast::StringNode> {
+/// 一个模式里绑定了哪些名字 + 名字自身的位置。
+///
+/// 表模式取 `=` / 简写右侧那列，数组模式取全部，变量模式就是它自己
+/// （`Pattern::Var` 存的是裸字符串，位置只能取模式的 span——它正好就是标识符）。
+fn pattern_names(pattern: &ast::PatternNode) -> Vec<(&str, (usize, usize))> {
     match &pattern.node {
-        ast::Pattern::Table(fields) => fields.iter().map(|(_, name)| name).collect(),
-        ast::Pattern::Array(names) => names.iter().collect(),
+        ast::Pattern::Table(fields) => fields
+            .iter()
+            .map(|(_, name)| (name.node.as_str(), name.span))
+            .collect(),
+        ast::Pattern::Array(names) => names
+            .iter()
+            .map(|name| (name.node.as_str(), name.span))
+            .collect(),
+        ast::Pattern::Var(name) => vec![(name.as_str(), pattern.span)],
         ast::Pattern::Eq(_) | ast::Pattern::RawEq(_) | ast::Pattern::Isof(_) => Vec::new(),
     }
 }
@@ -458,7 +453,8 @@ fn walk_pattern(pattern: &ast::PatternNode, index: &mut Index) {
                 walk_expr(key, index);
             }
         }
-        ast::Pattern::Array(_) => {}
+        // 数组模式和变量模式只有名字，没有要遍历的表达式
+        ast::Pattern::Array(_) | ast::Pattern::Var(_) => {}
     }
 }
 

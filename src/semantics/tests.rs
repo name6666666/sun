@@ -302,15 +302,20 @@ print(42 isof Animal, nil isof Animal, "s" isof Animal);
 // match / 表字面量简写
 // ---------------------------------------------------------------------------
 
-/// 目标只求值**一次**，分支展开成 `if / elseif / else` 链，整体包在 `do` 里。
+/// 目标只求值**一次**，分支展开成 `if / elseif` 链，整体包在 `do` 里。
+/// 没有 `else` 了：兜底是变量模式（这里 `x`），展开成 `elseif true`。
 #[test]
 fn match_evaluates_the_target_once() {
     let out = lua(
-        "let r = 1;\nmatch r {\n    == 1 -> { print(1); }\n    else { print(0); }\n}\n",
+        "let r = 1;\nmatch r {\n    == 1 { print(1); }\n    x { print(0); }\n}\n",
     );
     assert!(out.contains("local __sun_internal_match0 = r"), "{out}");
-    assert!(out.contains("if __sun_internal_match0 == 1 then"), "{out}");
-    assert!(out.contains("else"), "{out}");
+    assert!(out.contains("local __sun_internal_matched0 = false"), "{out}");
+    // 一条分支一条独立 if，条件前面挂着「还没匹配」
+    assert!(out.contains("if not __sun_internal_matched0 and __sun_internal_match0 == 1 then"), "{out}");
+    assert!(out.contains("if not __sun_internal_matched0 and true then"), "{out}");
+    // 兜底分支把整个目标绑给 `x`
+    assert!(out.contains("local x = __sun_internal_match0"), "{out}");
 }
 
 /// 表模式是**子集匹配**：模式里的键必须都在，目标多出来的键不影响
@@ -320,12 +325,12 @@ fn match_table_pattern_is_a_subset_match() {
     let src = r#"
 let t = { a = 1, b = 2, c = 3 };
 match t {
-    { a, b } -> { print("hit", a, b); }
-    else { print("miss"); }
+    { a, b } { print("hit", a, b); }
+    other { print("miss"); }
 }
 match t {
-    { a, z } -> { print("wrong"); }
-    else { print("miss"); }
+    { a, z } { print("wrong"); }
+    other { print("miss"); }
 }
 "#;
     if let Some(out) = run(src) {
@@ -340,8 +345,8 @@ fn match_table_pattern_handles_computed_keys_and_renames() {
 let t = { a = 1, b = 2 };
 let key = "b";
 match t {
-    { a = first, [key] = second } -> { print(first, second); }
-    else { print("miss"); }
+    { a = first, [key] = second } { print(first, second); }
+    other { print("miss"); }
 }
 "#;
     if let Some(out) = run(src) {
@@ -355,8 +360,8 @@ fn match_array_pattern_binds_zero_based_positions() {
     let src = r#"
 let arr = [10, 20, 30];
 match arr {
-    [x, y] -> { print(x, y); }
-    else { print("miss"); }
+    [x, y] { print(x, y); }
+    other { print("miss"); }
 }
 "#;
     if let Some(out) = run(src) {
@@ -364,15 +369,35 @@ match arr {
     }
 }
 
-/// 表/数组模式前面有 `type` 守卫：拿数字进来只是不匹配，不会崩在 `rawget` 上。
+/// 数组模式**只认 `_SunArray` 实例**：长得一样的普通表不算数组。
+#[test]
+fn match_array_pattern_requires_a_sun_array() {
+    let src = r#"
+let arr = [10, 20];
+let plain = { [0] = 10, [1] = 20, __sun_len = 2 };
+match plain {
+    [x, y] { print("plain-as-array", x, y); }
+    other { print("plain", type(other)); }
+}
+match arr {
+    [x, y] { print("array", x, y); }
+    other { print("not-array"); }
+}
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "plain\ttable\narray\t10\t20");
+    }
+}
+
+/// 表模式前面有 `type` 守卫：拿数字进来只是不匹配，不会崩在 `rawget` 上。
 #[test]
 fn match_guards_table_patterns_against_non_tables() {
     let src = r#"
 match 42 {
-    { a } -> { print("table"); }
-    [x] -> { print("array"); }
-    == 42 -> { print("number"); }
-    else { print("miss"); }
+    { a } { print("table"); }
+    [x] { print("array"); }
+    == 42 { print("number"); }
+    other { print("miss"); }
 }
 "#;
     if let Some(out) = run(src) {
@@ -388,13 +413,13 @@ class Animal { }
 class Dog extends Animal { }
 let d = Dog.new();
 match d {
-    isof Dog -> { print("dog"); }
-    isof Animal -> { print("animal"); }
-    else { print("miss"); }
+    isof Dog { print("dog"); }
+    isof Animal { print("animal"); }
+    other { print("miss"); }
 }
 match d {
-    isof Animal -> { print("animal"); }
-    else { print("miss"); }
+    isof Animal { print("animal"); }
+    other { print("miss"); }
 }
 "#;
     if let Some(out) = run(src) {
@@ -408,8 +433,8 @@ fn match_return_escapes_the_enclosing_function() {
     let src = r#"
 function pick(v) -> string {
     match v {
-        == 1 -> { return "one"; }
-        == 2 -> { return "two"; }
+        == 1 { return "one"; }
+        == 2 { return "two"; }
     }
     return "other";
 }
@@ -427,9 +452,9 @@ fn match_target_runs_once_even_with_several_branches() {
 let n = 0;
 function bump() { n += 1; return { k = 1 }; }
 match bump() {
-    { x } -> { print("first"); }
-    { k } -> { print("second"); }
-    else { print("miss"); }
+    { x } { print("first"); }
+    { k } { print("second"); }
+    other { print("miss"); }
 }
 print(n);
 "#;
@@ -438,10 +463,57 @@ print(n);
     }
 }
 
+/// 守卫在**绑定之后**求值：`{ a } if a > 1` 里的 `a` 就是模式绑定的那个。
+#[test]
+fn match_guard_can_see_the_bindings() {
+    let src = r#"
+let t = { a = 1, b = 7 };
+match t {
+    { a } if a > 5 { print("big", a); }
+    { a } { print("small", a); }
+    other { print("miss"); }
+}
+match t {
+    { b } if b > 5 { print("b-big", b); }
+    other { print("miss"); }
+}
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "small\t1\nb-big\t7");
+    }
+}
+
+/// 变量模式无条件匹配并绑定整个目标；放在最后就是兜底。
+#[test]
+fn match_var_pattern_binds_the_target() {
+    let src = r#"
+let v = "hello";
+match v {
+    == "bye" { print("bye"); }
+    x { print("captured", x); }
+}
+match 3 {
+    n if n > 10 { print("big"); }
+    n { print("any", n); }
+}
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "captured\thello\nany\t3");
+    }
+}
+
+/// 守卫在生成代码里是绑定之后的一层 `if`，所以绑定对守卫可见、分支体照旧内联。
+#[test]
+fn match_guard_lowers_to_an_inner_if() {
+    let out = lua("match 1 {\n    n if n > 0 { print(n); }\n}\n");
+    assert!(out.contains("local n = __sun_internal_match0"), "{out}");
+    assert!(out.contains("if n > 0 then"), "{out}");
+}
+
 /// 同一个模式里绑两个同名变量是笔误，编译期直接拒绝。
 #[test]
 fn match_rejects_duplicate_bindings() {
-    assert!(err("match 1 { { a, b = a } -> { print(a); } }").contains("两次"));
+    assert!(err("match 1 { { a, b = a } { print(a); } }").contains("两次"));
 }
 
 /// 空 `match` 没有意义，也没有可生成的分支。
@@ -450,7 +522,6 @@ fn match_needs_at_least_one_branch() {
     assert!(err("match 1 { }").contains("至少"));
 }
 
-/// 表字面量的简写：`{ x }` 就是 `{ x = x }`，`{ x, y = 2 }` 里的 `y` 不简写。
 #[test]
 fn table_literal_shorthand_expands_to_key_value() {
     assert_eq!(

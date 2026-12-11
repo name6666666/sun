@@ -384,7 +384,7 @@ _Top: Top = {
     "enum" <name:Ident> <members:BraceSeq<(<Ident> <("=" <@L> <NUMBER> <@R>)?>)>> => Top::Enum{name, members: members.into_iter().map(|x| {
         (x.0, x.1.map(|s| Node{node: s.1.into(), span: (s.0, s.2)}))
     }).collect()},
-    "match" <target:Expr> "{" <branches:MatchBranch*> "}" => Top::Match{target, branches, r#else}
+    "match" <target:Expr> "{" <branches:MatchBranch*> "}" => Top::Match{target, branches}
 }
 Top = Node<_Top>;
 
