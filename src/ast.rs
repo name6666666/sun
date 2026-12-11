@@ -18,6 +18,24 @@ pub struct Node<T> {
 
 pub type StringNode = Node<String>;
 
+pub type TypeNode = Node<Type>;
+pub type TypeBox = Box<TypeNode>;
+#[derive(Debug, Clone)]
+pub enum Type {
+    Const(ExprBox),
+    Number,
+    String,
+    Boolean,
+    Nil,
+    Function {
+        params: Vec<TypeNode>,
+        ret: TypeBox
+    },
+    Thread,
+    Interface(Vec<(TypeNode, TypeNode)>),
+    Array(TypeBox),
+}
+
 #[derive(Debug, Clone)]
 pub enum TwoUnitOp {
     Pow,
@@ -59,7 +77,7 @@ pub enum Expr {
     Array(Vec<ExprNode>),
     Function {
         args: Vec<ArgNode>,
-        ret: Option<ExprBox>,
+        ret: Option<TypeNode>,
         body: BlockNode,
     },
     BNot(ExprBox),
@@ -86,6 +104,10 @@ pub enum Expr {
         target: ExprBox,
         name: StringNode,
         args: Vec<ExprNode>,
+    },
+    Bind {
+        target: ExprBox,
+        name: StringNode,
     },
     IfExpr {
         cond: ExprBox,
@@ -120,11 +142,11 @@ pub enum Arg {
     Normal {
         name: StringNode,
         optional: bool,
-        r#type: Option<ExprNode>,
+        r#type: Option<TypeNode>,
         default: Option<ExprNode>,
     },
     Vararg {
-        r#type: Option<ExprNode>,
+        r#type: Option<TypeNode>,
     },
 }
 
@@ -170,11 +192,11 @@ pub enum Top {
         decorators: Vec<ExprNode>,
         name: StringNode,
         args: Vec<ArgNode>,
-        ret: Option<ExprNode>,
+        ret: Option<TypeNode>,
         body: BlockNode,
     },
     Let {
-        vars: Vec<(Option<AttrNode>, StringNode, Option<ExprNode>)>,
+        vars: Vec<(Option<AttrNode>, StringNode, Option<TypeNode>)>,
         values: Option<Vec<ExprNode>>,
     },
     Assign {
@@ -207,7 +229,7 @@ pub enum Top {
     },
     ForIn {
         label: Option<StringNode>,
-        vars: Vec<(StringNode, Option<ExprNode>)>,
+        vars: Vec<(StringNode, Option<TypeNode>)>,
         values: Vec<ExprNode>,
         body: BlockNode,
     },
@@ -278,13 +300,13 @@ pub enum Member {
         is_static: bool,
         name: StringNode,
         args: Vec<ArgNode>,
-        ret: Option<ExprNode>,
+        ret: Option<TypeNode>,
         body: BlockNode,
     },
     Attr {
         is_static: bool,
         var: StringNode,
-        r#type: Option<ExprNode>,
+        r#type: Option<TypeNode>,
         value: Option<ExprNode>,
     },
 }

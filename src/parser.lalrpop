@@ -177,12 +177,17 @@ _String: Expr = {
 _Pair: (Node<Expr>, Node<Expr>) = {
     <i:Ident> "=" <e:Expr> => (Node{node: Expr::String(i.node.into()), span: i.span}, e),
     "[" <l:Expr> "]" "=" <r:Expr> => (l, r),
-    <l:@L> "function" <i:Ident> <args:ParenSeq<Arg>> <ret:("->" <Expr>)?> <body:Block> <r:@R> => (
+    <l:@L> "function" <i:Ident> <args:ParenSeq<Arg>> <ret:("->" <Type>)?> <body:Block> <r:@R> => (
         Node{node: Expr::String(i.node.into()), span: i.span},
         Node{node: Expr::Function{args, ret: ret.map(Into::into), body}, span: (l, r)}
     ),
     <i:Ident> => (Node{node: Expr::String(i.node.clone()), span: i.span}, Node{node: Expr::Var(i.node), span: i.span})
 }
+
+_Type: Type = {
+    /* 暂时不实现 */
+}
+Type = Node<_Type>;
 
 _Atom: Expr = {
     _String => <>,
@@ -190,7 +195,7 @@ _Atom: Expr = {
     "true" => Expr::Boolean(true),
     "false" => Expr::Boolean(false),
     "nil" => Expr::Nil,
-    "function" <args:ParenSeq<Arg>> <ret:("->" <Expr>)?> <body:Block> => Expr::Function{args, ret: ret.map(Into::into), body},
+    "function" <args:ParenSeq<Arg>> <ret:("->" <Type>)?> <body:Block> => Expr::Function{args, ret: ret.map(Into::into), body},
     SquareSeq<Expr> => Expr::Array(<>),
     BraceSeq<_Pair> => Expr::Table(<>),
     <target:Atom> "[" <index:Expr> "]" => Expr::Index{target: target.into(), index: index.into()},
@@ -201,8 +206,12 @@ _Atom: Expr = {
     "(" <Expr> ")" => <>.node,
     Ident => Expr::Var(<>.node.into()),
     "..." => Expr::Vararg,
-    <target:Atom> <args:ParenSeq<Expr>> => Expr::Call{target: target.into(), args},
-    <target:Atom> ":" <name:Ident> <args:ParenSeq<Expr>> => Expr::MethodCall{target: target.into(), name, args},
+    <target:Atom> <args:ParenSeq<Expr>> => if let Expr::Bind{target, name} = target {
+        Expr::MethodCall{target: target.into(), name, args}
+    } else {
+        Expr::Call{target: target.into(), args}
+    },
+    <target:Atom> ":" <name:Ident> !"=" => Expr::Bind{target: target.into(), name},
     <t:Tmpl> => Expr::Tmpl{former: vec![], last: t},
     "raw" <t:RTmpl> => Expr::Tmpl{former: vec![], last: t},
     <begin:TmplBegin> <first:Expr> <rest:(<TmplMiddle> <Expr>)*> <last:TmplEnd> => Expr::Tmpl{
@@ -283,13 +292,13 @@ Expr: Node<Expr> = {
 }
 
 _Arg: Arg = {
-    <name:Ident> <optional:"?"?> <r#type:(":" <Expr>)?> <default:("=" <Expr>)?> => Arg::Normal{
+    <name:Ident> <optional:"?"?> <r#type:(":" <Type>)?> <default:("=" <Expr>)?> => Arg::Normal{
         name,
         optional: if let None = optional {false} else {true},
         r#type,
         default
     },
-    "..." <r#type:(":" <Expr>)?> => Arg::Vararg{r#type}
+    "..." <r#type:(":" <Type>)?> => Arg::Vararg{r#type}
 }
 Arg = Node<_Arg>;
 
@@ -330,11 +339,11 @@ _AssignOp: AssignOp = {
 AssignOp = Node<_AssignOp>;
 
 _Top: Top = {
-    <decorators:("@"<Expr>)*> "function" <name:Ident> <args:ParenSeq<Arg>> <ret:("->" <Expr>)?> <body:Block> => Top::Function{
+    <decorators:("@"<Expr>)*> "function" <name:Ident> <args:ParenSeq<Arg>> <ret:("->" <Type>)?> <body:Block> => Top::Function{
         decorators, name, args, ret, body
     },
-    "let" <vars:Seq<(Attr? Ident (":" <Expr>)?)>> <values:("=" <Seq<Expr>>)?> ";" => Top::Let{vars, values},
-    <first:(Attr Ident (":" <Expr>)?)> <vars:("," <Seq<(Attr? Ident (":" <Expr>)?)>>)?> <values:("=" <Seq<Expr>>)?> ";" => Top::Let{
+    "let" <vars:Seq<(Attr? Ident (":" <Type>)?)>> <values:("=" <Seq<Expr>>)?> ";" => Top::Let{vars, values},
+    <first:(Attr Ident (":" <Type>)?)> <vars:("," <Seq<(Attr? Ident (":" <Expr>)?)>>)?> <values:("=" <Seq<Expr>>)?> ";" => Top::Let{
         vars: {
             let (a, b, c) = first;
             let mut vec = vec![(Some(a), b, c)];
@@ -359,7 +368,7 @@ _Top: Top = {
         r#else
     },
     <label:("label" <Ident> ":")?> "while" <cond:Expr> <body:Block> => Top::While{label, cond, body},
-    <label:("label" <Ident> ":")?> "for" <vars:Seq<(Ident (":" <OpExpr3>)?)>> "in" <values:Seq<Expr>> <body:Block> => Top::ForIn{label, vars, values, body},
+    <label:("label" <Ident> ":")?> "for" <vars:Seq<(Ident (":" <Type>)?)>> "in" <values:Seq<Expr>> <body:Block> => Top::ForIn{label, vars, values, body},
     <label:("label" <Ident> ":")?> "for" <var:Ident> "=" <start:Expr> "->" <end:Expr> <step:("by" <Expr>)?> <body:Block> => Top::For{
         label, var, start, end, step, body
     },
@@ -408,10 +417,10 @@ _TablePatterInner: (ExprNode, StringNode) = {
 }
 
 _Member: Member = {
-    <decorators:("@"<Expr>)*> <is_static:"static"?> <name:Ident> <args:ParenSeq<Arg>> <ret:("->" <Expr>)?> <body:Block> => Member::Method{
+    <decorators:("@"<Expr>)*> <is_static:"static"?> <name:Ident> <args:ParenSeq<Arg>> <ret:("->" <Type>)?> <body:Block> => Member::Method{
         decorators, is_static: if let None = is_static {false} else {true}, name, args, ret, body
     },
-    <is_static:"static"?> <var:Ident> <r#type:(":" <Expr>)?> <value:("=" <Expr>)?> ";" => Member::Attr{
+    <is_static:"static"?> <var:Ident> <r#type:(":" <Type>)?> <value:("=" <Expr>)?> ";" => Member::Attr{
         is_static: if let None = is_static {false} else {true}, var, r#type, value
     } 
 }
