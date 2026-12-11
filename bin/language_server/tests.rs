@@ -855,6 +855,18 @@ fn multi_meaning_keywords_document_every_usage() {
         assert!(m.contains(needle), "`match` 漏了「{needle}」：\n{m}");
     }
 
+    // else：`if` 的兜底 + 嫁给 match + 摊平成 elseif + if 表达式
+    let els = body("else");
+    for needle in ["elseif", "嫁接", "match by", "另一个值", "任意匹配"] {
+        assert!(els.contains(needle), "`else` 漏了「{needle}」：\n{els}");
+    }
+
+    // iife：表达式的块，且是函数边界
+    let iife = body("iife");
+    for needle in ["函数边界", "return", "break", "..." , "do {"] {
+        assert!(iife.contains(needle), "`iife` 漏了「{needle}」：\n{iife}");
+    }
+
     // enum：是「继承 _SunEnum 的类 + 实例」，不是一张数字表
     let e = body("enum");
     for needle in [
@@ -1092,3 +1104,38 @@ fn hover_heads_are_narrow() {
     assert!(!value.contains("alias"), "别把整条 import 当签名：{value}");
 }
 
+
+/// `else` 嫁接出来的块、`iife` 的块都要照常索引：里面的声明能跳、能着色。
+#[test]
+fn else_and_iife_blocks_are_indexed() {
+    let text = "if a {\n    let p = 1;\n} else if b {\n    let q = 2;\n    print(q);\n} else {\n    let r = 3;\n    print(r);\n}\nlet v = iife {\n    let inner = 4;\n    print(inner);\n    return inner;\n};\nmatch v {\n    == 1 { }\n} else match v {\n    w { print(w); }\n} else {\n    let tail = 5;\n    print(tail);\n}\n";
+    let analysis = analyzed(text);
+
+    // `else if` 块里的声明、`else` 块里的声明、`iife` 块里的声明都能跳到定义
+    for (needle, decl_line) in [
+        ("print(q)", 3u32),
+        ("print(r)", 6),
+        ("print(inner)", 10),
+        ("print(tail)", 19),
+        ("print(w)", 17),
+    ] {
+        let at = offset_of(text, needle, 0) + 6;
+        let Some(GotoDefinitionResponse::Scalar(loc)) =
+            features::definition(&analysis, text, at, &uri(), None)
+        else {
+            panic!("{needle} 该能跳到定义");
+        };
+        assert_eq!(loc.range.start.line, decl_line, "{needle}");
+    }
+
+    // 着色：`iife` 块里的 `inner` 是普通变量（声明处 + 使用处）
+    let tokens = decoded(&features::semantic_tokens(&analysis, text));
+    let at = |line: u32, ch: u32| {
+        tokens
+            .iter()
+            .find(|(l, c, _, _)| *l == line && *c == ch)
+            .map(|(_, _, _, ty)| *ty)
+    };
+    assert_eq!(at(10, 8), Some(6), "inner 声明：{tokens:?}");
+    assert_eq!(at(11, 10), Some(6), "inner 使用：{tokens:?}");
+}

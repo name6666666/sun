@@ -385,13 +385,16 @@ fn walk_top(top: &ast::TopNode, scope: (usize, usize), index: &mut Index) {
             }
             walk_block(body, body.span, index);
         }
-        Top::If { chain, r#else } => {
-            for (cond, body) in chain {
-                walk_expr(cond, index);
-                walk_block(body, body.span, index);
-            }
-            if let Some(body) = r#else {
-                walk_block(body, body.span, index);
+        // `if` / `else if` / `else <任意嫁接>`：`else` 后面挂的东西也要照常索引
+        Top::If {
+            cond,
+            body,
+            r#else,
+        } => {
+            walk_expr(cond, index);
+            walk_block(body, body.span, index);
+            if let Some(next) = r#else {
+                walk_top(next, top.span, index);
             }
         }
         Top::Try {
@@ -486,7 +489,11 @@ fn walk_top(top: &ast::TopNode, scope: (usize, usize), index: &mut Index) {
         Top::Break(_) | Top::Continue(_) => {}
         // `match` 分支：模式里的表达式（`== 右侧`、计算键）在外层求值，
         // 绑定的名字属于**那个分支**的块——作用域就是分支体的 span。
-        Top::Match { target, branches } => {
+        Top::Match {
+            target,
+            branches,
+            r#else,
+        } => {
             walk_expr(target, index);
             for (pattern, guard, body) in branches {
                 // 守卫在外层语法位置，但语义上要能看见模式绑定的名字，
@@ -506,8 +513,11 @@ fn walk_top(top: &ast::TopNode, scope: (usize, usize), index: &mut Index) {
                 }
                 walk_block(body, branch_span, index);
             }
+            if let Some(next) = r#else {
+                walk_top(next, top.span, index);
+            }
         }
-        // `match by`：分支值是普通表达式、没有模式绑定；`else` 也是一段块。
+        // `match by`：分支值是普通表达式、没有模式绑定；`else` 同样是嫁接来的语句。
         Top::MatchBy {
             target,
             by,
@@ -523,8 +533,8 @@ fn walk_top(top: &ast::TopNode, scope: (usize, usize), index: &mut Index) {
                 }
                 walk_block(body, body.span, index);
             }
-            if let Some(body) = r#else {
-                walk_block(body, body.span, index);
+            if let Some(next) = r#else {
+                walk_top(next, top.span, index);
             }
         }
     }
@@ -619,6 +629,8 @@ fn walk_expr(e: &ast::ExprNode, index: &mut Index) {
         }
         // `obj:meth` 里的 `obj` 可能藏着匿名函数，方法名只是字符串
         ast::Expr::Bind { target, .. } => walk_expr(target, index),
+        // `iife { … }`：块里是普通语句，等价于一层函数体，照常遍历
+        ast::Expr::Iife(body) => walk_block(body, body.span, index),
         ast::Expr::IfExpr {
             cond,
             then,

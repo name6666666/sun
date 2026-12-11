@@ -9,7 +9,7 @@ match {
     "function", "return", "let", "break", "continue", "in", "do", "raw",
     "true", "false", "nil", "oneofnonnegativeintborderorstrlenof", "for", "while", "if", "else",
     "until", "const", "defer", "try", "catch", "by", "class", "throw", "isof",
-    "import", "extends", "as", "static", "enum", "label", "match",
+    "import", "extends", "as", "static", "enum", "label", "match", "iife",
     "+=", "-=", "*=", "/=", "//=", "..=", "%=", "&=", "|=", "^=", ">>=", "<<=", "//",
     "&&=", "||=", "**=", "@",
     "...", "..", ":", ",", ";", "==", "=", ".", "!=", "->",
@@ -224,6 +224,7 @@ _Atom: Expr = {
             vec
         }, last
     },
+    "iife" <Block> => Expr::Iife(<>),
 }
 Atom = Node<_Atom>;
 
@@ -335,7 +336,25 @@ _AssignOp: AssignOp = {
 }
 AssignOp = Node<_AssignOp>;
 
+_Elseable: Top = {
+    "match" <target:Expr> "{" <branches:(<Pattern> <("if" <OpExpr5>)?> <Block>)*> "}" <r#else:("else" <ElseTail>)?>
+    => Top::Match{target, branches, r#else: r#else.map(Into::into)},
+    "match" <target:Expr> "by" <by:Expr> "{" <branches:(<OpExpr5> <("if" <OpExpr5>)?> <Block>)*> "}" <r#else:("else" <ElseTail>)?>
+    => Top::MatchBy{
+        target, by, branches, r#else: r#else.map(Into::into)
+    },
+    "if" <cond:Expr> <body:Block> <r#else:("else" <ElseTail>)?> => Top::If{cond, body, r#else: r#else.map(Into::into)},
+}
+Elseable = Node<_Elseable>;
+
+_ElseTail: Top = {
+    _Elseable,
+    <body:Block> => Top::Block{label: None, body},
+}
+ElseTail = Node<_ElseTail>;
+
 _Top: Top = {
+    _Elseable,
     <decorators:("@"<Expr>)*> "function" <name:Ident> <args:ParenSeq<Arg>> <ret:("->" <Type>)?> <body:Block> => Top::Function{
         decorators, name, args, ret, body
     },
@@ -356,7 +375,6 @@ _Top: Top = {
         None => Top::Block{label, body},
         Some(expr) => Top::RepeatUntil{label, body, cond: expr}
     },
-    "if" <cond:Expr> <body:Block> <r#else:("else" <Top>)?> => Top::If{cond, body, r#else.map(Into::into)},
     <label:("label" <Ident> ":")?> "while" <cond:Expr> <body:Block> => Top::While{label, cond, body},
     <label:("label" <Ident> ":")?> "for" <vars:Seq<(Ident (":" <Type>)?)>> "in" <values:Seq<Expr>> <body:Block> => Top::ForIn{label, vars, values, body},
     <label:("label" <Ident> ":")?> "for" <var:Ident> "=" <start:Expr> "->" <end:Expr> <step:("by" <Expr>)?> <body:Block> => Top::For{
@@ -383,12 +401,6 @@ _Top: Top = {
     "enum" <name:Ident> <members:BraceSeq<(<Ident> <("=" <@L> <NUMBER> <@R>)?>)>> => Top::Enum{name, members: members.into_iter().map(|x| {
         (x.0, x.1.map(|s| Node{node: s.1.into(), span: (s.0, s.2)}))
     }).collect()},
-    "match" <target:Expr> "{" <branches:(<Pattern> <("if" <OpExpr5>)?> <Block>)*> "}" <r#else:("else" <Top>)?>
-    => Top::Match{target, branches, r#else.map(Into::into)},
-    "match" <target:Expr> "by" <by:Expr> "{" <branches:(<OpExpr5> <("if" <OpExpr5>)?> <Block>)*> "}" <r#else:("else" <Top>)?>
-    => Top::MatchBy{
-        target, by, branches, r#else.map(Into::into)
-    },
 }
 Top = Node<_Top>;
 

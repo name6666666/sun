@@ -442,19 +442,8 @@ impl Lowerer {
                 return Ok(with_done_label(vec![stmt], &frame, span));
             }
 
-            ast::Top::If { chain, r#else } => {
-                let mut arms = Vec::with_capacity(chain.len());
-                for (cond, body) in chain {
-                    arms.push(ir::Arm {
-                        cond: self.expr(cond)?,
-                        body: self.block(body)?,
-                        span: sp(cond.span),
-                    });
-                }
-                let else_block = match r#else {
-                    Some(b) => Some(self.block(b)?),
-                    None => None,
-                };
+            ast::Top::If { .. } => {
+                let (arms, else_block) = self.else_chain(top, None)?;
                 ir::Stmt::new(ir::StmtKind::If { arms, else_block }, span)
             }
 
@@ -541,8 +530,12 @@ impl Lowerer {
                 return self.try_stmt(span, try_body, catch, by.as_ref(), catch_body);
             }
 
-            ast::Top::Match { target, branches } => {
-                return self.match_stmt(span, target, branches);
+            ast::Top::Match {
+                target,
+                branches,
+                r#else,
+            } => {
+                return self.match_stmt(span, target, branches, r#else.as_deref());
             }
 
             ast::Top::MatchBy {
@@ -551,11 +544,89 @@ impl Lowerer {
                 branches,
                 r#else,
             } => {
-                return self.match_by_stmt(span, target, by, branches, r#else.as_ref());
+                return self.match_by_stmt(span, target, by, branches, r#else.as_deref());
             }
         };
 
         Ok(vec![stmt])
+    }
+
+    /// `if` / `else if` / `else <任意 `else` 后面能挂的东西>` 摊平成**一条** Lua `if`。
+    ///
+    /// 逐层往上收链头：`else if` 变成 `elseif`，而不是生成 `else` 里再套一层 `if`
+    /// （`else { if … }` 那种形状读起来差、缩进也白多一层）。链尾不是 `if` 时
+    /// （`else match …`、`else { … }`）就是这条 `if` 的 `else` 块。
+    ///
+    /// `guard` 是 `match … else …` 用的前置条件（「还没匹配」）。有守卫时**每一臂**
+    /// ——包括最后的兜底——都得挂上它，这样整条链仍然只有一层 `if`；不挂的话兜底
+    /// 就得写成 `else`，而 `else` 是无条件执行的，会跑进「已经匹配过」的情况。
+    fn else_chain(
+        &mut self,
+        node: &ast::TopNode,
+        guard: Option<ir::Expr>,
+    ) -> Result<(Vec<ir::Arm>, Option<ir::Block>), Error> {
+        let mut arms: Vec<ir::Arm> = Vec::new();
+        let mut cur = node;
+        loop {
+            let ast::Top::If {
+                cond,
+                body,
+                r#else,
+            } = &cur.node
+            else {
+                let tail = self.else_tail(cur)?;
+                return Ok(match guard {
+                    Some(g) => {
+                        let span = sp(cur.span);
+                        arms.push(ir::Arm {
+                            cond: g,
+                            body: tail,
+                            span,
+                        });
+                        (arms, None)
+                    }
+                    None => (arms, Some(tail)),
+                });
+            };
+
+            let cond_span = sp(cond.span);
+            let mut cond_expr = self.expr(cond)?;
+            if let Some(g) = &guard {
+                cond_expr = ir::Expr::bin(ir::BinOp::And, g.clone(), cond_expr, cond_span);
+            }
+            arms.push(ir::Arm {
+                cond: cond_expr,
+                body: self.block(body)?,
+                span: cond_span,
+            });
+
+            match r#else {
+                Some(next) => cur = next,
+                None => return Ok((arms, None)),
+            }
+        }
+    }
+
+    /// 链尾（`else` 后面那个不是 `if` 的东西）当成一块语句。
+    ///
+    /// 裸块 `else { … }` 直接用自己的块，不额外包一层 `do`；`else match …` 这种
+    /// 只能把它的语句（`match` 自己会带 `do`）放进 `else` 里。
+    fn else_tail(&mut self, node: &ast::TopNode) -> Result<ir::Block, Error> {
+        if let ast::Top::Block { label: None, body } = &node.node {
+            return self.block(body);
+        }
+        let stmts = self.top(node)?;
+        Ok(ir::Block::new(stmts, sp(node.span)))
+    }
+
+    /// 一条分支都没有的 `match`：没有 `else` 就整条语句消失（目标、函数都不求值）；
+    /// 有 `else` 就必然「一条都没中」，`else` 无条件执行——直接展开，连
+    /// 「已匹配」标志都不用发。
+    fn empty_match(&mut self, r#else: Option<&ast::TopNode>) -> Result<Vec<ir::Stmt>, Error> {
+        match r#else {
+            None => Ok(Vec::new()),
+            Some(node) => Ok(self.else_tail(node)?.stmts),
+        }
     }
 
     /// 装饰器：`@a @b function f() {}` → 定义之后再逆序重绑定。
@@ -1347,6 +1418,7 @@ impl Lowerer {
         span: ir::Span,
         target: &ast::ExprNode,
         branches: &[(ast::PatternNode, Option<ast::ExprNode>, ast::BlockNode)],
+        r#else: Option<&ast::TopNode>,
     ) -> Result<Vec<ir::Stmt>, Error> {
         let id = self.match_counter;
         self.match_counter += 1;
@@ -1356,7 +1428,22 @@ impl Lowerer {
         // 空的 `match x { }` 一条分支都不生成，于是整条语句**什么也不留下**
         // （目标也不求值）：多用于条件编译掉的分支表，`match` 本身不该因此报错。
         if branches.is_empty() {
-            return Ok(Vec::new());
+            return self.empty_match(r#else);
+        }
+
+        // 「任意匹配」和 `else` 是冲突的：变量模式（不带守卫）无条件成立，
+        // 它后面的一切——包括 `else`——都成了死代码。与其生成一段永远不跑的东西，
+        // 不如直接说清楚（加个守卫它就重新有意义了）。
+        if let Some(else_node) = r#else {
+            for (pattern, guard, _) in branches {
+                if guard.is_none() && matches!(pattern.node, ast::Pattern::Var(_)) {
+                    return Err(Error::new(
+                        "`else` 永远不会执行：上面有一处变量模式（`名字`）已经无条件匹配所有值。\
+                         删掉 `else`，或者给那条分支加个守卫",
+                        sp(else_node.span),
+                    ));
+                }
+            }
         }
 
         // 目标在前，模式里的表达式（`==` 右侧、计算键）按源码顺序跟在后面。
@@ -1462,6 +1549,21 @@ impl Lowerer {
             ));
         }
 
+        // `else`：一条都没命中才跑。「还没匹配」是它的守卫，而它自己也可能是一条
+        // `if … else if … else` 链——照样摊平成一条 `if`，不往 `else` 里塞 `if`。
+        if let Some(else_node) = r#else {
+            let else_span = sp(else_node.span);
+            let not_matched = ir::Expr::un(ir::UnOp::Not, matched_name(), else_span);
+            let (arms, tail) = self.else_chain(else_node, Some(not_matched))?;
+            stmts.push(ir::Stmt::new(
+                ir::StmtKind::If {
+                    arms,
+                    else_block: tail,
+                },
+                else_span,
+            ));
+        }
+
         Ok(vec![ir::Stmt::new(
             ir::StmtKind::Do(ir::Block::new(stmts, span)),
             span,
@@ -1502,7 +1604,7 @@ impl Lowerer {
         target: &ast::ExprNode,
         by: &ast::ExprNode,
         branches: &[(ast::ExprNode, Option<ast::ExprNode>, ast::BlockNode)],
-        r#else: Option<&ast::BlockNode>,
+        r#else: Option<&ast::TopNode>,
     ) -> Result<Vec<ir::Stmt>, Error> {
         let id = self.match_counter;
         self.match_counter += 1;
@@ -1510,10 +1612,9 @@ impl Lowerer {
         let matcher = self.internal(&format!("by{}", id), span);
         let matched = self.internal(&format!("matched{}", id), span);
 
-        // 没有分支也没有 `else`：和空的 `match x { }` 一样什么都不留下，
-        // 目标和函数都不求值。
-        if branches.is_empty() && r#else.is_none() {
-            return Ok(Vec::new());
+        // 没有分支：和空的 `match x { }` 一样处理——有 `else` 就直接展开它。
+        if branches.is_empty() {
+            return self.empty_match(r#else);
         }
 
         let subject_value = self.expr(target)?;
@@ -1577,10 +1678,18 @@ impl Lowerer {
             ));
         }
 
-        if let Some(else_block) = r#else {
-            let cond = ir::Expr::un(ir::UnOp::Not, matched_ref(), sp(else_block.span));
-            let body = self.block(else_block)?;
-            stmts.push(if_block(cond, body, sp(else_block.span)));
+        // `else`：同样是「没匹配」的守卫；里面的 `if … else if …` 也照旧摊平。
+        if let Some(else_node) = r#else {
+            let else_span = sp(else_node.span);
+            let not_matched = ir::Expr::un(ir::UnOp::Not, matched_ref(), else_span);
+            let (arms, tail) = self.else_chain(else_node, Some(not_matched))?;
+            stmts.push(ir::Stmt::new(
+                ir::StmtKind::If {
+                    arms,
+                    else_block: tail,
+                },
+                else_span,
+            ));
         }
 
         Ok(vec![ir::Stmt::new(
@@ -1960,11 +2069,28 @@ impl Lowerer {
         body: &ast::BlockNode,
         implicit: Option<ir::Name>,
     ) -> Result<ir::FuncBody, Error> {
+        self.func_body_impl(args, body, implicit, false)
+    }
+
+    /// 无形参、但可能变参的闭包体（`iife` 用：块里用到 `...` 就得把 `...` 接进来）。
+    fn func_body_extra(&mut self, body: &ast::BlockNode, vararg: bool) -> Result<ir::FuncBody, Error> {
+        self.func_body_impl(&[], body, None, vararg)
+    }
+
+    fn func_body_impl(
+        &mut self,
+        args: &[ast::ArgNode],
+        body: &ast::BlockNode,
+        implicit: Option<ir::Name>,
+        extra_vararg: bool,
+    ) -> Result<ir::FuncBody, Error> {
         let mut params = Vec::with_capacity(args.len() + 1);
         if let Some(name) = &implicit {
             params.push(ir::Param::new(name.clone()));
         }
-        let mut vararg = false;
+        // 有形参表时 `...` 由 `Arg::Vararg` 决定；`iife` 这类没有形参表的闭包
+        // 用 `extra_vararg` 直接开口（块里用到 `...` 就必须开）。
+        let mut vararg = extra_vararg;
         // 有默认值的形参：降级后要在函数体开头补 `if name == nil then name = 默认值 end`
         let mut defaults: Vec<(ir::Name, &ast::ExprNode, ir::Span)> = Vec::new();
 
@@ -2341,6 +2467,29 @@ impl Lowerer {
                 then,
                 otherwise,
             } => self.ternary(cond, then, otherwise, span)?,
+
+            // `iife { … }`：立即调用的匿名函数，块的值就是它的返回值。
+            //
+            // 它不是「透明的块」：`return` 返回的是这个闭包（`let x = iife { return 1; }`
+            // 才是它存在的理由），`break` / `continue` 也落不到外层循环——和
+            // `function() { … }` 一样是函数边界，所以直接复用函数体那套边界处理。
+            // 块里用到 `...` 时闭包变参、调用处把 `...` 透传，和三元表达式一致。
+            ast::Expr::Iife(body) => {
+                let vararg = block_uses_vararg(body);
+                if vararg && !self.vararg_ok {
+                    return Err(Error::new(
+                        "`iife` 的块里用了 `...`，但外层函数不是可变参数",
+                        span,
+                    ));
+                }
+                let func = ir::Expr::function(self.func_body_extra(body, vararg)?, span);
+                let args = if vararg {
+                    ir::Args::list(vec![ir::Expr::vararg(span)])
+                } else {
+                    ir::Args::empty()
+                };
+                ir::Expr::call(func, args, span)
+            }
 
             // 模板字符串：文本段 + 插值段拼成一串 `..`
             ast::Expr::Tmpl { former, last } => self.template(former, last, span)?,
@@ -2746,11 +2895,15 @@ fn top_uses_vararg(top: &ast::TopNode) -> bool {
         ast::Top::Import { .. } => false,
         ast::Top::Break(_) | ast::Top::Continue(_) => false,
         ast::Top::Block { body, .. } => block_uses_vararg(body),
-        ast::Top::If { chain, r#else } => {
-            chain
-                .iter()
-                .any(|(cond, body)| uses_vararg(cond) || block_uses_vararg(body))
-                || r#else.as_ref().map_or(false, block_uses_vararg)
+        // `if` 的每一臂、以及 `else` 后面嫁接的东西（`else if` / `else match`）都就地求值
+        ast::Top::If {
+            cond,
+            body,
+            r#else,
+        } => {
+            uses_vararg(cond)
+                || block_uses_vararg(body)
+                || r#else.as_ref().map_or(false, |e| top_uses_vararg(e))
         }
         ast::Top::While { cond, body, .. } => uses_vararg(cond) || block_uses_vararg(body),
         ast::Top::RepeatUntil { body, cond, .. } => block_uses_vararg(body) || uses_vararg(cond),
@@ -2808,13 +2961,18 @@ fn top_uses_vararg(top: &ast::TopNode) -> bool {
         // 分支体是内联的（不包闭包），所以也要按外层算。
         // 守卫和分支体都是**内联**的（不包闭包），`...` 要按外层算；
         // 模式里的表达式（`==` 右侧、计算键）同样就地求值。
-        ast::Top::Match { target, branches } => {
+        ast::Top::Match {
+            target,
+            branches,
+            r#else,
+        } => {
             uses_vararg(target)
                 || branches.iter().any(|(pattern, guard, body)| {
                     pattern_uses_vararg(pattern)
                         || guard.as_ref().map_or(false, uses_vararg)
                         || block_uses_vararg(body)
                 })
+                || r#else.as_ref().map_or(false, |e| top_uses_vararg(e))
         }
         // `match by` 的目标、比较函数、分支值、守卫、分支体、`else` 全在原位求值。
         ast::Top::MatchBy {
@@ -2830,7 +2988,7 @@ fn top_uses_vararg(top: &ast::TopNode) -> bool {
                         || guard.as_ref().map_or(false, uses_vararg)
                         || block_uses_vararg(body)
                 })
-                || r#else.as_ref().map_or(false, block_uses_vararg)
+                || r#else.as_ref().map_or(false, |e| top_uses_vararg(e))
         }
     }
 }
@@ -3006,6 +3164,9 @@ fn expr_uses_vararg(expr: &ast::Expr) -> bool {
         }
         // `obj:meth` 只求值目标；生成的内层闭包自己带 `...`，不算外层的。
         ast::Expr::Bind { target, .. } => uses_vararg(target),
+        // `iife` 是**函数边界**：块里的 `...` 归它自己（降级时会让闭包变参），
+        // 不需要外层把它透传下来
+        ast::Expr::Iife(_) => false,
         ast::Expr::Array(items) => items.iter().any(uses_vararg),
         ast::Expr::Table(pairs) => pairs
             .iter()

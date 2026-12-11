@@ -223,21 +223,36 @@ pub const KEYWORDS: &[Keyword] = &[
     Keyword {
         name: "if",
         title: "条件分支",
-        syntax: "if 条件 { 块 } [ else if 条件 { 块 } ] [ else { 块 } ]\n值 if 条件 else 另一个值",
+        syntax: "if 条件 { 块 } [ else if 条件 { 块 } ] … [ else { 块 } ]   /   值 if 条件 else 另一个值",
         body: "语句形式是条件分支：`else if` 可以接任意多段，最后可选的 `else` 兜底。\n\
+               **整条链只生成一个 Lua `if`**：每段 `else if` 是它的 `elseif`，不会写成\n\
+               `else` 里再套一层 `if`。`else` 后面也不一定非得是块——`if` / `match` /\n\
+               `match by` 都能直接挂上去（见 `else`），整条链照样摊平。\n\
                另有一个**表达式**形式：`a if 条件 else b`，取值时二选一（`else` 必须写）。\n\
                表达式形式降级成一个立即调用的闭包，只求值被选中的那个分支，语义没问题，\n\
-               但热路径上多一层函数调用——性能敏感的循环里还是用语句 + 变量。\n\
+               但热路径上多一层函数调用——性能敏感的循环里还是用语句 + 变量\n\
+               （或者 `iife`，它至少是显式的）。\n\
                条件按 Lua 的真假判断：只有 `false` / `nil` 为假。",
         example: "if hp <= 0 {\n    die();\n} else if hp < 30 {\n    flash();\n} else {\n    idle();\n}\n\nlet state = \"hit\" if hp > 0 else \"dead\";",
     },
     Keyword {
         name: "else",
-        title: "否则",
-        syntax: "else { 块 }   或   a if 条件 else b",
-        body: "`if` 的兜底分支，或者 `else if` 的接续。也出现在 if 表达式\n\
-               `值 if 条件 else 另一个值` 里——那里 `else` 是必须的，没有「省略即 nil」。",
-        example: "if ready {\n    start();\n} else {\n    wait();\n}",
+        title: "否则（可以嫁给 if / match）",
+        syntax: "else { 块 }   /   else if 条件 { 块 }   /   else match 值 { … }   /   a if 条件 else b",
+        body: "`else` 是「前面都不成立」时的兜底。它能挂在三种语句后面：`if`、`match`、\n\
+               `match by`；而它自己后面除了裸块 `{ … }`，**还能直接接 `if` / `match` /\n\
+               `match by`**——这就是「嫁接」：怎么接都行，`else match …` 的 `else` 里还能\n\
+               再来一条 `if … else if …`。\n\
+               \n\
+               生成的 Lua 会**摊平**：`else if` 变成同一条 `if` 的 `elseif`，不会出现\n\
+               `else` 里再套一层 `if`。`match` / `match by` 的 `else` 同理，守卫是内部\n\
+               那个「还没匹配」的标志，所以整条链仍然只有一层 `if`。\n\
+               \n\
+               注意 `match` 的**任意匹配**（变量模式 `名字`，不带守卫）和 `else` 是冲突的：\n\
+               它无条件成立，`else` 就成了死代码，编译器当场报错。\n\
+               `else` 也出现在 if 表达式 `值 if 条件 else 另一个值` 里——那里 `else`\n\
+               是必须的，没有「省略即 nil」。",
+        example: "if ready {\n    start();\n} else if waiting {\n    idle();\n} else {\n    abort();\n}\n\nmatch state {\n    == \"quit\" {\n        stop();\n    }\n} else if retry {\n    start();\n} else {\n    wait();\n}",
     },
     Keyword {
         name: "until",
@@ -464,11 +479,12 @@ pub const KEYWORDS: &[Keyword] = &[
     Keyword {
         name: "match",
         title: "按模式分支",
-        syntax: "match 目标 { 模式 [ if 守卫 ] { … }  … }   /   match 目标 by 函数 { 表达式 [ if 守卫 ] { … }  … } [ else { … } ]",
+        syntax: "match 目标 { 模式 [ if 守卫 ] { … }  … } [ else … ]   /   match 目标 by 函数 { 表达式 [ if 守卫 ] { … }  … } [ else … ]",
         body: "把 `目标` 求值**一次**，然后从上往下试每一条分支，第一条成立的就执行它的块；\n\
-               全都不成立就什么也不做（**没有 `else`**，兜底写变量模式 `x { … }`）。\n\
+               全都不成立时：有 `else` 就跑 `else`，没有就什么也不做（兜底也可以写\n\
+               变量模式 `x { … }`，但那样就别再写 `else` 了，见下）。\n\
                一条分支都不写（`match 值 { }`）时整条语句**什么也不生成**，连目标都\n\
-               不求值——分支表被条件编译掉时不用留空壳。\n\
+               不求值——分支表被条件编译掉时不用留空壳；带 `else` 的话 `else` 无条件执行。\n\
                目标先存进内部局部变量，分支里再引用它——所以 `match f() { … }` 里 `f`\n\
                只跑一趟，带副作用的表达式不会被各分支重复求值。\n\
                \n\
@@ -498,11 +514,36 @@ pub const KEYWORDS: &[Keyword] = &[
                外层同名变量）；同一个模式里绑两次同名是编译期错误。\n\
                分支体**不是闭包**：`return` / `break` / `continue` 作用在外层，和 `if` 一样。\n\
                \n\
+               **`else`**：一条都没命中时跑，降级成「`if not 已匹配 then else 体 end`」。\n\
+               它后面还能接 `if` / `match` / `match by`（见 `else`），而且会摊平成\n\
+               `elseif`，不会往里套一层。\n\
+               注意 `else` 和**变量模式**（任意匹配）是冲突的：变量模式不带守卫就无条件\n\
+               成立，`else` 永远走不到，编译器直接报错——要么删 `else`，要么给那条分支\n\
+               补个守卫。\n\
+               \n\
                另有一种 **`match 值 by 函数 { 表达式 [ if 守卫 ] { … } } else { … }`**：\n\
                判定不靠内置模式，而是逐条调用 `函数(值, 表达式)`，返回真就算命中；\n\
                分支不绑定名字，兜底用 `else`。详见 `by`。",
         example: "class Error { message = \"\"; }\n\nlet shape = { kind = \"circle\", r = 2 };\nlet nums = [10, 20, 30];\nlet msg = \"quit\";\n\nmatch shape {\n    { kind, r } if r > 1 {\n        print(\"大圆\", kind, r);\n    }\n    { kind } {\n        print(\"有 kind\", kind);\n    }\n    other {\n        print(\"不是带 kind 的表\");\n    }\n}\n\nmatch nums {\n    [first, second] {\n        print(first, second);\n    }\n    other {\n        print(\"不是数组\");\n    }\n}\n\nmatch msg {\n    == \"quit\" {\n        print(\"退出\");\n    }\n    isof Error {\n        print(\"出错\");\n    }\n    text {\n        print(\"其它\", text);\n    }\n}",
     },
+    Keyword {
+        name: "iife",
+        title: "立即调用的块（表达式）",
+        syntax: "iife { 块 }",
+        body: "把一块语句当成**表达式**用：`iife { … }` 立刻建一个匿名函数、立刻调用它，\n\
+               块里 `return` 的值就是整个表达式的值（`return a, b;` 就返回两个）。\n\
+               降级成 `(function() … end)()`，所以它是**函数边界**：\n\
+               * `return` 退出的是这个块，不是外层函数；\n\
+               * `break` / `continue` 落不到外层循环（在里面写就是「只能出现在循环里」）；\n\
+               * 块里用 `...` 时闭包自动变参、调用处把 `...` 透传（外层得是可变参数）。\n\
+               \n\
+               和 `do { … }` 的区别：`do` 只是分段、不产出值；`iife` 产出值。\n\
+               和 if 表达式 `a if 条件 else b` 的区别：那个是专门为二选一做的语法糖，\n\
+               多分支就直接写 `iife { if … { return …; } return …; }`。\n\
+               块里声明的变量只活在块里，外边看不见。",
+        example: "let grade = iife {\n    if score >= 90 {\n        return \"A\";\n    }\n    if score >= 60 {\n        return \"B\";\n    }\n    return \"F\";\n};\n\nlet small = iife {\n    let a, b = 2, 3;\n    return a if a < b else b;\n};\nprint(grade, small);",
+    },
+
 ];
 
 /// 编译器无条件注入的三个全局。它们不在任何 `.sun` 文件里声明，但生成的 Lua

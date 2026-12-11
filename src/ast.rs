@@ -119,6 +119,7 @@ pub enum Expr {
         last: StringNode,
     },
     Err(String),
+    Iife(BlockNode),
 }
 
 impl Expr {

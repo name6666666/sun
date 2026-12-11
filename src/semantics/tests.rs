@@ -722,10 +722,90 @@ fn compound_assign_needs_matching_counts() {
 #[test]
 fn if_chain() {
     assert_eq!(lua("if a {}"), "if a then\nend\n");
+    // `else if` 摊平成 `elseif`：是**一条** `if`，不是 `else` 里套 `if`
     assert_eq!(
         lua("if a {} else if b {} else {}"),
         "if a then\nelseif b then\nelse\nend\n"
     );
+    assert_eq!(
+        lua("if a {} else if b {} else if c {} else {}"),
+        "if a then\nelseif b then\nelseif c then\nelse\nend\n"
+    );
+    // 没有收尾的 `else` 就少那一段，链头照样合并
+    assert_eq!(
+        lua("if a {} else if b {}"),
+        "if a then\nelseif b then\nend\n"
+    );
+}
+
+/// `else` 能嫁给任意一种能接 `else` 的语句：`if` 后面接 `match`、`match` 后面接
+/// `if`、再往后随便接——生成的仍然只有**一条** `if`（`match` 的守卫是内部标志）。
+#[test]
+fn else_grafts_onto_any_elseable() {
+    // `if … else match … { … } else { … }`：`match` 自带 `do`，落在 `else` 里
+    let out = lua("if a { p(); } else match b { == 1 { q(); } } else { r(); }");
+    assert!(out.starts_with("if a then\n    p()\nelse\n    do\n"), "{out}");
+    assert!(out.contains("local __sun_internal_match0 = b"), "{out}");
+
+    // `match … else if … else { … }`：`else if` 是**同一条** `if` 的 `elseif`，
+    // 前面挂「还没匹配」（`matched` 是内部局部，链条里不会变）
+    let out = lua("match a { == 1 { p(); } } else if b { q(); } else { r(); }");
+    assert!(
+        out.contains("if not __sun_internal_matched0 and __sun_internal_match0 == 1 then"),
+        "{out}"
+    );
+    assert!(
+        out.contains("if not __sun_internal_matched0 and b then"),
+        "{out}"
+    );
+    // 兜底那一臂也挂着同一个守卫（`else` 是无条件执行的，用它就漏了「已匹配」）
+    assert!(
+        out.contains("elseif not __sun_internal_matched0 then\n        r()"),
+        "{out}"
+    );
+    // 只有这一条 `if`：不额外套一层
+    assert_eq!(out.matches("if not __sun_internal_matched0 and").count(), 2, "{out}");
+
+    // `match by … else if …`：一样摊平
+    let out = lua("match a by f { 1 { p(); } } else if b { q(); }");
+    assert!(out.contains("and __sun_internal_by0(__sun_internal_match0, 1)"), "{out}");
+    assert!(
+        out.contains("if not __sun_internal_matched0 and b then"),
+        "{out}"
+    );
+}
+
+/// 「任意匹配」和 `else` 冲突：变量模式无条件成立，`else` 是死代码 → 编译期报错。
+#[test]
+fn catch_all_pattern_conflicts_with_else() {
+    let msg = err("match a { v { p(); } } else { q(); }");
+    assert!(msg.contains("永远不会执行") && msg.contains("变量模式"), "{msg}");
+    // 带守卫就不是无条件了，`else` 重新有意义
+    lua("match a { v if v > 0 { p(); } } else { q(); }");
+    // 别的模式都不影响
+    lua("match a { == 1 { p(); } [x] { q(); } } else { r(); }");
+}
+
+/// 空 `match` 带 `else`：必然「一条都没中」，`else` 无条件执行——不发光标志，
+/// 也不包 `do`。
+#[test]
+fn empty_match_with_else_runs_the_else() {
+    assert_eq!(lua("match a { } else { p(); }"), "p()\n");
+    assert_eq!(lua("match a by f { } else { p(); }"), "p()\n");
+    assert_eq!(
+        lua("match a { } else if b { p(); }"),
+        "if b then\n    p()\nend\n"
+    );
+}
+
+/// `else` 链是内联的：里面的 `return` / `break` / `continue` 都作用在外层。
+#[test]
+fn else_chains_are_inline() {
+    let out = lua("function f(n) {\n    match n { == 1 { return 1; } } else { return 2; }\n}");
+    assert!(out.contains("        return 2\n"), "{out}");
+    let out = lua("while a {\n    match b { == 1 { break; } } else { continue; }\n}");
+    assert!(out.contains("break"), "{out}");
+    assert!(out.contains("goto __sun_internal_continue0"), "{out}");
 }
 
 #[test]
@@ -3562,5 +3642,87 @@ fn example_projects_compile() {
             .display()
             .to_string();
         emit(&src, &name).unwrap_or_else(|e| panic!("示例 `{name}` 编译失败：{}", e.message()));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// iife：立即调用的块
+// ---------------------------------------------------------------------------
+
+/// `iife { … }` 是「立刻建、立刻调」的匿名函数，块里 `return` 的值就是它的值。
+#[test]
+fn iife_is_an_immediately_called_closure() {
+    assert_eq!(
+        lua("let x = iife { return 1; };"),
+        "local x = (function()\n    return 1\nend)()\n"
+    );
+    // 多返回值照样传出来
+    assert_eq!(
+        lua("let a, b = iife { return 1, 2; };"),
+        "local a, b = (function()\n    return 1, 2\nend)()\n"
+    );
+    // 作为子表达式：调用本身就是最高优先级，不用额外括号
+    assert_eq!(
+        lua("let y = iife { return 1; } + 2;"),
+        "local y = (function()\n    return 1\nend)() + 2\n"
+    );
+}
+
+/// 它是**函数边界**：`return` 只退出这个块，`break` / `continue` 落不到外层循环。
+#[test]
+fn iife_is_a_function_boundary() {
+    let out = lua("function f() {\n    let x = iife { return 1; };\n    return x;\n}");
+    assert!(
+        out.contains("    local x = (function()\n        return 1\n    end)()"),
+        "{out}"
+    );
+    assert!(out.contains("    return x\n"), "{out}");
+
+    // 块里声明的东西不外泄
+    assert!(lua("let x = iife { let t = 1; return t; };").contains("local t = 1"));
+    assert!(lua("let t = 1;\nlet x = iife { let t = 2; return t; };").contains("local t = 2"));
+
+    // 跳不出去
+    assert!(err("while a { let x = iife { break; }; }").contains("break"));
+    assert!(err("while a { let x = iife { continue; }; }").contains("continue"));
+}
+
+/// 块里用到 `...` 时闭包自动变参，调用处把 `...` 透传——和 if 表达式同一套规矩。
+#[test]
+fn iife_forwards_vararg() {
+    let out = lua("function f(...) { return iife { return select(\"#\", ...); }; }");
+    assert!(
+        out.contains("(function(...)\n        return select(\"#\", ...)\n    end)(...)"),
+        "{out}"
+    );
+    assert!(err("function f() { return iife { return ...; }; }").contains("可变参数"));
+
+    let src = r##"
+function f(...) { return iife { return select("#", ...); }; }
+print(f(1, 2, 3));
+"##;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "3");
+    }
+}
+
+/// 真机跑一遍：多分支取值 + 提前 `return`。
+#[test]
+fn iife_runs() {
+    let src = r#"
+let score = 75;
+let grade = iife {
+    if score >= 90 { return "A"; }
+    if score >= 60 { return "B"; }
+    return "F";
+};
+let small = iife {
+    let a, b = 2, 3;
+    return a if a < b else b;
+};
+print(grade, small);
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "B\t2");
     }
 }
