@@ -585,11 +585,15 @@ pub const GLOBALS: &[Global] = &[
                （`a.name = v`）允许。删元素用 `remove`，别赋 `nil`。\n\
                方法（全部）：\n\
                `push` / `pop` / `shift` / `unshift` / `append` / `insert` / `remove` /\n\
-               `splice` / `slice` / `concat` / `join` / `reverse` / `sort` / `fill` /\n\
-               `copy` / `clear` / `toTable` / `len` / `isEmpty` / `first` / `last` /\n\
-               `iter`（给泛型 `for` 用的 0 基迭代器）/ `forEach` / `map` / `filter` /\n\
-               `reduce` / `every` / `some` / `find` / `findIndex` / `indexOf` /\n\
+               `swapRemove` / `splice` / `slice` / `concat` / `join` / `reverse` / `sort` /\n\
+               `fill` / `copy` / `clear` / `toTable` / `len` / `isEmpty` / `first` /\n\
+               `last` / `iter`（给泛型 `for` 用的 0 基迭代器，`for i, v in a:iter()`）/\n\
+               `each`（只给值的迭代器，`for v in a:each()`）/ `forEach` / `map` /\n\
+               `filter` / `reduce` / `every` / `some` / `find` / `findIndex` / `indexOf` /\n\
                `lastIndexOf` / `includes`。\n\
+               删元素用 `remove`（保序，`O(n)` 搬移）或 `swapRemove`（把末尾挪过来，\n\
+               `O(1)`，会打乱顺序）；两者都支持负下标。`shift` / `unshift` / `insert` /\n\
+               `splice` 的负下标同样从末尾算。\n\
                下标一律 0 基，`slice` / `splice` 支持负下标（从末尾倒数）。\n\
                要和只认 1 基表的库（`table.sort`、`love.graphics.polygon`）打交道时，\n\
                用 `toTable()` 拿一份 1 基副本，或用 `proxy()` 拿一个跟着变的 1 基视图\n\

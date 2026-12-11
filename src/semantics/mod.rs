@@ -39,12 +39,14 @@
 //!
 //! * 长度：`len` / `isEmpty`；
 //! * 增删：`push`（可变参数）/ `pop` / `shift` / `unshift` / `insert(i, v)` /
-//!   `remove([i])` / `splice(start, deleteCount, …)` / `clear`；
+//!   `remove([i])`（保序，`O(n)`）/ `swapRemove([i])`（把末尾挪过来，`O(1)`，乱序）/
+//!   `splice(start, deleteCount, …)` / `clear`；
 //! * 取片段：`slice(from, to)` / `concat(…)` / `append(…)`（就地） / `copy` /
 //!   `toTable`（转成 1 基普通表，方便交给 Lua 函数）；
 //! * 查找：`indexOf` / `lastIndexOf` / `includes` / `find` / `findIndex`；
 //! * 遍历与变换：`map` / `filter` / `reduce` / `forEach` / `some` / `every` /
-//!   `reverse` / `sort([cmp])` / `fill` / `iter`（`for i, v in a:iter()`）；
+//!   `reverse` / `sort([cmp])` / `fill` / `iter`（`for i, v in a:iter()`）/
+//!   `each`（`for v in a:each()`，只要值）；
 //! * `first` / `last` / `join(sep)` / `__tostring`（`_SunArray(3)`）/ `__len`。
 //!
 //! 回调统一收到 `(value, index, self)`，下标是 **0 基**；`slice` / `splice` /

@@ -1268,6 +1268,25 @@ print(e:pop(), e:shift(), e:remove(), e:first(), e:last(), e:join("-"), e:isEmpt
     }
 }
 
+/// 视图上调方法：`self` 换成原数组、且**不多传**。
+///
+/// 两个坑连在一起：不换 `self` 的话 0 基方法会整体错一位；换了但没吞掉传进来的
+/// 视图，`sort` 会把视图当 `cmp`、`push` 会把视图当成一个元素塞进数组。
+#[test]
+fn array_proxy_method_calls_swallow_self() {
+    let src = r#"
+let a = [3, 1, 2];
+let v = a:proxy();
+v:sort(function (x, y) { return x > y; });
+print(v[1], v:len());
+v:push(0);
+print(a:len(), v[4]);
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "3\t3\n4\t0");
+    }
+}
+
 /// 生成代码一律用 `_G.` 取 `_SunArray` / `setmetatable`，用户的同名局部变量遮不住。
 #[test]
 fn array_ignores_shadowing_locals() {
@@ -1279,6 +1298,36 @@ print(a:len());
 "#;
     if let Some(out) = run(src) {
         assert_eq!(out, "2");
+    }
+}
+
+/// `each` 与 `swapRemove`：遍历只给值；无序删除把末尾挪过来。
+///
+/// 这两个是 `_SunArray` 能完全替掉「手写 1 基表 + 计数」的关键——
+/// 前者免掉 `for i = 1 -> a:len() { a[i - 1] }`，后者免掉手写 swap-remove。
+#[test]
+fn array_each_and_swap_remove() {
+    let src = r#"
+let a = [10, 20, 30];
+let acc = 0;
+for v in a:each() { acc += v; }
+print(acc);
+let e = [];
+for v in e:each() { print("不该进来"); }
+print(e:len());
+-- swapRemove：删中间那个，末尾 30 挪到 1 号位
+let gone = a:swapRemove(1);
+print(gone, a:join(","));
+-- 默认删最后一个
+print(a:swapRemove(), a:join(","));
+-- 负下标与越界
+let b = [1, 2, 3, 4];
+print(b:swapRemove(-1), b:join(","));
+print(b:swapRemove(9));
+print(b:len());
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "60\n0\n20\t10,30\n30\t10\n4\t1,2,3\nnil\n3");
     }
 }
 

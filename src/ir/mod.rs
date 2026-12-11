@@ -29,7 +29,7 @@ mod emit;
 mod map;
 
 pub use ast::*;
-pub use emit::{Emitter, Output, generate};
+pub use emit::{Emitter, Output, generate, prelude_fingerprint};
 pub use map::{Mapping, Seg, SourceIndex};
 
 /// Sun 源文件里的字节区间（左闭右开）。

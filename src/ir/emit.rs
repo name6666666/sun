@@ -95,6 +95,13 @@ impl Output {
 // * 只能通过 `push` / `insert` / `splice` 新增元素：`a[5] = v` 走 `__newindex`，
 //   键是数字就报错；已存在的下标赋值是普通赋值，不触发 `__newindex`，所以能改；
 // * 非数字键（`a.name = v`）允许，方便挂附属字段；
+// * 遍历两个口子：`iter()` 给 `for i, v in a:iter()`（零分配，控制变量是下标），
+//   `each()` 给 `for v in a:each()`（只要值）。`each` 必须是**闭包**而不是
+//   「迭代函数 + 初值」三元组：Lua 泛型 for 的控制变量永远是迭代函数的**第一个**
+//   返回值，若直接返回值本身，下一轮就会拿「上一轮的元素」当游标推进，
+//   跑一个元素就停。代价是每次 `each()` 建一个闭包，热路径仍用 `iter`；
+// * 删除两个口子：`remove` 保序（`O(n)` 搬移），`swapRemove` 把末尾挪到空位
+//   （`O(1)`，顺序被打乱）。无序集合（登记表、存活连接）该用后者；
 // * 1 基互操作走两个口子：`toTable()` 复制一份普通 1 基表（哪都能用），
 //   `proxy()` 返回 `_SunArrayProxy`——一个没有自己的元素、读写与长度都转发回来的
 //   1 基视图，给「只认 1 基且不复制」的库用。视图故意**不**缓存元素：
@@ -148,6 +155,28 @@ include!(concat!(env!("OUT_DIR"), "/isof_prelude.rs"));
 // 基类自己 `__index` 指回自己：类表的元表是基类，`名字.init` 这类类级访问
 // 才能沿元表找到基类方法；实例的 `__index` 是类表，再到类表的元表，链就通了。
 include!(concat!(env!("OUT_DIR"), "/enum_prelude.rs"));
+
+/// 注入段（`_SunArray` / `_SunIsof` / `_SunEnum`）的指纹。
+///
+/// 给 `sun build` 用：它把指纹写进 `<out>/.sunbuild`，下一轮对不上就全量重编。
+/// 光靠 `CARGO_PKG_VERSION` 不够——改了 `runtime/*.lua` 却没升版本号时，
+/// 增量构建会留下一堆「旧运行时 + 新源码」的产物；而这些产物是自包含的
+/// （每个 `.lua` 都自带一份 prelude），混装的表现是**先加载的那个文件说了算**：
+/// `_G._SunArray` 已经有值，后来者整段跳过，于是新方法凭空消失。
+pub fn prelude_fingerprint() -> u64 {
+    fn mix(mut h: u64, s: &str) -> u64 {
+        for b in s.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for s in [ARRAY_PRELUDE, ISOF_PRELUDE, ENUM_PRELUDE] {
+        h = mix(h, s);
+    }
+    h
+}
 
 /// 生成注入到 Lua 的 `_sun` 登记代码（按 Lua 侧 source 索引，值是 `path` + `transformLine`）。
 ///

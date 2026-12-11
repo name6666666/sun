@@ -11,10 +11,14 @@
 //! * **增量靠 mtime**：`.sun` 不比 `.lua` 新就跳过。没有依赖图（Sun 还没有跨文件
 //!   依赖分析），所以 `--force` 是逃生口；
 //!
-//!   但 mtime 只回答「源码变了没有」，回答不了「**编译选项变了没有**」。
-//!   改 `[build] target`（比如 lua51 → lua54）之后所有 `.lua` 都还是新的，
-//!   于是全部跳过，产物一个字节都没变——静默地忽略了一次配置修改。
-//!   所以每轮把「用的是什么选项」写进 `<out>/.sunbuild`，下次对不上就全量重编；
+//!   但 mtime 只回答「源码变了没有」，回答不了「**编译选项变了没有**」，也回答不了
+//!   「**生成器变了没有**」。改 `[build] target`（比如 lua51 → lua54）之后所有
+//!   `.lua` 都还是新的，于是全部跳过，产物一个字节都没变——静默地忽略了一次配置修改。
+//!   所以每轮把「用的是什么选项 + 编译器版本 + 注入段指纹」写进 `<out>/.sunbuild`，
+//!   下次对不上就全量重编。注入段指纹不是保险起见加的：产物是自包含的，
+//!   改了 `runtime/array.lua` 却没升版本号时，新旧 `.lua` 混装的表现是
+//!   「谁先 require 谁定义 `_G._SunArray`」，后加载者整段跳过，
+//!   新加的方法在运行时凭空不存在（本项目亲历）；
 //! * **`--clean` 只删「孤儿产物」**：`out` 里有 `.lua` 但 `src` 里没有对应 `.sun`
 //!   的文件才算孤儿，`[build] keep` 里列的一律不动。不做「先清空再编译」，
 //!   因为那会顺手带走 `conf.lua` 这种手写文件；
@@ -464,11 +468,21 @@ fn modified(path: &Path) -> std::io::Result<SystemTime> {
 const STAMP_NAME: &str = ".sunbuild";
 
 /// 这一轮用的是**什么**选项。字面量比较，不做解析——它只用来判断「和上次一样吗」。
+///
+/// 除了编译选项，还记两样「看不见但会让产物失效」的东西：
+/// * 编译器版本号；
+/// * 注入段指纹（`_SunArray` / `_SunIsof` / `_SunEnum` 的内容哈希）。
+///
+/// 后者是补版本号的漏：改了 `runtime/*.lua` 却没升版本号时，`sun.toml` 没变、
+/// 源码 mtime 也没变，增量构建会全部跳过。而产物是**自包含**的（每个 `.lua`
+/// 自带一份 prelude），混装后的表现极其难查：`_G._SunArray` 谁先加载谁说了算，
+/// 后加载的文件整段跳过——于是刚加的方法在运行时「凭空不存在」。
 fn stamp_text(manifest: &Manifest, target: Target) -> String {
     let opts = target.options();
     format!(
-        "sun {}\ntarget = {}\nvar_attrs = {}\nrawlen = {}\nmap = {}\nsrc = {}\nout = {}\n",
+        "sun {}\nruntime = {:016x}\ntarget = {}\nvar_attrs = {}\nrawlen = {}\nmap = {}\nsrc = {}\nout = {}\n",
         env!("CARGO_PKG_VERSION"),
+        sun::ir::prelude_fingerprint(),
         target.as_str(),
         opts.var_attrs,
         opts.rawlen,

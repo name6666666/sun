@@ -72,6 +72,19 @@ if _G._SunArray==nil then
         self.__sun_len=n-1
         return v
     end
+    function A:swapRemove(index)
+        local n=self.__sun_len
+        if n==0 then return nil end
+        if index==nil then index=n-1 end
+        if index<0 then index=n+index end
+        if index<0 or index>=n then return nil end
+        local v=self[index]
+        n=n-1
+        if index~=n then rawset(self,index,self[n]) end
+        rawset(self,n,nil)
+        self.__sun_len=n
+        return v
+    end
     function A:splice(start,deleteCount,...)
         local n=self.__sun_len
         if start==nil then start=0 end
@@ -278,6 +291,14 @@ if _G._SunArray==nil then
     function A:isEmpty() return self.__sun_len==0 end
     function A:len() return self.__sun_len end
     function A:iter() return next_index,self,-1 end
+    function A:each()
+        local i=-1
+        return function()
+            i=i+1
+            if i>=self.__sun_len then return nil end
+            return self[i]
+        end
+    end
     function A:toTable()
         local n=self.__sun_len
         local out={}
@@ -312,7 +333,7 @@ if _G._SunArray==nil then
         if cache==nil then cache={} bound[t]=cache end
         local f=cache[k]
         if f==nil then
-            f=function(...) return v(a,...) end
+            f=function(_,...) return v(a,...) end
             cache[k]=f
         end
         return f
