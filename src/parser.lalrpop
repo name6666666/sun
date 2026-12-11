@@ -356,14 +356,7 @@ _Top: Top = {
         None => Top::Block{label, body},
         Some(expr) => Top::RepeatUntil{label, body, cond: expr}
     },
-    "if" <cond:Expr> <body:Block> <rest:("else" "if" <Expr> <Block>)*> <r#else:("else" <Block>)?> => Top::If{
-        chain: {
-            let mut vec = vec![(cond, body)];
-            vec.extend(rest);
-            vec
-        },
-        r#else
-    },
+    "if" <cond:Expr> <body:Block> <r#else:("else" <Top>)?> => Top::If{cond, body, r#else.map(Into::into)},
     <label:("label" <Ident> ":")?> "while" <cond:Expr> <body:Block> => Top::While{label, cond, body},
     <label:("label" <Ident> ":")?> "for" <vars:Seq<(Ident (":" <Type>)?)>> "in" <values:Seq<Expr>> <body:Block> => Top::ForIn{label, vars, values, body},
     <label:("label" <Ident> ":")?> "for" <var:Ident> "=" <start:Expr> "->" <end:Expr> <step:("by" <Expr>)?> <body:Block> => Top::For{
@@ -390,9 +383,11 @@ _Top: Top = {
     "enum" <name:Ident> <members:BraceSeq<(<Ident> <("=" <@L> <NUMBER> <@R>)?>)>> => Top::Enum{name, members: members.into_iter().map(|x| {
         (x.0, x.1.map(|s| Node{node: s.1.into(), span: (s.0, s.2)}))
     }).collect()},
-    "match" <target:Expr> "{" <branches:(<Pattern> <("if" <OpExpr5>)?> <Block>)*> "}" => Top::Match{target, branches},
-    "match" <target:Expr> "by" <by:Expr> "{" <branches:(<OpExpr5> <("if" <OpExpr5>)?> <Block>)*> "}" <r#else:("else" <Block>)?> => Top::MatchBy{
-        target, by, branches, r#else
+    "match" <target:Expr> "{" <branches:(<Pattern> <("if" <OpExpr5>)?> <Block>)*> "}" <r#else:("else" <Top>)?>
+    => Top::Match{target, branches, r#else.map(Into::into)},
+    "match" <target:Expr> "by" <by:Expr> "{" <branches:(<OpExpr5> <("if" <OpExpr5>)?> <Block>)*> "}" <r#else:("else" <Top>)?>
+    => Top::MatchBy{
+        target, by, branches, r#else.map(Into::into)
     },
 }
 Top = Node<_Top>;

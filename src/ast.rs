@@ -186,6 +186,7 @@ pub enum AssignOp {
 }
 
 pub type TopNode = Node<Top>;
+pub type TopBox = Box<TopNode>;
 #[derive(Debug, Clone)]
 pub enum Top {
     Function {
@@ -214,8 +215,9 @@ pub enum Top {
         body: BlockNode,
     },
     If {
-        chain: Vec<(ExprNode, BlockNode)>,
-        r#else: Option<BlockNode>,
+        cond: ExprNode,
+        body: BlockNode,
+        r#else: Option<TopBox>,
     },
     While {
         label: Option<StringNode>,
@@ -278,12 +280,13 @@ pub enum Top {
     Match {
         target: ExprNode,
         branches: Vec<(PatternNode, Option<ExprNode>, BlockNode)>,
+        r#else: Option<TopBox>,
     },
     MatchBy {
         target: ExprNode,
         by: ExprNode,
         branches: Vec<(ExprNode, Option<ExprNode>, BlockNode)>,
-        r#else: Option<BlockNode>,
+        r#else: Option<TopBox>,
     },
 }
 
