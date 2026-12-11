@@ -544,6 +544,15 @@ impl Lowerer {
             ast::Top::Match { target, branches } => {
                 return self.match_stmt(span, target, branches);
             }
+
+            ast::Top::MatchBy {
+                target,
+                by,
+                branches,
+                r#else,
+            } => {
+                return self.match_by_stmt(span, target, by, branches, r#else.as_ref());
+            }
         };
 
         Ok(vec![stmt])
@@ -1459,6 +1468,127 @@ impl Lowerer {
         )])
     }
 
+    /// `match 目标 by 函数 { 分支值 [if 守卫] { … } } else { … }` —— 判定交给
+    /// 用户给的函数，而不是内置的模式。
+    ///
+    /// 分支上写的是**普通表达式**（不是模式、也不绑定名字）。逐条求值
+    /// `函数(目标, 分支值)`，返回真就算命中；`else` 是一条都没命中时跑的兜底。
+    ///
+    /// 生成形状（`match` 那套「标志 + 独立 if」原样沿用）：
+    ///
+    /// ```lua
+    /// do
+    ///     local __match0 = 目标
+    ///     local __by0 = 函数                 -- 只求值一次
+    ///     local __matched0 = false
+    ///     if not __matched0 and __by0(__match0, 分支值) then
+    ///         __matched0 = true
+    ///         分支体
+    ///     end
+    ///     if not __matched0 then else 体 end
+    /// end
+    /// ```
+    ///
+    /// 几处刻意的选择：
+    ///
+    /// * 参数顺序是 `(目标, 分支值)`，和 `目标 == 分支值` 的左右一致；
+    /// * 分支值**懒求值**：前面的分支命中后，后面的表达式求都不求（`and` 短路）；
+    /// * 守卫挂在同一个 `if` 上，函数返回真之后才求值；守卫失败继续试下一条；
+    /// * `else` 是**内联**的，不是闭包——里面的 `return` / `break` / `continue`
+    ///   都是原生行为。
+    fn match_by_stmt(
+        &mut self,
+        span: ir::Span,
+        target: &ast::ExprNode,
+        by: &ast::ExprNode,
+        branches: &[(ast::ExprNode, Option<ast::ExprNode>, ast::BlockNode)],
+        r#else: Option<&ast::BlockNode>,
+    ) -> Result<Vec<ir::Stmt>, Error> {
+        let id = self.match_counter;
+        self.match_counter += 1;
+        let subject = self.internal(&format!("match{}", id), span);
+        let matcher = self.internal(&format!("by{}", id), span);
+        let matched = self.internal(&format!("matched{}", id), span);
+
+        // 没有分支也没有 `else`：和空的 `match x { }` 一样什么都不留下，
+        // 目标和函数都不求值。
+        if branches.is_empty() && r#else.is_none() {
+            return Ok(Vec::new());
+        }
+
+        let subject_value = self.expr(target)?;
+        let matcher_value = self.expr(by)?;
+        let subject_text = subject.text.clone();
+        let matcher_text = matcher.text.clone();
+        let subject_ref = || ir::Expr::name(subject_text.clone(), span);
+        let matcher_ref = || ir::Expr::name(matcher_text.clone(), span);
+        let matched_ref = || ir::Expr::name(matched.text.clone(), span);
+
+        let mut stmts = vec![
+            ir::Stmt::local(
+                vec![ir::LocalName::plain(subject)],
+                vec![subject_value],
+                span,
+            ),
+            ir::Stmt::local(
+                vec![ir::LocalName::plain(matcher)],
+                vec![matcher_value],
+                span,
+            ),
+            ir::Stmt::local(
+                vec![ir::LocalName::plain(matched.clone())],
+                vec![ir::Expr::boolean(false, span)],
+                span,
+            ),
+        ];
+
+        for (value, guard, body) in branches {
+            let branch_span = sp(body.span);
+            let value = self.expr(value)?;
+            let hit = ir::Expr::call(
+                matcher_ref(),
+                ir::Args::list(vec![subject_ref(), value]),
+                branch_span,
+            );
+            let not_matched = ir::Expr::un(ir::UnOp::Not, matched_ref(), branch_span);
+            let mut cond = ir::Expr::bin(ir::BinOp::And, not_matched, hit, branch_span);
+            if let Some(g) = guard {
+                let g = self.expr(g)?;
+                cond = ir::Expr::bin(ir::BinOp::And, cond, g, branch_span);
+            }
+
+            let mut body_stmts = vec![ir::Stmt::assign(
+                vec![matched_ref()],
+                vec![ir::Expr::boolean(true, branch_span)],
+                branch_span,
+            )];
+            body_stmts.extend(self.block(body)?.stmts);
+
+            stmts.push(ir::Stmt::new(
+                ir::StmtKind::If {
+                    arms: vec![ir::Arm {
+                        cond,
+                        body: ir::Block::new(body_stmts, branch_span),
+                        span: branch_span,
+                    }],
+                    else_block: None,
+                },
+                branch_span,
+            ));
+        }
+
+        if let Some(else_block) = r#else {
+            let cond = ir::Expr::un(ir::UnOp::Not, matched_ref(), sp(else_block.span));
+            let body = self.block(else_block)?;
+            stmts.push(if_block(cond, body, sp(else_block.span)));
+        }
+
+        Ok(vec![ir::Stmt::new(
+            ir::StmtKind::Do(ir::Block::new(stmts, span)),
+            span,
+        )])
+    }
+
     /// 一个模式 → 若干条件 + 若干绑定。
     ///
     /// 条件之间 `and` 起来，全部成立才算匹配。绑定值在条件里已经用 `rawget`
@@ -2162,6 +2292,49 @@ impl Lowerer {
                 ir::Expr::method(obj, name_of(name), args, span)
             }
 
+            // `obj:名字`（不带括号）——把 `obj` 绑好的闭包。
+            //
+            // 目标是**求值一次**再捕获的：`make():hit`、`a[i]:hit` 的接收者不应该
+            // 每次调用都重算。所以生成一个立即调用的包壳，把值放进参数里：
+            //
+            // (function(__t) return function(...) return __t:名字(...) end end)(obj)
+            //
+            // 内层是 `...` + `return`，多返回值原样透传；名字在调用时才查表，
+            // 和方法调用 `obj:名字(...)` 的语义一致（之后换掉方法也认）。
+            ast::Expr::Bind { target, name } => {
+                let self_name = self.internal("bind", span);
+                let self_ref = || ir::Expr::name(self_name.text.clone(), span);
+                let method_call = ir::Expr::method(
+                    self_ref(),
+                    name_of(name),
+                    ir::Args::list(vec![ir::Expr::vararg(span)]),
+                    span,
+                );
+                let bound = ir::Expr::function(
+                    ir::FuncBody {
+                        params: Vec::new(),
+                        vararg: true,
+                        span,
+                        body: ir::Block::new(vec![ir::Stmt::ret(vec![method_call], span)], span),
+                    },
+                    span,
+                );
+                let wrapper = ir::Expr::function(
+                    ir::FuncBody {
+                        params: vec![ir::Param::new(self_name)],
+                        vararg: false,
+                        span,
+                        body: ir::Block::new(vec![ir::Stmt::ret(vec![bound], span)], span),
+                    },
+                    span,
+                );
+                ir::Expr::call(
+                    wrapper,
+                    ir::Args::list(vec![self.expr(target)?]),
+                    span,
+                )
+            }
+
             // `then if cond else otherwise`：Lua 没有三元运算符，展开成立即调用的闭包
             ast::Expr::IfExpr {
                 cond,
@@ -2643,6 +2816,22 @@ fn top_uses_vararg(top: &ast::TopNode) -> bool {
                         || block_uses_vararg(body)
                 })
         }
+        // `match by` 的目标、比较函数、分支值、守卫、分支体、`else` 全在原位求值。
+        ast::Top::MatchBy {
+            target,
+            by,
+            branches,
+            r#else,
+        } => {
+            uses_vararg(target)
+                || uses_vararg(by)
+                || branches.iter().any(|(value, guard, body)| {
+                    uses_vararg(value)
+                        || guard.as_ref().map_or(false, uses_vararg)
+                        || block_uses_vararg(body)
+                })
+                || r#else.as_ref().map_or(false, block_uses_vararg)
+        }
     }
 }
 
@@ -2815,6 +3004,8 @@ fn expr_uses_vararg(expr: &ast::Expr) -> bool {
         ast::Expr::Call { target, args } | ast::Expr::MethodCall { target, args, .. } => {
             uses_vararg(target) || args.iter().any(uses_vararg)
         }
+        // `obj:meth` 只求值目标；生成的内层闭包自己带 `...`，不算外层的。
+        ast::Expr::Bind { target, .. } => uses_vararg(target),
         ast::Expr::Array(items) => items.iter().any(uses_vararg),
         ast::Expr::Table(pairs) => pairs
             .iter()

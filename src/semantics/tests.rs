@@ -38,8 +38,7 @@ fn err_no_attrs(src: &str) -> String {
 fn let_becomes_local() {
     assert_eq!(lua("let x = 1;"), "local x = 1\n");
     assert_eq!(lua("let a, b = 1, 2;"), "local a, b = 1, 2\n");
-    // 类型标注直接丢掉
-    assert_eq!(lua("let x: 67 = 1;"), "local x = 1\n");
+    // 类型注解的解析还没实现（`Type` 是空语法），暂时没有 `let x: T = 1` 的用例
 }
 
 #[test]
@@ -431,7 +430,7 @@ match d {
 #[test]
 fn match_return_escapes_the_enclosing_function() {
     let src = r#"
-function pick(v) -> string {
+function pick(v) {
     match v {
         == 1 { return "one"; }
         == 2 { return "two"; }
@@ -523,6 +522,164 @@ fn empty_match_compiles_to_nothing() {
     assert_eq!(lua("let x = 1;\nmatch x { }\nprint(x);"), "local x = 1\nprint(x)\n");
     // 分支表可能整张被条件编译掉，所以 `match` 本身不该因为「空了」报错
     assert_eq!(lua("function f() {\n    match 1 { }\n    return 2;\n}"), "local function f()\n    return 2\nend\n");
+}
+
+// ---------------------------------------------------------------------------
+// bind（`obj:名字`，不带括号）/ `match … by … else`
+// ---------------------------------------------------------------------------
+
+/// `obj:名字` 是「把 `obj` 固定成 `self` 的闭包」，不是方法调用。
+///
+/// 生成形状刻意多包一层立即调用的函数：接收者**只求值一次**，放进参数里被内层
+/// 闭包捕获。内层是变参 + `return`，参数和多返回值都原样透传。
+#[test]
+fn bind_lowers_to_a_captured_closure() {
+    let out = lua("let f = a:len;");
+    assert!(
+        out.contains("local f = (function(__sun_internal_bind)"),
+        "{out}"
+    );
+    assert!(out.contains("return function(...)"), "{out}");
+    assert!(
+        out.contains("return __sun_internal_bind:len(...)"),
+        "{out}"
+    );
+    // 立即调用，只传一个参数：被绑的那个值
+    assert!(out.contains("end)(a)"), "{out}");
+    // 方法名不做校验，调用时才查表——这里也不能把 `a:len` 当成方法调用展开
+    assert!(!out.contains("a:len("), "{out}");
+}
+
+/// 接收者求值一次、参数透传、多返回值透传。
+#[test]
+fn bind_captures_the_receiver_once_and_forwards_arguments() {
+    let src = r#"
+class Box {
+    n = 0;
+    push(v) { self.n += v; return self.n; }
+    pair() { return self.n, self.n + 1; }
+}
+let calls = 0;
+function make() { calls += 1; return Box.new(); }
+let box = make();
+let push = box:push;
+let pair = box:pair;
+print(calls);
+print(push(1), push(2));
+let a, b = pair();
+print(a, b);
+"#;
+    if let Some(out) = run(src) {
+        // 用了三次闭包，接收者只求值过一次；`pair` 的两个返回值都传了出来
+        assert_eq!(out, "1\n1\t3\n3\t4");
+    }
+}
+
+/// 名字在**调用时**才查表，所以绑好之后再换掉方法也认（和 `obj:名字(...)` 一致）。
+#[test]
+fn bind_looks_the_method_up_at_call_time() {
+    let src = r#"
+class Box {
+    len() { return 1; }
+}
+let b = Box.new();
+let f = b:len;
+b.len = function(self) { return 2; };
+print(f());
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "2");
+    }
+}
+
+/// `match 目标 by 函数`：沿用 `match` 的「标志 + 独立 if」形状，
+/// 只是判定条件换成 `函数(目标, 分支值)`，`else` 兜在 `if not 标志` 上。
+#[test]
+fn match_by_calls_the_custom_matcher() {
+    let out = lua(
+        "match 10 by near {\n    9 { print(1); }\n    42 if ok { print(2); }\n} else {\n    print(0);\n}\n",
+    );
+    assert!(out.contains("local __sun_internal_match0 = 10"), "{out}");
+    assert!(out.contains("local __sun_internal_by0 = near"), "{out}");
+    assert!(out.contains("local __sun_internal_matched0 = false"), "{out}");
+    // 参数顺序是 `(目标, 分支值)`，前面挂着「还没匹配」
+    assert!(
+        out.contains(
+            "if not __sun_internal_matched0 and __sun_internal_by0(__sun_internal_match0, 9) then"
+        ),
+        "{out}"
+    );
+    // 守卫接在匹配结果后面，同样受「还没匹配」约束
+    assert!(
+        out.contains("and __sun_internal_by0(__sun_internal_match0, 42) and ok then"),
+        "{out}"
+    );
+    // 命中后置标志
+    assert!(out.contains("__sun_internal_matched0 = true"), "{out}");
+    // else 是「一个都没中」的兜底
+    assert!(out.contains("if not __sun_internal_matched0 then"), "{out}");
+}
+
+/// 一条分支命中后，后面的分支连带它们的值和守卫都不再求值
+/// （`and` 短路，所以分支值天生是懒的）。
+#[test]
+fn match_by_evaluates_each_part_once_and_lazily() {
+    let src = r#"
+let evals = 0;
+function subject() { evals += 1; return 0; }
+function matcher(v, target) { evals += 1; return true; }
+function probe() { evals += 1; return 1; }
+match subject() by matcher {
+    probe() { print("first"); }
+    probe() { print("second"); }
+}
+print(evals);
+"#;
+    if let Some(out) = run(src) {
+        // 目标 1 次 + 函数 1 次 + 第一条分支的值 1 次；第二条分支整个短路
+        assert_eq!(out, "first\n3");
+    }
+}
+
+/// 守卫可以否掉一次「函数说命中」的分支，落到下一条。
+#[test]
+fn match_by_guard_can_veto_a_hit() {
+    let src = r#"
+function eq(v, target) { return v == target; }
+match 5 by eq {
+    5 if false { print("denied"); }
+    5 { print("ok"); }
+} else { print("none"); }
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "ok");
+    }
+}
+
+/// 一条都没中（或者干脆没有分支）时走 `else`。
+#[test]
+fn match_by_else_catches_everything_else() {
+    let src = r#"
+function eq(v, target) { return v == target; }
+match 5 by eq {
+    6 { print("six"); }
+} else { print("none"); }
+match 5 by eq {
+    } else { print("bare"); }
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "none\nbare");
+    }
+}
+
+/// 没有分支也没有 `else`：整条语句凭空消失，目标和函数都不求值。
+#[test]
+fn empty_match_by_compiles_to_nothing() {
+    assert_eq!(lua("match 1 by f { }"), "");
+    assert_eq!(
+        lua("let x = 1;\nmatch x by f { }\nprint(x);"),
+        "local x = 1\nprint(x)\n"
+    );
 }
 
 #[test]
@@ -626,11 +783,7 @@ fn functions_are_always_local() {
         lua("let f = function(a) {};"),
         "local f = function(a)\nend\n"
     );
-    // 返回类型 / 形参类型都丢掉
-    assert_eq!(
-        lua("function f(a: 1) -> 2 {}"),
-        "local function f(a)\nend\n"
-    );
+    // 返回类型 / 形参类型都丢掉——但类型解析还没实现，这里先不写 `a: T` / `-> T`
     // 嵌套声明也是局部的
     assert_eq!(
         lua("function outer() { function inner() {} }"),
@@ -648,9 +801,8 @@ fn default_params_become_guards() {
 
 #[test]
 fn optional_and_default_are_exclusive() {
-    // 可选参数本身没问题（Lua 里不传就是 nil），带类型标注也行
+    // 可选参数本身没问题（Lua 里不传就是 nil）；类型标注暂不解析，不在这里写
     assert_eq!(lua("function f(a?) {}"), "local function f(a)\nend\n");
-    assert_eq!(lua("function f(a?: 1) {}"), "local function f(a)\nend\n");
     assert_eq!(
         lua("function f(a?, b?) {}"),
         "local function f(a, b)\nend\n"
@@ -661,8 +813,8 @@ fn optional_and_default_are_exclusive() {
         "local function f(a)\n    if a == nil then\n        a = 1\n    end\nend\n"
     );
 
-    // 两者同写（带不带类型标注）都要报错
-    for src in ["function f(a? = 1) {}", "function f(a?: 1 = 2) {}"] {
+    // 两者同写要报错
+    for src in ["function f(a? = 1) {}"] {
         let msg = err(src);
         assert!(msg.contains("可选参数"), "{} → {}", src, msg);
     }
@@ -3377,4 +3529,38 @@ fn hash_alone_is_not_a_comment() {
     assert!(err("# 注释\nlet x = 1;").contains("词法错误"));
     // 反过来，`a--1` 里 `--1` 是注释，表达式就此断掉（和 Lua 一样，减负数要空格）
     assert!(err("let a = 3;\nlet b = a--1;\n").contains("源码意外结束"));
+}
+
+/// `example/` 下的示例工程必须能编译。
+///
+/// 语法或者降级改过之后，示例最容易烂在仓库里没人发现（它不在任何测试的
+/// 覆盖范围内）。这里直接把每个 `*.sun` 都过一遍 [`emit`]。
+#[test]
+fn example_projects_compile() {
+    fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("能读 example/") {
+            let path = entry.expect("目录项").path();
+            if path.is_dir() {
+                collect(&path, out);
+            } else if path.extension().is_some_and(|e| e == "sun") {
+                out.push(path);
+            }
+        }
+    }
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("example");
+    let mut files = Vec::new();
+    collect(&root, &mut files);
+    files.sort();
+    assert!(!files.is_empty(), "example/ 里一个 .sun 都没有？");
+
+    for file in files {
+        let src = std::fs::read_to_string(&file).expect("读示例");
+        let name = file
+            .strip_prefix(&root)
+            .unwrap_or(&file)
+            .display()
+            .to_string();
+        emit(&src, &name).unwrap_or_else(|e| panic!("示例 `{name}` 编译失败：{}", e.message()));
+    }
 }

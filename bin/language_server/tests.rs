@@ -372,6 +372,31 @@ fn type_at(text: &str, line: u32, ch: u32) -> Option<u32> {
         .map(|(_, _, _, ty)| *ty)
 }
 
+/// 同 [`decoded`]，多带出修饰符位：`(行, 列, 长度, 类型, 修饰符位)`。
+fn decoded_full(text: &str) -> Vec<(u32, u32, u32, u32, u32)> {
+    let tokens = features::semantic_tokens(&analyzed(text), text);
+    let mut out = Vec::with_capacity(tokens.data.len());
+    let (mut line, mut ch) = (0u32, 0u32);
+    for t in &tokens.data {
+        if t.delta_line == 0 {
+            ch += t.delta_start;
+        } else {
+            line += t.delta_line;
+            ch = t.delta_start;
+        }
+        out.push((line, ch, t.length, t.token_type, t.token_modifiers_bitset));
+    }
+    out
+}
+
+/// `(行, 列)` 处的 token 的 `(类型, 修饰符位)`。
+fn colored_at(text: &str, line: u32, ch: u32) -> Option<(u32, u32)> {
+    decoded_full(text)
+        .iter()
+        .find(|(l, c, _, _, _)| *l == line && *c == ch)
+        .map(|(_, _, _, ty, mods)| (*ty, *mods))
+}
+
 #[test]
 fn semantic_tokens_classify_identifiers() {
     let text = "class Star {\n    hp = 1;\n}\nlet s = Star();\n-- hi\n";
@@ -429,6 +454,75 @@ fn template_interpolation_dollars_are_colored() {
             );
         }
     }
+}
+
+/// 字符串里的转义单独染色（`\n`、`\\` 一起标），剩下的文本段还是字符串色。
+///
+/// LSP 没有「转义」这一档，实现借的是关键字色（见 `tokens::T_ESCAPE`）。
+#[test]
+fn string_escapes_get_their_own_color() {
+    // Sun 源码：let s = "a\nb\\c";
+    let text = "let s = \"a\\nb\\\\c\";\n";
+    // 8 是「开引号 + a」的文本段、10..12 是 `\n`、12 是 b、13..15 是 `\\`、15 是「c + 收引号」
+    assert_eq!(colored_at(text, 0, 8), Some((10, 0)), "普通文本段");
+    assert_eq!(colored_at(text, 0, 10), Some((9, 0)), "`\\n` 是转义色");
+    assert_eq!(colored_at(text, 0, 12), Some((10, 0)), "转义后面的文本");
+    assert_eq!(colored_at(text, 0, 13), Some((9, 0)), "`\\\\` 也是转义色");
+    assert_eq!(colored_at(text, 0, 15), Some((10, 0)), "剩下的 c");
+    // 转义是一个整体：`\n` 两列、`\\` 两列（`let` 也是关键字色，按列排掉）
+    let lens: Vec<(u32, u32)> = decoded_full(text)
+        .into_iter()
+        .filter(|(_, ch, _, ty, _)| *ty == 9 && *ch >= 8)
+        .map(|(_, ch, len, _, _)| (ch, len))
+        .collect();
+    assert_eq!(lens, vec![(10, 2), (13, 2)], "{lens:?}");
+}
+
+/// `\` 紧跟换行是续行：只标反斜杠本身，不跨行（token 不能跨行）。
+#[test]
+fn a_line_continuation_escape_stays_on_its_line() {
+    let text = "let t = \"a\\\nb\";\n";
+    assert_eq!(colored_at(text, 0, 10), Some((9, 0)), "反斜杠是转义色");
+    let first_line: Vec<(u32, u32, u32)> = decoded_full(text)
+        .into_iter()
+        .filter(|(line, _, _, _, _)| *line == 0)
+        .map(|(_, ch, len, ty, _)| (ch, len, ty))
+        .collect();
+    // 第一行上：`let t = ` → 字符串开引号+`a` → 反斜杠
+    assert!(
+        first_line
+            .iter()
+            .any(|(ch, len, ty)| *ch == 10 && *len == 1 && *ty == 9),
+        "{first_line:?}"
+    );
+    // 第二行从 `b` 起还是字符串色
+    assert_eq!(colored_at(text, 1, 0), Some((10, 0)), "续行的文本");
+}
+
+/// 常量拿 `readonly` 修饰符（主题按 `variable.readonly` 上色，就是常量色）。
+#[test]
+fn constants_use_the_readonly_modifier() {
+    let text = "let const LIMIT = 1;\nprint(LIMIT, _VERSION);\n";
+    // 声明处：`let const ` 之后是第 10 列
+    assert_eq!(colored_at(text, 0, 10), Some((6, 1)), "常量声明");
+    // 使用处同样带 readonly
+    assert_eq!(colored_at(text, 1, 6), Some((6, 1)), "常量使用");
+    // 标准库里的常量也走这条路
+    let line2 = text.find('\n').unwrap() as u32 + 1;
+    let ch = text.find("_VERSION").unwrap() as u32 - line2;
+    assert_eq!(colored_at(text, 1, ch), Some((6, 1)), "_VERSION");
+
+    // 普通变量一票修饰符都不带
+    assert_eq!(colored_at("let x = 1;\n", 0, 4), Some((6, 0)));
+    // legend 里得真的报了 `readonly`，不然客户端不认这个位
+    let legend = crate::tokens::legend();
+    assert!(
+        legend
+            .token_modifiers
+            .contains(&lsp_types::SemanticTokenModifier::READONLY),
+        "{:?}",
+        legend.token_modifiers
+    );
 }
 
 #[test]
@@ -838,12 +932,12 @@ fn rename_works_from_a_usage() {
 #[test]
 fn hover_shows_the_definition_head() {
     let text =
-        "function update(dt, speed = 1) -> number {\n    return dt * speed;\n}\nupdate(1);\n";
+        "function update(dt, speed = 1) {\n    return dt * speed;\n}\nupdate(1);\n";
     let analysis = analyzed(text);
     let at = offset_of(text, "update(1)", 0) + 1;
     let value = hover_text(&analysis, text, at);
     assert!(
-        value.contains("function update(dt, speed = 1) -> number {"),
+        value.contains("function update(dt, speed = 1) {"),
         "{value}"
     );
 
@@ -854,5 +948,147 @@ fn hover_shows_the_definition_head() {
     let value = hover_text(&analysis, class, at);
     assert!(value.contains("hit(x) {"), "{value}");
     assert!(value.contains("属于 `Star`"), "{value}");
+}
+
+
+
+/// `#` 转义标识符（`#foo`、`#if`）能重命名，而且**不产生重叠编辑**。
+///
+/// 回归用例：词法分析器过去在 `#name` 分支里既自己推进、又调了一遍 `ident()`，
+/// 同一个名字被 push 成两个同位置 token。重命名据此生成两段完全重叠的
+/// `TextEdit`，客户端按「编辑冲突」整包拒掉——表现就是「这个名字改不了」。
+#[test]
+fn rename_handles_escaped_identifiers() {
+    for (text, name, span_len) in [
+        ("let #foo = 1;\nprint(#foo);\n", "foo", 4u32),
+        ("let #if = 1;\nprint(#if);\n", "if", 3u32),
+    ] {
+        let analysis = analyzed(text);
+        let at = offset_of(text, "print(#", 0) + 7;
+
+        let Some(PrepareRenameResponse::RangeWithPlaceholder { range, placeholder }) =
+            features::prepare_rename(&analysis, text, at).ok()
+        else {
+            panic!("{name}：使用处应该能重命名");
+        };
+        assert_eq!(placeholder, name);
+        // 编辑范围含 `#`（它是名字的一部分），所以列是 6、长度是名字 + 1
+        assert_eq!(
+            (range.start.line, range.start.character),
+            (1, 6),
+            "{name}"
+        );
+        assert_eq!(
+            (range.end.line, range.end.character),
+            (1, 6 + span_len),
+            "{name}"
+        );
+
+        let edit = features::rename(&analysis, text, at, "bar", &uri())
+            .unwrap_or_else(|e| panic!("{name}：{e}"));
+        let changes = edit.changes.expect("changes");
+        let mut edits: Vec<_> = changes
+            .get(&uri())
+            .expect("test.sun 的编辑")
+            .iter()
+            .map(|e| {
+                (
+                    e.range.start.line,
+                    e.range.start.character,
+                    e.range.end.line,
+                    e.range.end.character,
+                )
+            })
+            .collect();
+        edits.sort();
+        assert_eq!(
+            edits,
+            vec![(0, 4, 0, 4 + span_len), (1, 6, 1, 6 + span_len)],
+            "{name}"
+        );
+        // 同位置重复的 token 会撞成两段一模一样的编辑，这里顺手钉死「不重叠」
+        for pair in edits.windows(2) {
+            assert!(pair[0].2 < pair[1].0 || (pair[0].2 == pair[1].0 && pair[0].3 <= pair[1].1));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 文档注释 / 悬浮的小段头
+// ---------------------------------------------------------------------------
+
+/// 紧贴在声明上面的 `---` 注释会跟着悬浮一起浮出来（多行按顺序拼）；
+/// `----` 装饰线和普通 `--` 注释都不算。
+#[test]
+fn doc_comments_float_up_in_hover() {
+    let text = "-- 普通注释，不算文档\n\
+                ----\n\
+                --- 星星的血量。\n\
+                --- 第二行说明。\n\
+                class Star {\n    hp = 1;\n}\n\
+                let s = Star;\n";
+    let analysis = analyzed(text);
+    let at = offset_of(text, "class Star", 0) + 6;
+    let value = hover_text(&analysis, text, at);
+    assert!(value.contains("星星的血量。"), "{value}");
+    assert!(value.contains("第二行说明。"), "{value}");
+    assert!(!value.contains("普通注释"), "`--` 不算文档：{value}");
+
+    // 装饰线把文档和声明隔开：只有它的时候什么都不显示
+    let text = "--- 早就说过的话。\n----\nclass Star {\n    hp = 1;\n}\n";
+    let analysis = analyzed(text);
+    let at = offset_of(text, "class Star", 0) + 6;
+    let value = hover_text(&analysis, text, at);
+    assert!(!value.contains("早就说过的话"), "{value}");
+
+    // 成员也有文档
+    let text = "class Star {\n    --- 血量上限。\n    hp = 1;\n}\n";
+    let analysis = analyzed(text);
+    let at = offset_of(text, "hp = 1", 0);
+    let value = hover_text(&analysis, text, at);
+    assert!(value.contains("血量上限。"), "{value}");
+}
+
+/// 行首刚敲完 `--` 时给一条 `---` 的候选，选中后换成 `--- `。
+#[test]
+fn doc_comment_completion_only_fires_on_a_bare_dash_dash() {
+    let text = "let x = 1;\n--";
+    let items = complete(text, text.len());
+    assert_eq!(labels(items.clone()), vec!["---".to_string()]);
+    match items[0].text_edit.clone().expect("候选带编辑") {
+        lsp_types::CompletionTextEdit::Edit(edit) => {
+            assert_eq!(edit.new_text, "--- ");
+            assert_eq!(
+                (edit.range.start.line, edit.range.start.character),
+                (1, 0)
+            );
+            assert_eq!((edit.range.end.line, edit.range.end.character), (1, 2));
+        }
+        other => panic!("应该是普通编辑：{other:?}"),
+    }
+
+    // 已经写了正文：注释里不弹任何东西
+    let text = "let x = 1;\n-- hi";
+    assert!(complete(text, text.len()).is_empty());
+}
+
+/// 悬浮的「签名」只取**自己那一小段**，不是整条语句。
+#[test]
+fn hover_heads_are_narrow() {
+    // 多名字 `let`：每个名字只显示自己的 `名字 = 值`
+    let text = "let alpha, beta = 1, 2;\nprint(beta);\n";
+    let analysis = analyzed(text);
+    let at = offset_of(text, "beta);", 0);
+    let value = hover_text(&analysis, text, at);
+    assert!(value.contains("beta = 2"), "{value}");
+    assert!(!value.contains("alpha"), "别把邻居也带上：{value}");
+
+    // `import … -> a, x as y`：单项签名就是那一个绑定，来源写成「来自模块」
+    let text = "import lib -> helper, other as alias;\nprint(helper());\n";
+    let analysis = analyzed(text);
+    let at = offset_of(text, "helper());", 0);
+    let value = hover_text(&analysis, text, at);
+    assert!(value.contains("来自模块 `lib`"), "{value}");
+    assert!(!value.contains("alias"), "别把整条 import 当签名：{value}");
 }
 

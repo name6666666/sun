@@ -66,6 +66,18 @@ pub struct Decl {
     pub signature: String,
     /// 这个声明可见的字节区间（通常是它所在的块）。
     pub scope: (usize, usize),
+    /// 只有这个声明要显示的「定义头」区间（比 [`Decl::decl_span`] 更窄）。
+    ///
+    /// `let b, c = 2, 3` 里每个名字各自的头是 `c = 3`；`import m -> clamp`
+    /// 里 `clamp` 的头就是它自己。`None` 时按 [`decl_span`](Decl::decl_span) 切。
+    pub head_span: Option<(usize, usize)>,
+    /// 定义头是「名字 = 值」这种要从两处拼起来的形状时，值单独记一段。
+    ///
+    /// `let a, b = 1, 2` 里 `b` 的值在源码中隔着 `, 1, `，直接切 `b … 2` 会把
+    /// 邻居一起带上（看着像 `b = 1, 2`）；这里把它拼成老老实实的 `b = 2`。
+    pub head_value: Option<(usize, usize)>,
+    /// 紧挨在声明上面的文档注释（`---` 开头），悬浮时显示。
+    pub doc: Option<String>,
     /// 成员声明所属的类/枚举名（变量类声明是 `None`）。
     pub owner: Option<String>,
     /// `import` 进来的东西记一下模块名，跳转要跨文件用。
@@ -83,6 +95,9 @@ impl Decl {
             decl_span: name_span,
             signature: String::new(),
             scope,
+            head_span: None,
+            head_value: None,
+            doc: None,
             owner: None,
             origin: None,
             implicit: false,
@@ -92,6 +107,18 @@ impl Decl {
     /// 补上「整个声明」的范围，[`build`] 据此切声明头部。
     fn at(mut self, span: (usize, usize)) -> Self {
         self.decl_span = span;
+        self
+    }
+
+    /// 指定这个声明自己的「定义头」范围（多名字 `let`、`import` 的单项用）。
+    fn head(mut self, span: (usize, usize)) -> Self {
+        self.head_span = Some(span);
+        self
+    }
+
+    /// 定义头要从「名字」和「值」两处拼（`let a, b = 1, 2` 里的 `b`）。
+    fn with_value(mut self, span: (usize, usize)) -> Self {
+        self.head_value = Some(span);
         self
     }
 
@@ -125,6 +152,7 @@ pub fn build(src: &str, block: &BlockNode) -> Index {
     let mut index = Index::default();
     walk_block(block, (0, src.len()), &mut index);
     index.fill_signatures(src);
+    index.fill_docs(src);
     index
 }
 
@@ -137,6 +165,23 @@ pub fn build(src: &str, block: &BlockNode) -> Index {
 fn declaration_head(src: &str, decl: &Decl) -> String {
     if decl.implicit {
         return format!("self: {}", decl.owner.as_deref().unwrap_or("class"));
+    }
+    let one_line = |span: (usize, usize)| {
+        let text = &src[span.0.min(src.len())..span.1.min(src.len())];
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    // `let a, b = 1, 2` 的后几个名字：源码里隔着 `, 1, `，只能拼
+    if let Some(value) = decl.head_value {
+        return format!("{} = {}", decl.name, one_line(value));
+    }
+    // 有更窄的头就只用它，不再按 `;` / `{` 截
+    if let Some(span) = decl.head_span {
+        let head = one_line(span);
+        return if head.is_empty() || head == decl.name || head == format!("#{}", decl.name) {
+            String::new()
+        } else {
+            head
+        };
     }
     let end = decl.decl_span.1.min(src.len());
     let start = decl.decl_span.0.min(end);
@@ -159,6 +204,47 @@ fn declaration_head(src: &str, decl: &Decl) -> String {
     }
 }
 
+/// 紧挨在 `start` 所在行**上面**的连续 `---` 文档注释。
+///
+/// 规矩和别的语言一样：一行一条、必须紧贴声明（空行或普通 `--` 注释都会断开），
+/// `---` 后面的内容就是正文；`----` 这种装饰线不算。多行按原顺序拼起来。
+fn doc_above(src: &str, start: usize) -> Option<String> {
+    let start = start.min(src.len());
+    let line_start = src[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    // 声明在第一行：上面没有东西可挂
+    if line_start == 0 {
+        return None;
+    }
+
+    let mut lines: Vec<&str> = Vec::new();
+    let mut cursor = line_start; // 当前行的行首；每轮往上退一行
+    loop {
+        let nl = cursor - 1; // 上一行结尾的换行符
+        let prev_start = src[..nl].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let text = src[prev_start..nl].trim();
+        let Some(rest) = text.strip_prefix("---") else {
+            break;
+        };
+        // `----` / `---` 后面紧跟 `-` 的是装饰线，不当作文档
+        if rest.starts_with('-') {
+            break;
+        }
+        lines.push(rest.trim());
+        cursor = prev_start;
+        if prev_start == 0 {
+            break;
+        }
+    }
+
+    if lines.is_empty() {
+        return None;
+    }
+    lines.reverse();
+    let doc = lines.join("\n");
+    let doc = doc.trim();
+    (!doc.is_empty()).then(|| doc.to_string())
+}
+
 fn walk_block(block: &BlockNode, scope: (usize, usize), index: &mut Index) {
     for top in &block.node {
         walk_top(top, scope, index);
@@ -171,8 +257,8 @@ fn walk_top(top: &ast::TopNode, scope: (usize, usize), index: &mut Index) {
             decorators,
             name,
             args,
-            ret,
             body,
+            ..
         } => {
             index
                 .decls
@@ -180,14 +266,12 @@ fn walk_top(top: &ast::TopNode, scope: (usize, usize), index: &mut Index) {
             for d in decorators {
                 walk_expr(d, index);
             }
+            // 返回类型只是提示：类型系统还没实现，里面没有要索引的名字
             walk_args(args, body.span, index);
-            if let Some(ret) = ret {
-                walk_expr(ret, index);
-            }
             walk_block(body, body.span, index);
         }
         Top::Let { vars, values } => {
-            for (i, (attr, name, r#type)) in vars.iter().enumerate() {
+            for (i, (attr, name, _type)) in vars.iter().enumerate() {
                 // `let f = function() { … }` 绑的就是一个函数：按函数染，补全图标也才对
                 let is_fn = values
                     .as_ref()
@@ -198,12 +282,20 @@ fn walk_top(top: &ast::TopNode, scope: (usize, usize), index: &mut Index) {
                     (false, true) => DeclKind::Constant,
                     (false, false) => DeclKind::Variable,
                 };
-                index
-                    .decls
-                    .push(Decl::new(&name.node, kind, name.span, scope).at(top.span));
-                if let Some(t) = r#type {
-                    walk_expr(t, index);
+                let mut decl = Decl::new(&name.node, kind, name.span, scope).at(top.span);
+                // `let b, c = 2, 3`：整条语句当 `c` 的定义头会看不懂，只留自己那一段。
+                // 第一个名字能整段切（`b = 2`）；后面几个在源码里隔着 `, 2, `，
+                // 直接把值单独记下来拼成 `c = 3`。
+                if vars.len() > 1 {
+                    if let Some(v) = values.as_ref().and_then(|vs| vs.get(i)) {
+                        decl = if i == 0 {
+                            decl.head((name.span.0, v.span.1))
+                        } else {
+                            decl.with_value(v.span)
+                        };
+                    }
                 }
+                index.decls.push(decl);
             }
             if let Some(vs) = values {
                 for v in vs {
@@ -343,9 +435,11 @@ fn walk_top(top: &ast::TopNode, scope: (usize, usize), index: &mut Index) {
                     }
                     for (name, alias) in items {
                         let bind = alias.as_ref().unwrap_or(name);
-                        // 取出来的东西可能是函数也可能是表，用 Variable 更保守
+                        // 取出来的东西可能是函数也可能是表，用 Variable 更保守。
+                        // 定义头只框这一项（`x as y`），别把整条 import 当成它的签名。
                         let mut decl = Decl::new(&bind.node, DeclKind::Variable, bind.span, scope)
-                            .at(top.span);
+                            .at(top.span)
+                            .head((name.span.0, bind.span.1));
                         decl.origin = Some(module.clone());
                         index.decls.push(decl);
                     }
@@ -413,6 +507,26 @@ fn walk_top(top: &ast::TopNode, scope: (usize, usize), index: &mut Index) {
                 walk_block(body, branch_span, index);
             }
         }
+        // `match by`：分支值是普通表达式、没有模式绑定；`else` 也是一段块。
+        Top::MatchBy {
+            target,
+            by,
+            branches,
+            r#else,
+        } => {
+            walk_expr(target, index);
+            walk_expr(by, index);
+            for (value, guard, body) in branches {
+                walk_expr(value, index);
+                if let Some(guard) = guard {
+                    walk_expr(guard, index);
+                }
+                walk_block(body, body.span, index);
+            }
+            if let Some(body) = r#else {
+                walk_block(body, body.span, index);
+            }
+        }
     }
 }
 
@@ -463,11 +577,8 @@ fn walk_pattern(pattern: &ast::PatternNode, index: &mut Index) {
 /// 不做类型推导，只需要「哪儿还能出现新名字」——只有函数表达式会引入名字。
 fn walk_expr(e: &ast::ExprNode, index: &mut Index) {
     match &e.node {
-        ast::Expr::Function { args, ret, body } => {
+        ast::Expr::Function { args, body, .. } => {
             walk_args(args, body.span, index);
-            if let Some(ret) = ret {
-                walk_expr(ret, index);
-            }
             walk_block(body, body.span, index);
         }
         ast::Expr::Table(fields) => {
@@ -506,6 +617,8 @@ fn walk_expr(e: &ast::ExprNode, index: &mut Index) {
                 walk_expr(a, index);
             }
         }
+        // `obj:meth` 里的 `obj` 可能藏着匿名函数，方法名只是字符串
+        ast::Expr::Bind { target, .. } => walk_expr(target, index),
         ast::Expr::IfExpr {
             cond,
             then,
@@ -546,8 +659,8 @@ fn walk_member(
             is_static,
             name,
             args,
-            ret,
             body,
+            ..
         } => {
             let mut decl =
                 Decl::new(&name.node, DeclKind::Method, name.span, class_span).at(member.span);
@@ -558,9 +671,6 @@ fn walk_member(
                 walk_expr(d, index);
             }
             walk_args(args, body.span, index);
-            if let Some(ret) = ret {
-                walk_expr(ret, index);
-            }
             // 方法体里能直接写 `self`（Lua 的隐式首参），静态方法除外
             if !*is_static {
                 let mut imp = Decl::new("self", DeclKind::Parameter, name.span, body.span);
@@ -570,16 +680,11 @@ fn walk_member(
             }
             walk_block(body, body.span, index);
         }
-        Member::Attr {
-            var, r#type, value, ..
-        } => {
+        Member::Attr { var, value, .. } => {
             let mut decl =
                 Decl::new(&var.node, DeclKind::Property, var.span, class_span).at(member.span);
             decl.owner = Some(class.to_string());
             index.members.push(decl);
-            if let Some(t) = r#type {
-                walk_expr(t, index);
-            }
             if let Some(v) = value {
                 walk_expr(v, index);
             }
@@ -602,6 +707,16 @@ impl Index {
     fn fill_signatures(&mut self, src: &str) {
         for decl in self.decls.iter_mut().chain(self.members.iter_mut()) {
             decl.signature = declaration_head(src, decl);
+        }
+    }
+
+    /// 收取紧挨在声明上面的 `---` 文档注释。
+    fn fill_docs(&mut self, src: &str) {
+        for decl in self.decls.iter_mut().chain(self.members.iter_mut()) {
+            if decl.implicit {
+                continue;
+            }
+            decl.doc = doc_above(src, decl.decl_span.0);
         }
     }
 
@@ -1066,6 +1181,11 @@ pub const BUILTINS: &[Builtin] = &[
         name: "_G",
         kind: CompletionKind::Variable,
         detail: "table _G",
+    },
+    Builtin {
+        name: "_VERSION",
+        kind: CompletionKind::Constant,
+        detail: "string _VERSION  — 运行时版本（如 \"Lua 5.4\"）",
     },
     Builtin {
         name: "_sun",

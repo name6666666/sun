@@ -45,7 +45,7 @@ class Entity {
     }
 
     -- 掉出画面就没有再算下去的价值了
-    gone() -> bool {
+    gone() {
         return self.y > H + 80 || self.x < -120 || self.x > W + 120;
     }
 }

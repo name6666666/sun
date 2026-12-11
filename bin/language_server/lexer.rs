@@ -193,7 +193,11 @@ impl<'a> Scanner<'a> {
             if c == '#' {
                 let next = text[i + 1..].chars().next();
                 if next.is_some_and(is_ident_start) {
-                    let (j, _) = self.ident(i + 1);
+                    // 只推**一个** token：`#` 不进 span，但要标 escaped。
+                    // 早先这里借用了 `self.ident`（它自己会 push），结果 `#foo`
+                    // 同时留下「普通 foo」和「转义 foo」两个同位置 token，
+                    // 重命名算出两段重叠的编辑，客户端直接拒绝整个重命名。
+                    let j = self.ident_end(i + 1);
                     self.push_escaped(Kind::Ident, i + 1, j, true);
                     i = j;
                     continue;
@@ -301,8 +305,8 @@ impl<'a> Scanner<'a> {
         j
     }
 
-    /// 标识符。返回 `(结束位置, 是否关键字)`。
-    fn ident(&mut self, start: usize) -> (usize, bool) {
+    /// 标识符的结束位置（不推 token）。
+    fn ident_end(&self, start: usize) -> usize {
         let text = self.text;
         let mut j = start;
         loop {
@@ -311,6 +315,13 @@ impl<'a> Scanner<'a> {
                 _ => break,
             }
         }
+        j
+    }
+
+    /// 标识符。返回 `(结束位置, 是否关键字)`。
+    fn ident(&mut self, start: usize) -> (usize, bool) {
+        let text = self.text;
+        let j = self.ident_end(start);
         let word = &text[start..j];
         let kind = if is_keyword(word) {
             Kind::Keyword

@@ -206,12 +206,8 @@ _Atom: Expr = {
     "(" <Expr> ")" => <>.node,
     Ident => Expr::Var(<>.node.into()),
     "..." => Expr::Vararg,
-    <target:Atom> <args:ParenSeq<Expr>> => if let Expr::Bind{target, name} = target.node {
-        Expr::MethodCall{target, name, args}
-    } else {
-        Expr::Call{target: target.into(), args}
-    },
-    <target:Atom> ":" <name:Ident> !"=" => Expr::Bind{target: target.into(), name},
+    <target:Atom> <args:ParenSeq<Expr>> => Expr::Call{target: target.into(), args},
+    <target:Atom> ":" <name:Ident> <args:ParenSeq<Expr>> => Expr::MethodCall{target: target.into(), name, args},
     <t:Tmpl> => Expr::Tmpl{former: vec![], last: t},
     "raw" <t:RTmpl> => Expr::Tmpl{former: vec![], last: t},
     <begin:TmplBegin> <first:Expr> <rest:(<TmplMiddle> <Expr>)*> <last:TmplEnd> => Expr::Tmpl{
@@ -270,6 +266,7 @@ _PrefixOrAtom: Expr = {
     "raw" "oneofnonnegativeintborderorstrlenof" <PrefixOrAtom> => Expr::RawLen(<>.into()),
     "-" <PrefixOrAtom> => Expr::Neg(<>.into()),
     "~" <PrefixOrAtom> => Expr::BNot(<>.into()),
+    <target:Atom> ":" <name:Ident> => Expr::Bind{target: target.into(), name},
     _Atom
 }
 PrefixOrAtom = Node<_PrefixOrAtom>;

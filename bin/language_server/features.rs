@@ -11,9 +11,10 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use lsp_types::{
-    CompletionItem, CompletionItemKind, DocumentSymbol, GotoDefinitionResponse, Hover,
-    HoverContents, Location, MarkupContent, MarkupKind, PrepareRenameResponse, SemanticTokens,
-    SemanticTokensLegend, SymbolKind, TextEdit, Url, WorkspaceEdit,
+    CompletionItem, CompletionItemKind, CompletionTextEdit, DocumentSymbol,
+    GotoDefinitionResponse, Hover, HoverContents, Location, MarkupContent, MarkupKind,
+    PrepareRenameResponse, SemanticTokens, SemanticTokensLegend, SymbolKind, TextEdit, Url,
+    WorkspaceEdit,
 };
 
 use crate::analysis::Analysis;
@@ -50,6 +51,11 @@ pub fn semantic_tokens(analysis: &Analysis, src: &str) -> SemanticTokens {
 pub fn completion(analysis: &Analysis, src: &str, at: usize) -> Vec<CompletionItem> {
     let toks = &analysis.toks;
     let index = &analysis.index;
+
+    // 注释里只补文档注释符号（`--` → `---`），别把标识符候选倒进来
+    if let Some(items) = doc_comment_completion(analysis, src, at) {
+        return items;
+    }
 
     // 光标前面那个 token 是 `.` / `:` 就走成员补全。注意要先跳过「正在敲的
     // 半截标识符」：`obj.h|` 里紧挨着光标的是 `h`，再往前才是 `.`。
@@ -143,6 +149,49 @@ pub fn completion(analysis: &Analysis, src: &str, at: usize) -> Vec<CompletionIt
     refine(items, &prefix)
 }
 
+/// 光标在注释里时的补全。
+///
+/// 只认一种情况：行首刚敲完 `--`（还没写内容）——给一条 `---` 的候选，选中后
+/// 把这两个横线换成 `--- `，正文写上去就是文档注释，悬浮在符号上能看到。
+/// 其它注释位置返回空表：注释里不该冒出变量名。
+///
+/// 返回 `None` 表示「光标不在注释里」，交给正常补全。
+fn doc_comment_completion(
+    analysis: &Analysis,
+    src: &str,
+    at: usize,
+) -> Option<Vec<CompletionItem>> {
+    let toks = &analysis.toks;
+    let comment = toks
+        .iter()
+        .find(|t| t.kind == Kind::Comment && t.span.0 < at && at <= t.span.1)?;
+
+    // 只认行首的 `--`：前面除了空白不能有别的东西
+    let line_start = src[..comment.span.0]
+        .rfind('\n')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    if !src[line_start..comment.span.0].trim().is_empty() {
+        return Some(Vec::new());
+    }
+    // 刚敲完两个横线才提示；已经写了 `---` 或正文就不用再补
+    if &src[comment.span.0..at] != "--" {
+        return Some(Vec::new());
+    }
+
+    Some(vec![CompletionItem {
+        label: "---".to_string(),
+        kind: Some(CompletionItemKind::SNIPPET),
+        detail: Some("文档注释：紧贴在声明上面，悬浮符号时显示".to_string()),
+        filter_text: Some("--".to_string()),
+        text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+            range: analysis.lines.range(src, (comment.span.0, at)),
+            new_text: "--- ".to_string(),
+        })),
+        ..Default::default()
+    }])
+}
+
 /// 按前缀过滤 + 去重：同名只留先出现的那个（局部变量 > 标准库 > 关键字）。
 fn refine(items: Vec<CompletionItem>, prefix: &str) -> Vec<CompletionItem> {
     let mut out: Vec<CompletionItem> = Vec::with_capacity(items.len());
@@ -192,6 +241,11 @@ fn decl_at<'a>(
 /// 第 `i` 个（标识符）token 指向哪个声明。
 fn decl_for<'a>(analysis: &'a Analysis, src: &str, i: usize) -> Option<&'a Decl> {
     let token = &analysis.toks[i];
+    // 先认「这就是某条声明本身」：类字段、枚举成员这些名字不在作用域链里，
+    // 只有精确的 span 能把它们认出来（不然悬浮在 `hp = 1` 上一片空白）。
+    if let Some(decl) = analysis.index.by_span(token.span) {
+        return Some(decl);
+    }
     let name = token.text(src);
     if lexer::after_dot(&analysis.toks, src, i) {
         analysis.index.resolve_member(name, token.span.0)
@@ -441,21 +495,27 @@ fn ident_hover(analysis: &Analysis, src: &str, i: usize) -> Option<(String, (usi
     None
 }
 
-/// 本地声明的悬浮：定义头的源码 + 归属信息。
+/// 本地声明的悬浮：定义头的源码 + 文档注释 + 归属信息。
 fn decl_markdown(decl: &Decl, escaped: bool) -> String {
     let mut out = fenced(&decl.detail());
+
+    // 紧贴在声明上面的 `---` 文档注释，原样放进来（允许用户写 markdown）
+    if let Some(doc) = &decl.doc {
+        out.push_str("\n\n");
+        out.push_str(doc);
+    }
 
     let mut facts: Vec<String> = vec![format!("`{}`", decl.kind.keyword())];
     if let Some(owner) = &decl.owner {
         facts.push(format!("属于 `{owner}`"));
     }
     if let Some(module) = &decl.origin {
-        facts.push(format!("来自 `import {module}`"));
+        facts.push(format!("来自模块 `{module}`"));
     }
     out.push_str("\n\n");
     out.push_str(&facts.join(" · "));
     if escaped {
-        out.push_str("\n\n`#` 前缀：这个名字本身是关键字，`#` 是让它能当标识符用的逃生写法。");
+        out.push_str("\n\n`#` 前缀：转义写法，`#` 后面的名字按普通标识符算（用来避开关键字，如 `#if`；生成的 Lua 里不带 `#`）。");
     }
     out
 }

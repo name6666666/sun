@@ -20,6 +20,11 @@
 		"comments": {
 			"patterns": [
 				{
+					"name": "comment.line.documentation.sun",
+					"match": "---(?!--).*$",
+					"comment": "`---` 文档注释：紧贴在声明上面，hover 时浮出来（`----` 是装饰线，不算）"
+				},
+				{
 					"name": "comment.line.double-dash.sun",
 					"match": "--.*$"
 				}
@@ -41,11 +46,11 @@
 				},
 				{
 					"name": "constant.language.sun",
-					"match": "\\b(true|false|nil)\\b"
+					"match": "\\b(true|false|nil|_VERSION)\\b"
 				},
 				{
 					"name": "variable.language.sun",
-					"match": "\\b(self|_G|_sun|_SunArray|_SunIsof)\\b"
+					"match": "\\b(self|_G|_sun|_SunArray|_SunEnum|_SunIsof)\\b"
 				}
 			]
 		},

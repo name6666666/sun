@@ -50,13 +50,16 @@ pub const KEYWORDS: &[Keyword] = &[
         name: "function",
         title: "定义函数",
         syntax: "[ @装饰器 ] function 名字(形参) [ -> 返回类型 ] { 函数体 }",
-        body: "具名函数。形参可以带类型标注 `名字: 类型`、默认值 `= 值`、可选标记 `名字?`；\n\
+        body: "具名函数。形参可以带默认值 `= 值`、可选标记 `名字?`；\n\
                `...` 是变长参数，只能放最后，在函数里当值用（要把多个值透传下去就写 `f(...)`）。\n\
+               **类型注解（`名字: 类型`、`-> 返回类型`）语法里留了位置，但类型解析还没实现**，\n\
+               现在写会解析失败——暂时别写。\n\
                不写名字就是**匿名函数表达式**：`let f = function(a) { return a; };`，一样是值。\n\
-               `->` 后面只是返回类型提示，不进生成的 Lua。\n\
+               要闭包不一定写 `function`：`对象:方法`（**不带括号**）就是绑好接收者的闭包，\n\
+               详见 `class`。\n\
                `@装饰器` 按**逆序**套在函数外面：`@a @b function f` 得到 `a(b(f))`，\n\
                离函数最近的先执行（和 Python 一致），所以装饰器要写成「接收函数、返回函数」。",
-        example: "function damage(hp, amount = 10) -> number {\n    return hp - amount;\n}\n\nlet twice = function(x) {\n    return x * 2;\n};\n\n@memoize\nfunction fib(n) {\n    return n if n < 2 else fib(n - 1) + fib(n - 2);\n}",
+        example: "function damage(hp, amount = 10) {\n    return hp - amount;\n}\n\nlet twice = function(x) {\n    return x * 2;\n};\n\n@memoize\nfunction fib(n) {\n    return n if n < 2 else fib(n - 1) + fib(n - 2);\n}",
     },
     Keyword {
         name: "return",
@@ -72,7 +75,7 @@ pub const KEYWORDS: &[Keyword] = &[
     Keyword {
         name: "let",
         title: "声明局部变量",
-        syntax: "let [ const | defer ] 名字 [ : 类型 ] , ... [ = 值, ... ] ;",
+        syntax: "let [ const | defer ] 名字 , ... [ = 值, ... ] ;",
         body: "声明局部变量，可见范围是它所在的那个块。可以一次声明多个（逗号分隔），\n\
                **整条语句只有一个 `=`**，右边的值按位置一一对应：`let a, b = 1, 2;`。\n\
                所以不能每个名字各带初值（`let a = 1, b = 2;` 不合法），要各自初始化就\n\
@@ -81,7 +84,7 @@ pub const KEYWORDS: &[Keyword] = &[
                `const` 之后再赋值是编译期错误；`defer` 在离开作用域时自动关闭（必须在\n\
                声明时给值）。\n\
                内层块里的同名 `let` 会遮蔽外层，两个是不同的变量。",
-        example: "let hp = 100;\nlet mp: number = 50;\nlet x, y = 1, 2;\nlet const MAX, MIN = 999, 0;\ndo {\n    let hp = 1;\n    print(hp);\n}",
+        example: "let hp = 100;\nlet mp = 50;\nlet x, y = 1, 2;\nlet const MAX, MIN = 999, 0;\ndo {\n    let hp = 1;\n    print(hp);\n}",
     },
     Keyword {
         name: "break",
@@ -295,9 +298,9 @@ pub const KEYWORDS: &[Keyword] = &[
     },
     Keyword {
         name: "by",
-        title: "步长 / 错误处理器",
-        syntax: "for i = 起点 -> 终点 by 步长      catch e by 处理器",
-        body: "两个不相干的位置，都用这个词：\n\
+        title: "步长 / 错误处理器 / 自定义匹配",
+        syntax: "for i = 起点 -> 终点 by 步长      catch e by 处理器      match 值 by 函数 { … }",
+        body: "三个不相干的位置，都用这个词：\n\
                * **数值 `for` 的步长**。省略时是 1；可以负数倒着走（`by -1`）、可以小数\n\
                  （`by 0.25`）、步长 0 是死循环。起止都包含（步长能整除时）。\n\
                  降级成 Lua `for i = 起, 止, 步`，三者在进入循环前各求值一次。\n\
@@ -306,8 +309,14 @@ pub const KEYWORDS: &[Keyword] = &[
                  它收到原始错误值，必须返回一个值——**catch 变量拿到的正是这个返回值**，\n\
                  不是原始错误。所以 `by debug.traceback` 之后 `e` 是一段带栈的字符串，\n\
                  想拿原始错误就别加 `by`。处理器自己再出错时，`e` 会是\n\
-                 `\"error in error handling\"`。",
-        example: "for i = 10 -> 0 by -1 {\n    print(i);\n}\n\ntry {\n    boom();\n} catch e by debug.traceback {\n    print(e);\n}",
+                 `\"error in error handling\"`。\n\
+               * **`match 值 by 函数 { … }` 的比较函数**。`函数` 在进入 match 时求值一次；\n\
+                 每条分支写的是**普通表达式**，自上而下逐条求值 `函数(值, 分支表达式)`\n\
+                 ——**目标是第一个参数**，和 `值 == 分支` 的左右顺序一致。返回真就算命中，\n\
+                 命中后后面的分支连表达式都不求（懒求值）。分支**不绑定名字**（不是模式），\n\
+                 要兜底写 `else { … }`；`else` 是一条都没命中时才跑，里面的\n\
+                 `return` / `break` / `continue` 和普通块一样是原生行为。",
+        example: "for i = 10 -> 0 by -1 {\n    print(i);\n}\n\nlet near = function(a, b) {\n    return a - b < 2 && b - a < 2;\n};\n\nmatch 10 by near {\n    9 {\n        print(\"差不多是 9\");\n    }\n    42 if false {\n        print(\"守卫挡住\");\n    }\n} else {\n    print(\"都不像\");\n}",
     },
     Keyword {
         name: "class",
@@ -316,6 +325,12 @@ pub const KEYWORDS: &[Keyword] = &[
         body: "类就是普通表 + 元表。成员两种：\n\
                * 字段：`名字 [ : 类型 ] [ = 初值 ] ;` —— **分号不能省**；\n\
                * 方法：`名字(形参) [ -> 返回类型 ] { … }` —— 不写分号。\n\
+               类型注解（`: 类型` / `-> 类型`）语法里留了位置，但**类型解析还没实现**，\n\
+               现在写会解析失败——暂时别写。\n\
+               \n\
+               方法引用：`对象:方法`（**不带括号**）得到把 `对象` 绑好的闭包，等价于\n\
+               `function(...) { return 对象:方法(...); }`，接收者只在绑定时求值一次；\n\
+               带括号的 `对象:方法(...)` 仍是普通方法调用。\n\
                `static` 修饰的属于类本身（不占实例字段，静态方法没有隐式 `self`）。\n\
                实例方法自动补一个隐式 `self` 形参，调用写 `obj:method(...)`。\n\
                构造走 `类名.new(...)`：建一张元表为类表的空表 → 跑字段初值（父类的先、\n\
@@ -326,7 +341,7 @@ pub const KEYWORDS: &[Keyword] = &[
                `@装饰器` 套在**类本身**上（和函数装饰器同一套写法与顺序），拿到类表、\n\
                返回的东西再赋回类名；装饰单个方法就写在那方法前面。\n\
                成员不能叫 `new`（构造入口）或 `__index`（实例索引链），编译期报错。",
-        example: "class Entity {\n    hp = 100;\n    static count = 0;\n\n    init(hp) {\n        self.hp = hp;\n    }\n\n    update(dt) {\n        self.hp -= dt;\n    }\n\n    static spawn() -> Entity {\n        Entity.count += 1;\n        return Entity.new(100);\n    }\n}\n\nlet e = Entity.new(50);",
+        example: "class Entity {\n    hp = 100;\n    static count = 0;\n\n    init(hp) {\n        self.hp = hp;\n    }\n\n    update(dt) {\n        self.hp -= dt;\n    }\n\n    static spawn() {\n        Entity.count += 1;\n        return Entity.new(100);\n    }\n}\n\nlet e = Entity.new(50);",
     },
     Keyword {
         name: "throw",
@@ -449,7 +464,7 @@ pub const KEYWORDS: &[Keyword] = &[
     Keyword {
         name: "match",
         title: "按模式分支",
-        syntax: "match 目标 { 模式 [ if 守卫 ] { … }  … }",
+        syntax: "match 目标 { 模式 [ if 守卫 ] { … }  … }   /   match 目标 by 函数 { 表达式 [ if 守卫 ] { … }  … } [ else { … } ]",
         body: "把 `目标` 求值**一次**，然后从上往下试每一条分支，第一条成立的就执行它的块；\n\
                全都不成立就什么也不做（**没有 `else`**，兜底写变量模式 `x { … }`）。\n\
                一条分支都不写（`match 值 { }`）时整条语句**什么也不生成**，连目标都\n\
@@ -481,7 +496,11 @@ pub const KEYWORDS: &[Keyword] = &[
                守卫失败**继续试下一条分支**（不是就此放弃整个 `match`）。\n\
                绑定的名字只在**那条分支的块**里可见，是普通局部变量（可赋值、可遮蔽\n\
                外层同名变量）；同一个模式里绑两次同名是编译期错误。\n\
-               分支体**不是闭包**：`return` / `break` / `continue` 作用在外层，和 `if` 一样。",
+               分支体**不是闭包**：`return` / `break` / `continue` 作用在外层，和 `if` 一样。\n\
+               \n\
+               另有一种 **`match 值 by 函数 { 表达式 [ if 守卫 ] { … } } else { … }`**：\n\
+               判定不靠内置模式，而是逐条调用 `函数(值, 表达式)`，返回真就算命中；\n\
+               分支不绑定名字，兜底用 `else`。详见 `by`。",
         example: "class Error { message = \"\"; }\n\nlet shape = { kind = \"circle\", r = 2 };\nlet nums = [10, 20, 30];\nlet msg = \"quit\";\n\nmatch shape {\n    { kind, r } if r > 1 {\n        print(\"大圆\", kind, r);\n    }\n    { kind } {\n        print(\"有 kind\", kind);\n    }\n    other {\n        print(\"不是带 kind 的表\");\n    }\n}\n\nmatch nums {\n    [first, second] {\n        print(first, second);\n    }\n    other {\n        print(\"不是数组\");\n    }\n}\n\nmatch msg {\n    == \"quit\" {\n        print(\"退出\");\n    }\n    isof Error {\n        print(\"出错\");\n    }\n    text {\n        print(\"其它\", text);\n    }\n}",
     },
 ];

@@ -37,11 +37,17 @@ pub const TOKEN_TYPES: &[SemanticTokenType] = &[
     SemanticTokenType::OPERATOR,
 ];
 
+/// 修饰符表。下标就是协议位（`token_modifiers_bitset` 的第 n 位）。
+/// 目前只有一个：`readonly`——常量用它拿「常量色」。
+pub const TOKEN_MODIFIERS: &[SemanticTokenModifier] = &[SemanticTokenModifier::READONLY];
+
+const MOD_READONLY: u32 = 1 << 0;
+
 /// 注册给客户端的 legend（`initialize` 里报，之后不能再变）。
 pub fn legend() -> SemanticTokensLegend {
     SemanticTokensLegend {
         token_types: TOKEN_TYPES.to_vec(),
-        token_modifiers: Vec::<SemanticTokenModifier>::new(),
+        token_modifiers: TOKEN_MODIFIERS.to_vec(),
     }
 }
 
@@ -56,6 +62,15 @@ fn type_of(kind: DeclKind) -> u32 {
         DeclKind::Variable | DeclKind::Constant | DeclKind::Label => 6,
         DeclKind::Parameter => 7,
         DeclKind::Property => 8,
+    }
+}
+
+/// 常量没有单独的 token 类型（LSP 的类型表里没有 `constant`），标准做法是
+/// `variable` + `readonly` 修饰符：主题按 `variable.readonly` 上色，就是常量色。
+fn modifiers_of(kind: DeclKind) -> u32 {
+    match kind {
+        DeclKind::Constant => MOD_READONLY,
+        _ => 0,
     }
 }
 
@@ -80,38 +95,53 @@ const T_COMMENT: u32 = 12;
 /// 的类型，而 `$` 本来就是语法标记，借它的颜色最稳、也最显眼。
 const T_INTERP: u32 = T_KEYWORD;
 
+/// 字符串里的转义（`\n`、`\\`、`\"`……）也用关键字的颜色。
+///
+/// LSP 没有「转义」这一档，`operator` 在不少主题里根本不配色（会退回默认前景色，
+/// 等于白染）。转义本来就是串里的语法标记，和模板的 `$` 一样借 keyword 最稳。
+const T_ESCAPE: u32 = T_KEYWORD;
+
 /// 生成一份文档的全部 token（已经做过 delta 编码）。
 pub fn build(src: &str, toks: &[Token], index: &Index, lines: &LineIndex) -> Vec<SemanticToken> {
-    let mut flat: Vec<(u32, u32, u32, u32)> = Vec::new();
+    // (行, 列, 长度, 类型, 修饰符位)
+    let mut flat: Vec<(u32, u32, u32, u32, u32)> = Vec::new();
 
     for (i, t) in toks.iter().enumerate() {
-        let ty = match t.kind {
+        let (ty, mods) = match t.kind {
             Kind::Punct => continue,
-            Kind::Keyword => T_KEYWORD,
-            Kind::Str | Kind::Tmpl => T_STRING,
-            Kind::Interp => T_INTERP,
-            Kind::Number => T_NUMBER,
-            Kind::Comment => T_COMMENT,
+            Kind::Keyword => (T_KEYWORD, 0),
+            // 字符串要再切一刀：转义序列单独发一个 token（见 `string_pieces`）
+            Kind::Str | Kind::Tmpl => (T_STRING, 0),
+            Kind::Interp => (T_INTERP, 0),
+            Kind::Number => (T_NUMBER, 0),
+            Kind::Comment => (T_COMMENT, 0),
             Kind::Ident => classify(src, toks, index, i),
         };
 
+        let pieces: Vec<(usize, usize, u32)> = match t.kind {
+            Kind::Str | Kind::Tmpl => string_pieces(src, t.span),
+            _ => vec![(t.span.0, t.span.1, ty)],
+        };
+
         // 跨行的 token 按行切开；单行 token 只会走一轮
-        for (start, end) in per_line(src, t.span, lines) {
-            let pos = lines.position(src, start);
-            let len = utf16_len(&src[start..end]);
-            if len == 0 {
-                continue;
+        for (start, end, piece_type) in pieces {
+            for (start, end) in per_line(src, (start, end), lines) {
+                let pos = lines.position(src, start);
+                let len = utf16_len(&src[start..end]);
+                if len == 0 {
+                    continue;
+                }
+                flat.push((pos.line, pos.character, len, piece_type, mods));
             }
-            flat.push((pos.line, pos.character, len, ty));
         }
     }
 
-    flat.sort_by_key(|(line, ch, _, _)| (*line, *ch));
+    flat.sort_by_key(|(line, ch, _, _, _)| (*line, *ch));
 
     let mut data = Vec::with_capacity(flat.len());
     let mut last_line = 0u32;
     let mut last_char = 0u32;
-    for (line, ch, length, token_type) in flat {
+    for (line, ch, length, token_type, token_modifiers_bitset) in flat {
         let delta_line = line - last_line;
         let delta_start = if delta_line == 0 { ch - last_char } else { ch };
         data.push(SemanticToken {
@@ -119,7 +149,7 @@ pub fn build(src: &str, toks: &[Token], index: &Index, lines: &LineIndex) -> Vec
             delta_start,
             length,
             token_type,
-            token_modifiers_bitset: 0,
+            token_modifiers_bitset,
         });
         last_line = line;
         last_char = ch;
@@ -127,37 +157,82 @@ pub fn build(src: &str, toks: &[Token], index: &Index, lines: &LineIndex) -> Vec
     data
 }
 
+/// 把一个字符串/模板文本段切成「普通文本」和「转义序列」两类片段。
+///
+/// LeXer 已经把 `\` + 下一个字符当成一个整体（[`Kind::Str`] 的 span 含引号，
+/// 模板段不含定界符）；这里只负责找反斜杠：
+///
+/// * 文本片段 → `STRING`；
+/// * `\` 连同它后面的一个字符 → `T_ESCAPE`。
+///
+/// `\` + 换行是**续行**：只把反斜杠本身标成转义（和 TextMate 的 `\\.` 一致），
+/// 换行留给 `per_line` 去切，免得 token 跨行。
+fn string_pieces(src: &str, span: (usize, usize)) -> Vec<(usize, usize, u32)> {
+    let mut out = Vec::new();
+    let end = span.1.min(src.len());
+    let mut i = span.0;
+    let mut run = i;
+    while i < end {
+        let c = src[i..].chars().next().expect("非空切片");
+        if c != '\\' {
+            i += c.len_utf8();
+            continue;
+        }
+        if run < i {
+            out.push((run, i, T_STRING));
+        }
+        let mut esc_end = i + 1;
+        if let Some(next) = src[esc_end..end].chars().next() {
+            if next != '\n' && next != '\r' {
+                esc_end += next.len_utf8();
+            }
+        }
+        out.push((i, esc_end.min(end), T_ESCAPE));
+        i = esc_end.min(end);
+        run = i;
+    }
+    if run < end {
+        out.push((run, end, T_STRING));
+    }
+    out
+}
+
 /// 标识符是「什么」。顺序很重要：定义处 > 成员位置 > 作用域解析 > 兜底。
-fn classify(src: &str, toks: &[Token], index: &Index, i: usize) -> u32 {
+fn classify(src: &str, toks: &[Token], index: &Index, i: usize) -> (u32, u32) {
     let t = &toks[i];
     let name = t.text(src);
 
     if let Some(decl) = index.by_span(t.span) {
-        return type_of(decl.kind);
+        return (type_of(decl.kind), modifiers_of(decl.kind));
     }
     if after_dot(toks, src, i) {
         return match index.resolve_member(name, t.span.0) {
-            Some(decl) => type_of(decl.kind),
+            Some(decl) => (type_of(decl.kind), modifiers_of(decl.kind)),
             // 没有对应声明（外部 Lua 对象）就按「方法 / 属性」猜
-            None if followed_by_call(toks, src, i) => T_METHOD,
-            None => T_PROPERTY,
+            None if followed_by_call(toks, src, i) => (T_METHOD, 0),
+            None => (T_PROPERTY, 0),
         };
     }
     if let Some(decl) = index.resolve(name, t.span.0) {
-        return type_of(decl.kind);
+        return (type_of(decl.kind), modifiers_of(decl.kind));
     }
     // 全局：Lua 标准库 + 编译器注入的 `_sun` / `_SunArray` / `_SunEnum`。它们在源码里没有声明，
     // 但补全/悬浮都认，染色也得跟上——`_SunArray` 该是类色，不是一片变量色。
     if let Some(builtin) = symbols::builtin(name) {
-        return builtin_type(builtin.kind);
+        let mods = if builtin.kind == CompletionKind::Constant {
+            MOD_READONLY
+        } else {
+            0
+        };
+        return (builtin_type(builtin.kind), mods);
     }
     // 认不出来的标识符：后面紧跟 `(` 就按函数染——`print(...)`、`require(...)`、
     // 别的文件里 import 进来的函数都落这一档，至少让人一眼看出「这是个调用」。
     // 其余（`love`、`math` 这类外部表、拼错的名字）按变量处理，别乱猜成函数。
     if followed_by_call(toks, src, i) {
-        T_FUNCTION
+        (T_FUNCTION, 0)
     } else {
-        T_VARIABLE
+        (T_VARIABLE, 0)
     }
 }
 
