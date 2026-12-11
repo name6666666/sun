@@ -255,8 +255,7 @@ pub enum Top {
     },
     Match {
         target: ExprNode,
-        branches: Vec<(PatternNode, Block)>,
-        r#else: Option<Block>
+        branches: Vec<(PatternNode, Option<ExprNode>, BlockNode)>,
     }
 }
 
@@ -265,6 +264,7 @@ pub type PatternNode = Node<Pattern>;
 pub enum Pattern {
     Table(Vec<(ExprNode, StringNode)>),
     Array(Vec<StringNode>),
+    Var(String),
     Eq(Expr),
     Isof(Expr),
     RawEq(Expr),

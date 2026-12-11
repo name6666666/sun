@@ -384,24 +384,21 @@ _Top: Top = {
     "enum" <name:Ident> <members:BraceSeq<(<Ident> <("=" <@L> <NUMBER> <@R>)?>)>> => Top::Enum{name, members: members.into_iter().map(|x| {
         (x.0, x.1.map(|s| Node{node: s.1.into(), span: (s.0, s.2)}))
     }).collect()},
-    "match" <target:Expr> "{" <branches:MatchBranch*> <r#else:MatchElse?> "}" => Top::Match{target, branches, r#else}
+    "match" <target:Expr> "{" <branches:MatchBranch*> "}" => Top::Match{target, branches, r#else}
 }
 Top = Node<_Top>;
 
-MatchBranch: (PatternNode, Block) = {
-    <p:Pattern> "->" <b:Block> => (p, b.node)
-}
-
-MatchElse: Block = {
-    "else" <b:Block> => b.node
+MatchBranch: (PatternNode, Option<ExprNode>, BlockNode) = {
+    <p:Pattern> <cond:("if" <OpExpr5>)?> <b:Block> => (p, cond, b)
 }
 
 _Pattern: Pattern = {
-    "isof" <Expr> => Pattern::Isof(<>.node),
-    "==" <Expr> => Pattern::Eq(<>.node),
-    "raw" "==" <Expr> => Pattern::RawEq(<>.node),
+    "isof" <OpExpr5> => Pattern::Isof(<>.node),
+    "==" <OpExpr5> => Pattern::Eq(<>.node),
+    "raw" "==" <OpExpr5> => Pattern::RawEq(<>.node),
     SquareSeq<Ident> => Pattern::Array(<>),
-    BraceSeq<_TablePatterInner> => Pattern::Table(<>)
+    BraceSeq<_TablePatterInner> => Pattern::Table(<>),
+    Ident => Pattern::Var(<>.node)
 }
 Pattern = Node<_Pattern>;
 
