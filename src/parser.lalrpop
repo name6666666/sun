@@ -206,8 +206,8 @@ _Atom: Expr = {
     "(" <Expr> ")" => <>.node,
     Ident => Expr::Var(<>.node.into()),
     "..." => Expr::Vararg,
-    <target:Atom> <args:ParenSeq<Expr>> => if let Expr::Bind{target, name} = target {
-        Expr::MethodCall{target: target.into(), name, args}
+    <target:Atom> <args:ParenSeq<Expr>> => if let Expr::Bind{target, name} = target.node {
+        Expr::MethodCall{target, name, args}
     } else {
         Expr::Call{target: target.into(), args}
     },
@@ -343,7 +343,7 @@ _Top: Top = {
         decorators, name, args, ret, body
     },
     "let" <vars:Seq<(Attr? Ident (":" <Type>)?)>> <values:("=" <Seq<Expr>>)?> ";" => Top::Let{vars, values},
-    <first:(Attr Ident (":" <Type>)?)> <vars:("," <Seq<(Attr? Ident (":" <Expr>)?)>>)?> <values:("=" <Seq<Expr>>)?> ";" => Top::Let{
+    <first:(Attr Ident (":" <Type>)?)> <vars:("," <Seq<(Attr? Ident (":" <Type>)?)>>)?> <values:("=" <Seq<Expr>>)?> ";" => Top::Let{
         vars: {
             let (a, b, c) = first;
             let mut vec = vec![(Some(a), b, c)];
@@ -393,13 +393,12 @@ _Top: Top = {
     "enum" <name:Ident> <members:BraceSeq<(<Ident> <("=" <@L> <NUMBER> <@R>)?>)>> => Top::Enum{name, members: members.into_iter().map(|x| {
         (x.0, x.1.map(|s| Node{node: s.1.into(), span: (s.0, s.2)}))
     }).collect()},
-    "match" <target:Expr> "{" <branches:MatchBranch*> "}" => Top::Match{target, branches}
+    "match" <target:Expr> "{" <branches:(<Pattern> <("if" <OpExpr5>)?> <Block>)*> "}" => Top::Match{target, branches},
+    "match" <target:Expr> "by" <by:Expr> "{" <branches:(<OpExpr5> <("if" <OpExpr5>)?> <Block>)*> "}" => Top::MatchBy{
+        target, by, branches
+    },
 }
 Top = Node<_Top>;
-
-MatchBranch: (PatternNode, Option<ExprNode>, BlockNode) = {
-    <p:Pattern> <cond:("if" <OpExpr5>)?> <b:Block> => (p, cond, b)
-}
 
 _Pattern: Pattern = {
     "isof" <OpExpr5> => Pattern::Isof(<>.node),

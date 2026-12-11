@@ -278,7 +278,12 @@ pub enum Top {
     Match {
         target: ExprNode,
         branches: Vec<(PatternNode, Option<ExprNode>, BlockNode)>,
-    }
+    },
+    MatchBy {
+        target: ExprNode,
+        by: ExprNode,
+        branches: Vec<(ExprNode, Option<ExprNode>, BlockNode)>,
+    },
 }
 
 pub type PatternNode = Node<Pattern>;
