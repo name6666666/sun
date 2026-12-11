@@ -227,7 +227,8 @@ pub const KEYWORDS: &[Keyword] = &[
         body: "语句形式是条件分支：`else if` 可以接任意多段，最后可选的 `else` 兜底。\n\
                **整条链只生成一个 Lua `if`**：每段 `else if` 是它的 `elseif`，不会写成\n\
                `else` 里再套一层 `if`。`else` 后面也不一定非得是块——`if` / `match` /\n\
-               `match by` 都能直接挂上去（见 `else`），整条链照样摊平。\n\
+               `match by` 都能直接挂上去（见 `else`），整条链照样摊平。整串里只可能\n\
+               跑一支：`elseif` 的条件按顺序试，第一条成立就进去，后面的不再求值。\n\
                另有一个**表达式**形式：`a if 条件 else b`，取值时二选一（`else` 必须写）。\n\
                表达式形式降级成一个立即调用的闭包，只求值被选中的那个分支，语义没问题，\n\
                但热路径上多一层函数调用——性能敏感的循环里还是用语句 + 变量\n\
@@ -244,9 +245,13 @@ pub const KEYWORDS: &[Keyword] = &[
                `match by`**——这就是「嫁接」：怎么接都行，`else match …` 的 `else` 里还能\n\
                再来一条 `if … else if …`。\n\
                \n\
-               生成的 Lua 会**摊平**：`else if` 变成同一条 `if` 的 `elseif`，不会出现\n\
-               `else` 里再套一层 `if`。`match` / `match by` 的 `else` 同理，守卫是内部\n\
-               那个「还没匹配」的标志，所以整条链仍然只有一层 `if`。\n\
+               生成的 Lua 会**摊平一条 `if … elseif … else … end`**：`else if` 就是下一个\n\
+               `elseif`，`match` 的分支也是——`elseif` 只走第一支成立的，所以一整个\n\
+               串**不可能命中多个分支**，也不再需要「已匹配」标志。\n\
+               \n\
+               唯一摊不平的是 `else match …` / `else match by …`：它们的目标要等\n\
+               前面全不成立才求值，而那是语句、塞不进 `elseif` 的条件里，于是整段落\n\
+               进 `else` 块——但它自己又是一条摊平的 `if` 链，不会退回多条独立 `if`。\n\
                \n\
                注意 `match` 的**任意匹配**（变量模式 `名字`，不带守卫）和 `else` 是冲突的：\n\
                它无条件成立，`else` 就成了死代码，编译器当场报错。\n\
@@ -330,7 +335,12 @@ pub const KEYWORDS: &[Keyword] = &[
                  ——**目标是第一个参数**，和 `值 == 分支` 的左右顺序一致。返回真就算命中，\n\
                  命中后后面的分支连表达式都不求（懒求值）。分支**不绑定名字**（不是模式），\n\
                  要兜底写 `else { … }`；`else` 是一条都没命中时才跑，里面的\n\
-                 `return` / `break` / `continue` 和普通块一样是原生行为。",
+                 `return` / `break` / `continue` 和普通块一样是原生行为。\n\
+                 \n\
+                 **目标可以省略**：`match by 函数 { … }` 里函数只收**一个**参数——分支值\n\
+                 （`函数(分支表达式)`）。适合匹配条件本身就是值的场合（`match by isEven\n\
+                 { 2 { … } 4 { … } }`）；要拿外面的东西当基准，就用带目标的形态，或者\n\
+                 让函数自己把它闭包进去。两种形态生成同一条 `if` 链，只差参数个数。",
         example: "for i = 10 -> 0 by -1 {\n    print(i);\n}\n\nlet near = function(a, b) {\n    return a - b < 2 && b - a < 2;\n};\n\nmatch 10 by near {\n    9 {\n        print(\"差不多是 9\");\n    }\n    42 if false {\n        print(\"守卫挡住\");\n    }\n} else {\n    print(\"都不像\");\n}",
     },
     Keyword {
@@ -479,7 +489,8 @@ pub const KEYWORDS: &[Keyword] = &[
     Keyword {
         name: "match",
         title: "按模式分支",
-        syntax: "match 目标 { 模式 [ if 守卫 ] { … }  … } [ else … ]   /   match 目标 by 函数 { 表达式 [ if 守卫 ] { … }  … } [ else … ]",
+        syntax: "match 目标 { 模式 [ if 守卫 ] { … }  … } [ else … ]\n\
+                 /   match [目标] by 函数 { 表达式 [ if 守卫 ] { … }  … } [ else … ]",
         body: "把 `目标` 求值**一次**，然后从上往下试每一条分支，第一条成立的就执行它的块；\n\
                全都不成立时：有 `else` 就跑 `else`，没有就什么也不做（兜底也可以写\n\
                变量模式 `x { … }`，但那样就别再写 `else` 了，见下）。\n\
@@ -514,16 +525,18 @@ pub const KEYWORDS: &[Keyword] = &[
                外层同名变量）；同一个模式里绑两次同名是编译期错误。\n\
                分支体**不是闭包**：`return` / `break` / `continue` 作用在外层，和 `if` 一样。\n\
                \n\
-               **`else`**：一条都没命中时跑，降级成「`if not 已匹配 then else 体 end`」。\n\
-               它后面还能接 `if` / `match` / `match by`（见 `else`），而且会摊平成\n\
-               `elseif`，不会往里套一层。\n\
+               **`else`**：一条都没命中时跑。它和分支一起收进**同一条** Lua\n\
+               `if … elseif … else … end`：每条分支是一个 `elseif`，`else` 就是链尾——\n\
+               `elseif` 只走第一支成立的，所以「中多个分支」在结构上就不可能。\n\
+               `else` 后面还能接 `if` / `match` / `match by`（见 `else`），接着摊平。\n\
                注意 `else` 和**变量模式**（任意匹配）是冲突的：变量模式不带守卫就无条件\n\
                成立，`else` 永远走不到，编译器直接报错——要么删 `else`，要么给那条分支\n\
                补个守卫。\n\
                \n\
                另有一种 **`match 值 by 函数 { 表达式 [ if 守卫 ] { … } } else { … }`**：\n\
                判定不靠内置模式，而是逐条调用 `函数(值, 表达式)`，返回真就算命中；\n\
-               分支不绑定名字，兜底用 `else`。详见 `by`。",
+               分支不绑定名字，兜底用 `else`。**目标可省略**（`match by 函数 { … }`），\n\
+               那时函数只收一个参数（分支值）。详见 `by`。",
         example: "class Error { message = \"\"; }\n\nlet shape = { kind = \"circle\", r = 2 };\nlet nums = [10, 20, 30];\nlet msg = \"quit\";\n\nmatch shape {\n    { kind, r } if r > 1 {\n        print(\"大圆\", kind, r);\n    }\n    { kind } {\n        print(\"有 kind\", kind);\n    }\n    other {\n        print(\"不是带 kind 的表\");\n    }\n}\n\nmatch nums {\n    [first, second] {\n        print(first, second);\n    }\n    other {\n        print(\"不是数组\");\n    }\n}\n\nmatch msg {\n    == \"quit\" {\n        print(\"退出\");\n    }\n    isof Error {\n        print(\"出错\");\n    }\n    text {\n        print(\"其它\", text);\n    }\n}",
     },
     Keyword {

@@ -524,7 +524,9 @@ fn walk_top(top: &ast::TopNode, scope: (usize, usize), index: &mut Index) {
             branches,
             r#else,
         } => {
-            walk_expr(target, index);
+            if let Some(target) = target {
+                walk_expr(target, index);
+            }
             walk_expr(by, index);
             for (value, guard, body) in branches {
                 walk_expr(value, index);

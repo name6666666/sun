@@ -301,7 +301,7 @@ print(42 isof Animal, nil isof Animal, "s" isof Animal);
 // match / 表字面量简写
 // ---------------------------------------------------------------------------
 
-/// 目标只求值**一次**，分支展开成 `if / elseif` 链，整体包在 `do` 里。
+/// 目标只求值**一次**，分支展开成**一条** `if / elseif` 链，整体包在 `do` 里。
 /// 没有 `else` 了：兜底是变量模式（这里 `x`），展开成 `elseif true`。
 #[test]
 fn match_evaluates_the_target_once() {
@@ -309,10 +309,11 @@ fn match_evaluates_the_target_once() {
         "let r = 1;\nmatch r {\n    == 1 { print(1); }\n    x { print(0); }\n}\n",
     );
     assert!(out.contains("local __sun_internal_match0 = r"), "{out}");
-    assert!(out.contains("local __sun_internal_matched0 = false"), "{out}");
-    // 一条分支一条独立 if，条件前面挂着「还没匹配」
-    assert!(out.contains("if not __sun_internal_matched0 and __sun_internal_match0 == 1 then"), "{out}");
-    assert!(out.contains("if not __sun_internal_matched0 and true then"), "{out}");
+    // 一条链：`if` + `elseif`，没有「已匹配」标志、没有第二条独立 if
+    assert!(out.contains("if __sun_internal_match0 == 1 then"), "{out}");
+    assert!(out.contains("elseif true then"), "{out}");
+    assert!(!out.contains("matched"), "{out}");
+    assert_eq!(out.matches("\n    if ").count(), 1, "{out}");
     // 兜底分支把整个目标绑给 `x`
     assert!(out.contains("local x = __sun_internal_match0"), "{out}");
 }
@@ -501,12 +502,19 @@ match 3 {
     }
 }
 
-/// 守卫在生成代码里是绑定之后的一层 `if`，所以绑定对守卫可见、分支体照旧内联。
+/// 守卫并进**同一条条件**（`elseif` 的条件里没法声明 `local`，所以守卫里的绑定名
+/// 直接换成取值表达式），守卫不成立自然落到下一条分支；分支体里的绑定照旧落成
+/// `local`，对分支体可见。
 #[test]
-fn match_guard_lowers_to_an_inner_if() {
+fn match_guard_joins_the_chain_condition() {
     let out = lua("match 1 {\n    n if n > 0 { print(n); }\n}\n");
+    // 变量模式的绑定就是目标本身，守卫里的 `n` 直接换成它（恒真的 `true` 被折掉）
+    assert!(out.contains("if __sun_internal_match0 > 0 then"), "{out}");
     assert!(out.contains("local n = __sun_internal_match0"), "{out}");
-    assert!(out.contains("if n > 0 then"), "{out}");
+    assert!(out.contains("print(n)"), "{out}");
+    // 守卫失败继续试下一条：表模式的守卫引用 `rawget` 取值
+    let out = lua("match t { { hp } if hp > 0 { p(); } } else { q(); }");
+    assert!(out.contains(r#"_G.rawget(__sun_internal_match0, "hp") > 0 then"#), "{out}");
 }
 
 /// 同一个模式里绑两个同名变量是笔误，编译期直接拒绝。
@@ -592,8 +600,8 @@ print(f());
     }
 }
 
-/// `match 目标 by 函数`：沿用 `match` 的「标志 + 独立 if」形状，
-/// 只是判定条件换成 `函数(目标, 分支值)`，`else` 兜在 `if not 标志` 上。
+/// `match 目标 by 函数`：判定条件换成 `函数(目标, 分支值)`，分支和 `else`
+/// 一起收进**同一条** `if / elseif / else` 链。
 #[test]
 fn match_by_calls_the_custom_matcher() {
     let out = lua(
@@ -601,23 +609,100 @@ fn match_by_calls_the_custom_matcher() {
     );
     assert!(out.contains("local __sun_internal_match0 = 10"), "{out}");
     assert!(out.contains("local __sun_internal_by0 = near"), "{out}");
-    assert!(out.contains("local __sun_internal_matched0 = false"), "{out}");
-    // 参数顺序是 `(目标, 分支值)`，前面挂着「还没匹配」
+    // 参数顺序是 `(目标, 分支值)`
     assert!(
-        out.contains(
-            "if not __sun_internal_matched0 and __sun_internal_by0(__sun_internal_match0, 9) then"
-        ),
+        out.contains("if __sun_internal_by0(__sun_internal_match0, 9) then"),
         "{out}"
     );
-    // 守卫接在匹配结果后面，同样受「还没匹配」约束
+    // 守卫接在匹配结果后面，同一条条件
     assert!(
-        out.contains("and __sun_internal_by0(__sun_internal_match0, 42) and ok then"),
+        out.contains("elseif __sun_internal_by0(__sun_internal_match0, 42) and ok then"),
         "{out}"
     );
-    // 命中后置标志
-    assert!(out.contains("__sun_internal_matched0 = true"), "{out}");
-    // else 是「一个都没中」的兜底
-    assert!(out.contains("if not __sun_internal_matched0 then"), "{out}");
+    // else 就是链尾
+    assert!(out.contains("else\n        print(0)"), "{out}");
+    assert!(!out.contains("matched"), "{out}");
+}
+
+
+/// 一整个串摊平成一条 `if` 链，所以**只可能跑一个分支**：哪怕两条分支的条件
+/// 都成立，第二条也进不去。
+#[test]
+fn an_elseable_chain_runs_at_most_one_branch() {
+    let src = r#"
+let n = 1;
+match n {
+    == 1 { print("a"); }
+    == 1 { print("b"); }
+    x { print("c"); }
+}
+print("done");
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "a\ndone");
+    }
+
+    // 守卫失败继续试下一条（这是 `elseif` 的自然行为，不是「放弃整个 match」）
+    let src = r#"
+let n = 1;
+match n {
+    == 1 if false { print("a"); }
+    == 1 { print("b"); }
+    x { print("c"); }
+}
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "b");
+    }
+}
+
+
+/// 分支值是调用的**最后一个**实参：多返回值会被摊成多个实参，得先加括号截住。
+#[test]
+fn match_by_truncates_a_multi_value_branch() {
+    let out = lua("match 10 by f { pair() { p(); } }");
+    assert!(out.contains("__sun_internal_by0(__sun_internal_match0, (pair()))"), "{out}");
+    let out = lua("match by f { pair() { p(); } }");
+    assert!(out.contains("__sun_internal_by0((pair()))"), "{out}");
+}
+
+/// `match by` 省略目标时，函数只收到分支值；分支值照旧懒求值（命中后不再求）。
+#[test]
+fn match_by_without_target_is_lazy_too() {
+    let src = r#"
+let evals = 0;
+function probe() { evals += 1; return 1; }
+function positive(v) { return v > 0; }
+match by positive {
+    1 { print("one"); }
+    probe() { print("never"); }
+}
+print(evals);
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "one\n0");
+    }
+}
+
+/// 目标可以省略：`match by 函数 { … }` 里函数只收**一个**参数（分支值）。
+#[test]
+fn match_by_without_a_target_passes_one_argument() {
+    let out = lua("match by f { 1 { p(); } 2 { q(); } }");
+    assert!(out.contains("if __sun_internal_by0(1) then"), "{out}");
+    assert!(out.contains("elseif __sun_internal_by0(2) then"), "{out}");
+    // 没有目标就不用存目标，链前只有那个函数
+    assert!(!out.contains("__sun_internal_match0"), "{out}");
+
+    let src = r#"
+let positive = function(v) { return v > 0; };
+match by positive {
+    1 { print("one"); }
+    -1 { print("minus"); }
+}
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "one");
+    }
 }
 
 /// 一条分支命中后，后面的分支连带它们的值和守卫都不再求值
@@ -739,40 +824,36 @@ fn if_chain() {
 }
 
 /// `else` 能嫁给任意一种能接 `else` 的语句：`if` 后面接 `match`、`match` 后面接
-/// `if`、再往后随便接——生成的仍然只有**一条** `if`（`match` 的守卫是内部标志）。
+/// `if`、再往后随便接。生成的是**一条** `if / elseif / else` 链——`elseif` 只走
+/// 第一支成立的，所以「一个串里中多个分支」在结构上就不可能。
 #[test]
 fn else_grafts_onto_any_elseable() {
-    // `if … else match … { … } else { … }`：`match` 自带 `do`，落在 `else` 里
+    // `match … else if … else { … }`：分支和 `else if` 是同一条链上的 `elseif`
+    let out = lua("match a { == 1 { p(); } } else if b { q(); } else { r(); }");
+    assert!(out.starts_with("do\n    local __sun_internal_match0 = a\n    if __sun_internal_match0 == 1 then"), "{out}");
+    assert!(out.contains("    elseif b then\n        q()\n    else\n        r()\n    end"), "{out}");
+    // 整条串只有一个 `if`
+    assert_eq!(out.matches("\n    if ").count(), 1, "{out}");
+    assert!(!out.contains("matched"), "{out}");
+
+    // `if … else if … else if … else`：一个 `if` + 两个 `elseif`
+    let out = lua("if a { } else if b { } else if c { } else { }");
+    assert_eq!(
+        out,
+        "if a then\nelseif b then\nelseif c then\nelse\nend\n"
+    );
+
+    // `match by … else if …`：一样并进同一条链
+    let out = lua("match a by f { 1 { p(); } } else if b { q(); }");
+    assert!(out.contains("if __sun_internal_by0(__sun_internal_match0, 1) then"), "{out}");
+    assert!(out.contains("elseif b then"), "{out}");
+
+    // `if … else match …`：`match` 的目标得等前面全不成立才求值（是语句，塞不进
+    // `elseif` 的条件），所以落在 `else` 里，但它自己也是一条 `if` 链
     let out = lua("if a { p(); } else match b { == 1 { q(); } } else { r(); }");
     assert!(out.starts_with("if a then\n    p()\nelse\n    do\n"), "{out}");
     assert!(out.contains("local __sun_internal_match0 = b"), "{out}");
-
-    // `match … else if … else { … }`：`else if` 是**同一条** `if` 的 `elseif`，
-    // 前面挂「还没匹配」（`matched` 是内部局部，链条里不会变）
-    let out = lua("match a { == 1 { p(); } } else if b { q(); } else { r(); }");
-    assert!(
-        out.contains("if not __sun_internal_matched0 and __sun_internal_match0 == 1 then"),
-        "{out}"
-    );
-    assert!(
-        out.contains("if not __sun_internal_matched0 and b then"),
-        "{out}"
-    );
-    // 兜底那一臂也挂着同一个守卫（`else` 是无条件执行的，用它就漏了「已匹配」）
-    assert!(
-        out.contains("elseif not __sun_internal_matched0 then\n        r()"),
-        "{out}"
-    );
-    // 只有这一条 `if`：不额外套一层
-    assert_eq!(out.matches("if not __sun_internal_matched0 and").count(), 2, "{out}");
-
-    // `match by … else if …`：一样摊平
-    let out = lua("match a by f { 1 { p(); } } else if b { q(); }");
-    assert!(out.contains("and __sun_internal_by0(__sun_internal_match0, 1)"), "{out}");
-    assert!(
-        out.contains("if not __sun_internal_matched0 and b then"),
-        "{out}"
-    );
+    assert!(out.contains("if __sun_internal_match0 == 1 then"), "{out}");
 }
 
 /// 「任意匹配」和 `else` 冲突：变量模式无条件成立，`else` 是死代码 → 编译期报错。

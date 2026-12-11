@@ -160,11 +160,55 @@ pub struct Lowerer {
     /// `match` 用的计数器：每个 `match` 各拿一个号，保存目标的内部局部
     /// （`{prefix}match1`）不会和外层嵌套的另一个 `match` 撞上
     match_counter: usize,
+    /// 降级**守卫**时临时把模式绑定的名字直接当成取值表达式用。
+    ///
+    /// `elseif` 的条件里没法声明 `local`，而守卫又要能看见 `v` / `a` 这些绑定名；
+    /// 把名字换成 `rawget(目标, k)` 之类的纯读表达式，守卫就能整个并进条件里，
+    /// 「守卫不成立就试下一条」于是仍然由 `elseif` 天然完成。只在守卫的降级期间
+    /// 非空，分支体里绑定照常落成 `local`。
+    bind_aliases: Vec<(String, ir::Expr)>,
     /// 内部标识符前缀（`__sun_internal_` 之类）。
     ///
     /// 由 [`crate::semantics::internal_prefix`] 在降级前按源码挑一个**源码里没出现过**
     /// 的：用户哪怕写了个 `__sun_internal_ret`，也不会和逃逸标志撞上。
     prefix: String,
+}
+
+/// 一条「能接 `else` 的串」摊平成单条 `if` 之后的样子。
+///
+/// `prelude` 是链开始前必须先跑的语句（`match` 的目标、`match by` 的函数都要
+/// 只求值一次），`arms` 是一条条 `if … elseif …`，`tail` 是 `else` 里的块。
+struct Chain {
+    prelude: Vec<ir::Stmt>,
+    arms: Vec<ir::Arm>,
+    tail: Option<ir::Block>,
+    span: ir::Span,
+}
+
+impl Chain {
+    /// 拼成语句：没有臂时（空的 `match`）只剩链尾，连 `do` 都不包；
+    /// 有 `prelude` 才需要用 `do` 把它们圈起来，免得内部局部漏到外层。
+    fn into_stmts(self) -> Vec<ir::Stmt> {
+        let Chain {
+            prelude,
+            arms,
+            tail,
+            span,
+        } = self;
+        if arms.is_empty() {
+            return tail.map(|block| block.stmts).unwrap_or_default();
+        }
+        let stmt = ir::Stmt::new(ir::StmtKind::If { arms, else_block: tail }, span);
+        if prelude.is_empty() {
+            return vec![stmt];
+        }
+        let mut stmts = prelude;
+        stmts.push(stmt);
+        vec![ir::Stmt::new(
+            ir::StmtKind::Do(ir::Block::new(stmts, span)),
+            span,
+        )]
+    }
 }
 
 impl Lowerer {
@@ -181,6 +225,7 @@ impl Lowerer {
             import_counter: 0,
             class_counter: 0,
             match_counter: 0,
+            bind_aliases: Vec::new(),
             prefix,
         }
     }
@@ -442,9 +487,9 @@ impl Lowerer {
                 return Ok(with_done_label(vec![stmt], &frame, span));
             }
 
-            ast::Top::If { .. } => {
-                let (arms, else_block) = self.else_chain(top, None)?;
-                ir::Stmt::new(ir::StmtKind::If { arms, else_block }, span)
+            // `if` / `match` / `match by` 和它们 `else` 嫁接的同类一起摊成一条 `if`
+            ast::Top::If { .. } | ast::Top::Match { .. } | ast::Top::MatchBy { .. } => {
+                return self.elseable(top);
             }
 
             ast::Top::While { label, cond, body } => {
@@ -530,12 +575,151 @@ impl Lowerer {
                 return self.try_stmt(span, try_body, catch, by.as_ref(), catch_body);
             }
 
+        };
+
+        Ok(vec![stmt])
+    }
+
+    /// `if` / `match` / `match by` 以及它们 `else` 后面嫁接的同类，
+    /// 全部摊平成**一条** Lua `if … elseif … else … end`。
+    ///
+    /// 这是「一整个串最多只跑一个分支」的结构保证：`elseif` 只走第一支成立的，
+    /// 不再需要「已匹配」标志，也不需要每条分支前面挂 `not 已匹配`。
+    ///
+    /// 摊不平的只有一种：`else match …` / `else match by …`。它们的目标（和 `by`
+    /// 函数）**得等前面全不成立才求值**，而那是语句、塞不进 `elseif` 的条件里，
+    /// 所以整段落成链尾，自己再摊平成一条（嵌套一层，不是多出几条独立 `if`）。
+    fn elseable(&mut self, node: &ast::TopNode) -> Result<Vec<ir::Stmt>, Error> {
+        let mut chain = Chain {
+            prelude: Vec::new(),
+            arms: Vec::new(),
+            tail: None,
+            span: sp(node.span),
+        };
+        self.chain_of(node, &mut chain)?;
+        Ok(chain.into_stmts())
+    }
+
+    /// 把 `node` 这一层的条件和分支收进 `chain`。
+    fn chain_of(&mut self, node: &ast::TopNode, chain: &mut Chain) -> Result<(), Error> {
+        match &node.node {
+            ast::Top::If {
+                cond,
+                body,
+                r#else,
+            } => {
+                let arm_span = sp(cond.span);
+                let cond = self.expr(cond)?;
+                let body = self.block(body)?;
+                chain
+                    .arms
+                    .push(ir::Arm { cond, body, span: arm_span });
+                if let Some(next) = r#else {
+                    self.chain_else(next, chain)?;
+                }
+            }
+
             ast::Top::Match {
                 target,
                 branches,
                 r#else,
             } => {
-                return self.match_stmt(span, target, branches, r#else.as_deref());
+                // 一条分支都没有：整条语句什么也不生成（目标也不求值），
+                // `else` 则无条件展开——多用于条件编译掉的分支表。
+                if branches.is_empty() {
+                    if let Some(next) = r#else {
+                        self.chain_else(next, chain)?;
+                    }
+                    return Ok(());
+                }
+
+                // 「任意匹配」和 `else` 冲突：变量模式（不带守卫）无条件成立，
+                // 它后面的一切——包括 `else`——都成了死代码。
+                if let Some(else_node) = r#else {
+                    for (pattern, guard, _) in branches {
+                        if guard.is_none() && matches!(pattern.node, ast::Pattern::Var(_)) {
+                            return Err(Error::new(
+                                "`else` 永远不会执行：上面有一处变量模式（`名字`）已经无条件匹配所有值。\
+                                 删掉 `else`，或者给那条分支加个守卫",
+                                sp(else_node.span),
+                            ));
+                        }
+                    }
+                }
+
+                let id = self.match_counter;
+                self.match_counter += 1;
+                let subject = self.internal(&format!("match{}", id), sp(node.span));
+                let value = self.expr(target)?;
+                chain.prelude.push(ir::Stmt::local(
+                    vec![ir::LocalName::plain(subject.clone())],
+                    vec![value],
+                    sp(node.span),
+                ));
+                let scrutinee = ir::Expr::name(subject.text.clone(), sp(node.span));
+
+                for (pattern, guard, body) in branches {
+                    let arm_span = sp(body.span);
+                    let mut conds: Vec<ir::Expr> = Vec::new();
+                    let mut binds: Vec<(ir::Name, ir::Expr)> = Vec::new();
+                    self.pattern(pattern, &scrutinee, &mut conds, &mut binds)?;
+
+                    // 同一个模式里绑两次同名（`{ a, b = a }`）是笔误
+                    for (i, (name, _)) in binds.iter().enumerate() {
+                        if binds[..i].iter().any(|(n, _)| n.text == name.text) {
+                            return Err(Error::new(
+                                format!("`{}` 在同一个模式里绑定了两次", name.text),
+                                name.span,
+                            ));
+                        }
+                    }
+
+                    // 守卫要能看见绑定名。但 `elseif` 的条件里没法声明 `local`，
+                    // 所以守卫里的绑定名直接换成**取值表达式**（`rawget(目标, k)` 之类，
+                    // 都是纯读），整个守卫才能并进条件里——这样「守卫不成立就试下一条」
+                    // 仍然是 `elseif` 的自然行为。
+                    let names: Vec<&str> = binds.iter().map(|(n, _)| n.text.as_str()).collect();
+                    self.scopes.push(HashMap::new());
+                    self.declare_all(names.iter().map(|n| (*n, false)));
+                    let mark = self.bind_aliases.len();
+                    self.bind_aliases
+                        .extend(binds.iter().map(|(n, v)| (n.text.clone(), v.clone())));
+                    let guard = match guard {
+                        Some(g) => Some(self.expr(g)?),
+                        None => None,
+                    };
+                    self.bind_aliases.truncate(mark);
+
+                    // 分支体：绑定在这里真的落成 `local`（一次求值、一次声明）
+                    let mut body_stmts: Vec<ir::Stmt> = Vec::new();
+                    if !binds.is_empty() {
+                        let locals = binds
+                            .iter()
+                            .map(|(n, _)| ir::LocalName::plain(n.clone()))
+                            .collect();
+                        let values = binds.iter().map(|(_, v)| v.clone()).collect();
+                        body_stmts.push(ir::Stmt::local(locals, values, arm_span));
+                    }
+                    body_stmts.extend(self.block(body)?.stmts);
+                    self.scopes.pop();
+
+                    // 守卫并入同一组条件：`and_all` 顺手把「变量模式恒真」的
+                    // `true` 折掉，生成的条件就是守卫本身
+                    let mut conds = conds;
+                    if let Some(g) = guard {
+                        conds.push(g);
+                    }
+                    let cond = and_all(conds, arm_span);
+                    chain.arms.push(ir::Arm {
+                        cond,
+                        body: ir::Block::new(body_stmts, arm_span),
+                        span: arm_span,
+                    });
+                }
+
+                if let Some(next) = r#else {
+                    self.chain_else(next, chain)?;
+                }
             }
 
             ast::Top::MatchBy {
@@ -544,89 +728,105 @@ impl Lowerer {
                 branches,
                 r#else,
             } => {
-                return self.match_by_stmt(span, target, by, branches, r#else.as_deref());
-            }
-        };
-
-        Ok(vec![stmt])
-    }
-
-    /// `if` / `else if` / `else <任意 `else` 后面能挂的东西>` 摊平成**一条** Lua `if`。
-    ///
-    /// 逐层往上收链头：`else if` 变成 `elseif`，而不是生成 `else` 里再套一层 `if`
-    /// （`else { if … }` 那种形状读起来差、缩进也白多一层）。链尾不是 `if` 时
-    /// （`else match …`、`else { … }`）就是这条 `if` 的 `else` 块。
-    ///
-    /// `guard` 是 `match … else …` 用的前置条件（「还没匹配」）。有守卫时**每一臂**
-    /// ——包括最后的兜底——都得挂上它，这样整条链仍然只有一层 `if`；不挂的话兜底
-    /// 就得写成 `else`，而 `else` 是无条件执行的，会跑进「已经匹配过」的情况。
-    fn else_chain(
-        &mut self,
-        node: &ast::TopNode,
-        guard: Option<ir::Expr>,
-    ) -> Result<(Vec<ir::Arm>, Option<ir::Block>), Error> {
-        let mut arms: Vec<ir::Arm> = Vec::new();
-        let mut cur = node;
-        loop {
-            let ast::Top::If {
-                cond,
-                body,
-                r#else,
-            } = &cur.node
-            else {
-                let tail = self.else_tail(cur)?;
-                return Ok(match guard {
-                    Some(g) => {
-                        let span = sp(cur.span);
-                        arms.push(ir::Arm {
-                            cond: g,
-                            body: tail,
-                            span,
-                        });
-                        (arms, None)
+                if branches.is_empty() {
+                    if let Some(next) = r#else {
+                        self.chain_else(next, chain)?;
                     }
-                    None => (arms, Some(tail)),
-                });
-            };
+                    return Ok(());
+                }
 
-            let cond_span = sp(cond.span);
-            let mut cond_expr = self.expr(cond)?;
-            if let Some(g) = &guard {
-                cond_expr = ir::Expr::bin(ir::BinOp::And, g.clone(), cond_expr, cond_span);
+                let id = self.match_counter;
+                self.match_counter += 1;
+                let matcher = self.internal(&format!("by{}", id), sp(node.span));
+
+                // 目标可选：写了就先求值一次存起来，没写就只把分支值交给 `by`。
+                let subject = match target {
+                    Some(target) => {
+                        let subject = self.internal(&format!("match{}", id), sp(node.span));
+                        let value = self.expr(target)?;
+                        chain.prelude.push(ir::Stmt::local(
+                            vec![ir::LocalName::plain(subject.clone())],
+                            vec![value],
+                            sp(node.span),
+                        ));
+                        Some(subject)
+                    }
+                    None => None,
+                };
+                let matcher_value = self.expr(by)?;
+                chain.prelude.push(ir::Stmt::local(
+                    vec![ir::LocalName::plain(matcher.clone())],
+                    vec![matcher_value],
+                    sp(node.span),
+                ));
+                let matcher_text = matcher.text.clone();
+
+                for (value, guard, body) in branches {
+                    let arm_span = sp(body.span);
+                    let mut value = self.expr(value)?;
+                    // 分支值是调用的**最后一个**实参：`f(v1, g())` 会把 `g` 的
+                    // 多返回值全摊成实参，所以这类先加括号截成一个
+                    if is_multi_value(&value) {
+                        value = ir::Expr::paren(value, arm_span);
+                    }
+                    // 有目标时是 `by(目标, 分支值)`，没有时只有 `by(分支值)`
+                    let mut args = Vec::with_capacity(2);
+                    if let Some(subject) = &subject {
+                        args.push(ir::Expr::name(subject.text.clone(), arm_span));
+                    }
+                    args.push(value);
+                    let mut cond = ir::Expr::call(
+                        ir::Expr::name(matcher_text.clone(), arm_span),
+                        ir::Args::list(args),
+                        arm_span,
+                    );
+                    if let Some(g) = guard {
+                        let g = self.expr(g)?;
+                        cond = ir::Expr::bin(ir::BinOp::And, cond, g, arm_span);
+                    }
+                    chain.arms.push(ir::Arm {
+                        cond,
+                        body: self.block(body)?,
+                        span: arm_span,
+                    });
+                }
+
+                if let Some(next) = r#else {
+                    self.chain_else(next, chain)?;
+                }
             }
-            arms.push(ir::Arm {
-                cond: cond_expr,
-                body: self.block(body)?,
-                span: cond_span,
-            });
 
-            match r#else {
-                Some(next) => cur = next,
-                None => return Ok((arms, None)),
+            // `else` 后面的裸块：直接用自己的块
+            ast::Top::Block { label: None, body } => {
+                chain.tail = Some(self.block(body)?);
+            }
+            // 语法上 `else` 后面只有 `if` / `match` / `match by` / 裸块，
+            // 别的类型到不了这里；真到了就按普通语句降级，别再往链上收。
+            _ => {
+                chain.tail = Some(ir::Block::new(self.top(node)?, sp(node.span)));
             }
         }
+        Ok(())
     }
 
-    /// 链尾（`else` 后面那个不是 `if` 的东西）当成一块语句。
-    ///
-    /// 裸块 `else { … }` 直接用自己的块，不额外包一层 `do`；`else match …` 这种
-    /// 只能把它的语句（`match` 自己会带 `do`）放进 `else` 里。
-    fn else_tail(&mut self, node: &ast::TopNode) -> Result<ir::Block, Error> {
+    /// `else` 后面接的东西并到链上：还是 `if` 就继续摊平，其它落成链尾。
+    fn chain_else(&mut self, next: &ast::TopNode, chain: &mut Chain) -> Result<(), Error> {
+        if matches!(next.node, ast::Top::If { .. }) {
+            self.chain_of(next, chain)?;
+        } else {
+            chain.tail = Some(self.chain_tail(next)?);
+        }
+        Ok(())
+    }
+
+    /// 链尾：`else { … }` 用自己的块（不额外包 `do`）；`else match …` 自己就是
+    /// 一条完整的 `if` 链（带自己的目标和 `by`），整段塞进链尾。
+    fn chain_tail(&mut self, node: &ast::TopNode) -> Result<ir::Block, Error> {
         if let ast::Top::Block { label: None, body } = &node.node {
             return self.block(body);
         }
-        let stmts = self.top(node)?;
+        let stmts = self.elseable(node)?;
         Ok(ir::Block::new(stmts, sp(node.span)))
-    }
-
-    /// 一条分支都没有的 `match`：没有 `else` 就整条语句消失（目标、函数都不求值）；
-    /// 有 `else` 就必然「一条都没中」，`else` 无条件执行——直接展开，连
-    /// 「已匹配」标志都不用发。
-    fn empty_match(&mut self, r#else: Option<&ast::TopNode>) -> Result<Vec<ir::Stmt>, Error> {
-        match r#else {
-            None => Ok(Vec::new()),
-            Some(node) => Ok(self.else_tail(node)?.stmts),
-        }
     }
 
     /// 装饰器：`@a @b function f() {}` → 定义之后再逆序重绑定。
@@ -1382,322 +1582,6 @@ impl Lowerer {
         Ok(out)
     }
 
-    /// `match 目标 { 模式 [ if 守卫 ] { … } … }`
-    ///
-    /// 降级成一条 `do` 包住的「目标求值一次 + 若干条独立 if」：
-    ///
-    /// ```lua
-    /// do
-    ///     local __match1 = <目标>
-    ///     local __matched1 = false
-    ///     if not __matched1 and <结构条件1> then
-    ///         local a = …                 -- 模式绑定
-    ///         if <守卫1> then
-    ///             __matched1 = true
-    ///             <分支体1>
-    ///         end
-    ///     end
-    ///     if not __matched1 and <结构条件2> then …
-    /// end
-    /// ```
-    ///
-    /// 目标先存进内部局部、而不是内联进每个条件：目标只能求值一次
-    /// （可能带副作用），`match f() { … }` 里 `f` 只该跑一趟。
-    ///
-    /// 为什么不是 `if … elseif` 链：守卫失败时语义要求**继续试下一条分支**，
-    /// 而 elseif 链在结构条件成立的那一刻就定死了走哪一支。LuaJIT 是 5.1、
-    /// 没有 `goto`，所以用「已匹配」标志 + 独立 if。标志在分支体之前置位，
-    /// 分支体里的 `return` / `break` / `continue` 照旧是原生跳转（没包闭包）。
-    ///
-    /// 守卫在**绑定之后**求值，可以引用模式绑定的名字。
-    ///
-    /// 没有 `else`：兜底写变量模式 `x { … }`（想筛一层就加守卫）。
-    /// 一条分支都没有（`match x { }`）时整条语句**什么也不生成**，连目标都不求值。
-    fn match_stmt(
-        &mut self,
-        span: ir::Span,
-        target: &ast::ExprNode,
-        branches: &[(ast::PatternNode, Option<ast::ExprNode>, ast::BlockNode)],
-        r#else: Option<&ast::TopNode>,
-    ) -> Result<Vec<ir::Stmt>, Error> {
-        let id = self.match_counter;
-        self.match_counter += 1;
-        let subject = self.internal(&format!("match{}", id), span);
-        let matched = self.internal(&format!("matched{}", id), span);
-
-        // 空的 `match x { }` 一条分支都不生成，于是整条语句**什么也不留下**
-        // （目标也不求值）：多用于条件编译掉的分支表，`match` 本身不该因此报错。
-        if branches.is_empty() {
-            return self.empty_match(r#else);
-        }
-
-        // 「任意匹配」和 `else` 是冲突的：变量模式（不带守卫）无条件成立，
-        // 它后面的一切——包括 `else`——都成了死代码。与其生成一段永远不跑的东西，
-        // 不如直接说清楚（加个守卫它就重新有意义了）。
-        if let Some(else_node) = r#else {
-            for (pattern, guard, _) in branches {
-                if guard.is_none() && matches!(pattern.node, ast::Pattern::Var(_)) {
-                    return Err(Error::new(
-                        "`else` 永远不会执行：上面有一处变量模式（`名字`）已经无条件匹配所有值。\
-                         删掉 `else`，或者给那条分支加个守卫",
-                        sp(else_node.span),
-                    ));
-                }
-            }
-        }
-
-        // 目标在前，模式里的表达式（`==` 右侧、计算键）按源码顺序跟在后面。
-        let value = self.expr(target)?;
-        let scrutinee = ir::Expr::name(subject.text.clone(), span);
-        let matched_name = || ir::Expr::name(matched.text.clone(), span);
-
-        // `do` 里先放两件东西：目标、已匹配标志。
-        let mut stmts = vec![
-            ir::Stmt::local(vec![ir::LocalName::plain(subject)], vec![value], span),
-            ir::Stmt::local(
-                vec![ir::LocalName::plain(matched.clone())],
-                vec![ir::Expr::boolean(false, span)],
-                span,
-            ),
-        ];
-
-        for (pattern, guard, body) in branches {
-            let mut conds: Vec<ir::Expr> = Vec::new();
-            let mut binds: Vec<(ir::Name, ir::Expr)> = Vec::new();
-            self.pattern(pattern, &scrutinee, &mut conds, &mut binds)?;
-
-            let branch_span = sp(body.span);
-            // 同一个模式里绑两次同名（`{ a, b = a }`）是笔误：Python 也直接报错，
-            // 否则生成出来的 `local a, a = …` 谁赢全靠 Lua 的赋值顺序，太隐蔽。
-            for (i, (name, _)) in binds.iter().enumerate() {
-                if binds[..i].iter().any(|(n, _)| n.text == name.text) {
-                    return Err(Error::new(
-                        format!("`{}` 在同一个模式里绑定了两次", name.text),
-                        name.span,
-                    ));
-                }
-            }
-
-            // 守卫要能看见绑定，所以先开一层装着绑定名的编译期作用域，
-            // 把守卫和分支体一起降级，再收掉。
-            let names: Vec<&str> = binds.iter().map(|(n, _)| n.text.as_str()).collect();
-            self.scopes.push(HashMap::new());
-            self.declare_all(names.iter().map(|n| (*n, false)));
-            let guard = match guard {
-                Some(g) => Some(self.expr(g)?),
-                None => None,
-            };
-            let body_block = self.block(body)?;
-            self.scopes.pop();
-
-            let mut branch_stmts: Vec<ir::Stmt> = Vec::new();
-            if !binds.is_empty() {
-                // 结构条件已经保证这些值拿得到（`rawget` 不是 nil / 变量模式恒真），
-                // 这里只做取值绑定
-                let locals = binds
-                    .iter()
-                    .map(|(n, _)| ir::LocalName::plain(n.clone()))
-                    .collect();
-                let values = binds.iter().map(|(_, v)| v.clone()).collect();
-                branch_stmts.push(ir::Stmt::local(locals, values, branch_span));
-            }
-            let set_matched = ir::Stmt::assign(
-                vec![matched_name()],
-                vec![ir::Expr::boolean(true, branch_span)],
-                branch_span,
-            );
-
-            match guard {
-                // `local a = …; if 守卫 then 已匹配 = true; 分支体 end`
-                Some(cond) => {
-                    let mut then_stmts = vec![set_matched];
-                    then_stmts.extend(body_block.stmts);
-                    branch_stmts.push(ir::Stmt::new(
-                        ir::StmtKind::If {
-                            arms: vec![ir::Arm {
-                                cond,
-                                body: ir::Block::new(then_stmts, branch_span),
-                                span: branch_span,
-                            }],
-                            else_block: None,
-                        },
-                        branch_span,
-                    ));
-                }
-                // 没有守卫：`local a = …; 已匹配 = true; 分支体`
-                None => {
-                    branch_stmts.push(set_matched);
-                    branch_stmts.extend(body_block.stmts);
-                }
-            }
-
-            // 结构条件前面挂着 `not 已匹配`：前面已经有分支命中就整条跳过。
-            let not_matched = ir::Expr::un(ir::UnOp::Not, matched_name(), branch_span);
-            let structural = and_all(conds, branch_span);
-            let cond = ir::Expr::bin(ir::BinOp::And, not_matched, structural, branch_span);
-
-            stmts.push(ir::Stmt::new(
-                ir::StmtKind::If {
-                    arms: vec![ir::Arm {
-                        cond,
-                        body: ir::Block::new(branch_stmts, branch_span),
-                        span: branch_span,
-                    }],
-                    else_block: None,
-                },
-                branch_span,
-            ));
-        }
-
-        // `else`：一条都没命中才跑。「还没匹配」是它的守卫，而它自己也可能是一条
-        // `if … else if … else` 链——照样摊平成一条 `if`，不往 `else` 里塞 `if`。
-        if let Some(else_node) = r#else {
-            let else_span = sp(else_node.span);
-            let not_matched = ir::Expr::un(ir::UnOp::Not, matched_name(), else_span);
-            let (arms, tail) = self.else_chain(else_node, Some(not_matched))?;
-            stmts.push(ir::Stmt::new(
-                ir::StmtKind::If {
-                    arms,
-                    else_block: tail,
-                },
-                else_span,
-            ));
-        }
-
-        Ok(vec![ir::Stmt::new(
-            ir::StmtKind::Do(ir::Block::new(stmts, span)),
-            span,
-        )])
-    }
-
-    /// `match 目标 by 函数 { 分支值 [if 守卫] { … } } else { … }` —— 判定交给
-    /// 用户给的函数，而不是内置的模式。
-    ///
-    /// 分支上写的是**普通表达式**（不是模式、也不绑定名字）。逐条求值
-    /// `函数(目标, 分支值)`，返回真就算命中；`else` 是一条都没命中时跑的兜底。
-    ///
-    /// 生成形状（`match` 那套「标志 + 独立 if」原样沿用）：
-    ///
-    /// ```lua
-    /// do
-    ///     local __match0 = 目标
-    ///     local __by0 = 函数                 -- 只求值一次
-    ///     local __matched0 = false
-    ///     if not __matched0 and __by0(__match0, 分支值) then
-    ///         __matched0 = true
-    ///         分支体
-    ///     end
-    ///     if not __matched0 then else 体 end
-    /// end
-    /// ```
-    ///
-    /// 几处刻意的选择：
-    ///
-    /// * 参数顺序是 `(目标, 分支值)`，和 `目标 == 分支值` 的左右一致；
-    /// * 分支值**懒求值**：前面的分支命中后，后面的表达式求都不求（`and` 短路）；
-    /// * 守卫挂在同一个 `if` 上，函数返回真之后才求值；守卫失败继续试下一条；
-    /// * `else` 是**内联**的，不是闭包——里面的 `return` / `break` / `continue`
-    ///   都是原生行为。
-    fn match_by_stmt(
-        &mut self,
-        span: ir::Span,
-        target: &ast::ExprNode,
-        by: &ast::ExprNode,
-        branches: &[(ast::ExprNode, Option<ast::ExprNode>, ast::BlockNode)],
-        r#else: Option<&ast::TopNode>,
-    ) -> Result<Vec<ir::Stmt>, Error> {
-        let id = self.match_counter;
-        self.match_counter += 1;
-        let subject = self.internal(&format!("match{}", id), span);
-        let matcher = self.internal(&format!("by{}", id), span);
-        let matched = self.internal(&format!("matched{}", id), span);
-
-        // 没有分支：和空的 `match x { }` 一样处理——有 `else` 就直接展开它。
-        if branches.is_empty() {
-            return self.empty_match(r#else);
-        }
-
-        let subject_value = self.expr(target)?;
-        let matcher_value = self.expr(by)?;
-        let subject_text = subject.text.clone();
-        let matcher_text = matcher.text.clone();
-        let subject_ref = || ir::Expr::name(subject_text.clone(), span);
-        let matcher_ref = || ir::Expr::name(matcher_text.clone(), span);
-        let matched_ref = || ir::Expr::name(matched.text.clone(), span);
-
-        let mut stmts = vec![
-            ir::Stmt::local(
-                vec![ir::LocalName::plain(subject)],
-                vec![subject_value],
-                span,
-            ),
-            ir::Stmt::local(
-                vec![ir::LocalName::plain(matcher)],
-                vec![matcher_value],
-                span,
-            ),
-            ir::Stmt::local(
-                vec![ir::LocalName::plain(matched.clone())],
-                vec![ir::Expr::boolean(false, span)],
-                span,
-            ),
-        ];
-
-        for (value, guard, body) in branches {
-            let branch_span = sp(body.span);
-            let value = self.expr(value)?;
-            let hit = ir::Expr::call(
-                matcher_ref(),
-                ir::Args::list(vec![subject_ref(), value]),
-                branch_span,
-            );
-            let not_matched = ir::Expr::un(ir::UnOp::Not, matched_ref(), branch_span);
-            let mut cond = ir::Expr::bin(ir::BinOp::And, not_matched, hit, branch_span);
-            if let Some(g) = guard {
-                let g = self.expr(g)?;
-                cond = ir::Expr::bin(ir::BinOp::And, cond, g, branch_span);
-            }
-
-            let mut body_stmts = vec![ir::Stmt::assign(
-                vec![matched_ref()],
-                vec![ir::Expr::boolean(true, branch_span)],
-                branch_span,
-            )];
-            body_stmts.extend(self.block(body)?.stmts);
-
-            stmts.push(ir::Stmt::new(
-                ir::StmtKind::If {
-                    arms: vec![ir::Arm {
-                        cond,
-                        body: ir::Block::new(body_stmts, branch_span),
-                        span: branch_span,
-                    }],
-                    else_block: None,
-                },
-                branch_span,
-            ));
-        }
-
-        // `else`：同样是「没匹配」的守卫；里面的 `if … else if …` 也照旧摊平。
-        if let Some(else_node) = r#else {
-            let else_span = sp(else_node.span);
-            let not_matched = ir::Expr::un(ir::UnOp::Not, matched_ref(), else_span);
-            let (arms, tail) = self.else_chain(else_node, Some(not_matched))?;
-            stmts.push(ir::Stmt::new(
-                ir::StmtKind::If {
-                    arms,
-                    else_block: tail,
-                },
-                else_span,
-            ));
-        }
-
-        Ok(vec![ir::Stmt::new(
-            ir::StmtKind::Do(ir::Block::new(stmts, span)),
-            span,
-        )])
-    }
-
     /// 一个模式 → 若干条件 + 若干绑定。
     ///
     /// 条件之间 `and` 起来，全部成立才算匹配。绑定值在条件里已经用 `rawget`
@@ -2247,7 +2131,13 @@ impl Lowerer {
             ast::Expr::Boolean(v) => ir::Expr::boolean(*v, span),
             ast::Expr::Nil => ir::Expr::nil(span),
             ast::Expr::Vararg => ir::Expr::vararg(span),
-            ast::Expr::Var(name) => ir::Expr::name(name.clone(), span),
+            ast::Expr::Var(name) => {
+                // 守卫里的模式绑定名：换成取值表达式（见 [`Lowerer::bind_aliases`]）
+                match self.bind_aliases.iter().rev().find(|(n, _)| *n == *name) {
+                    Some((_, value)) => value.clone(),
+                    None => ir::Expr::name(name.clone(), span),
+                }
+            }
 
             // Sun 的 `[1, 2]` 就是 Lua 的位置字段表
             ast::Expr::Array(items) => {
@@ -2981,7 +2871,7 @@ fn top_uses_vararg(top: &ast::TopNode) -> bool {
             branches,
             r#else,
         } => {
-            uses_vararg(target)
+            target.as_ref().map_or(false, uses_vararg)
                 || uses_vararg(by)
                 || branches.iter().any(|(value, guard, body)| {
                     uses_vararg(value)
@@ -3057,9 +2947,14 @@ fn is_sun_array(subject: &ir::Expr, span: ir::Span) -> ir::Expr {
 ///
 /// 至少有一条——每个模式都会往里放东西（表/数组模式先放 `type` 守卫）。
 fn and_all(mut conds: Vec<ir::Expr>, span: ir::Span) -> ir::Expr {
-    let first = conds.remove(0);
+    // 变量模式恒真：`true` 留在条件里会生成 `true and 守卫`，白读一次
+    conds.retain(|c| c.kind != ir::ExprKind::True);
+    let Some(first) = conds.first().cloned() else {
+        return ir::Expr::boolean(true, span);
+    };
     conds
         .into_iter()
+        .skip(1)
         .fold(first, |acc, next| ir::Expr::bin(ir::BinOp::And, acc, next, span))
 }
 

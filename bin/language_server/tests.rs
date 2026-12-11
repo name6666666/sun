@@ -830,9 +830,17 @@ fn multi_meaning_keywords_document_every_usage() {
         );
     }
 
-    // by：步长 + 错误处理器，且要说清 catch 拿到的是处理器的返回值
+    // by：步长 + 错误处理器，且要说清 catch 拿到的是处理器的返回值；
+    // match 的两种形态（带目标 / 省略目标）与参数个数
     let by = body("by");
-    for needle in ["步长", "xpcall", "返回值"] {
+    for needle in [
+        "步长",
+        "xpcall",
+        "返回值",
+        "目标可以省略",
+        "一个**参数",
+        "函数(值, 分支表达式)",
+    ] {
         assert!(by.contains(needle), "`by` 漏了「{needle}」：\n{by}");
     }
 
@@ -851,13 +859,23 @@ fn multi_meaning_keywords_document_every_usage() {
         "_SunArray",
         "守卫",
         "什么也不生成",
+        "同一条",
+        "目标可省略",
     ] {
         assert!(m.contains(needle), "`match` 漏了「{needle}」：\n{m}");
     }
 
-    // else：`if` 的兜底 + 嫁给 match + 摊平成 elseif + if 表达式
+    // else：`if` 的兜底 + 嫁给 match + 摊平成一条 elseif 链 + if 表达式
     let els = body("else");
-    for needle in ["elseif", "嫁接", "match by", "另一个值", "任意匹配"] {
+    for needle in [
+        "elseif",
+        "嫁接",
+        "match by",
+        "另一个值",
+        "任意匹配",
+        "不可能命中多个分支",
+        "摊不平",
+    ] {
         assert!(els.contains(needle), "`else` 漏了「{needle}」：\n{els}");
     }
 

@@ -284,7 +284,7 @@ pub enum Top {
         r#else: Option<TopBox>,
     },
     MatchBy {
-        target: ExprNode,
+        target: Option<ExprNode>,
         by: ExprNode,
         branches: Vec<(ExprNode, Option<ExprNode>, BlockNode)>,
         r#else: Option<TopBox>,

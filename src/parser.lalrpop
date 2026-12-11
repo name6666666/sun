@@ -339,7 +339,7 @@ AssignOp = Node<_AssignOp>;
 _Elseable: Top = {
     "match" <target:Expr> "{" <branches:(<Pattern> <("if" <OpExpr5>)?> <Block>)*> "}" <r#else:("else" <ElseTail>)?>
     => Top::Match{target, branches, r#else: r#else.map(Into::into)},
-    "match" <target:Expr> "by" <by:Expr> "{" <branches:(<OpExpr5> <("if" <OpExpr5>)?> <Block>)*> "}" <r#else:("else" <ElseTail>)?>
+    "match" <target:Expr?> "by" <by:Expr> "{" <branches:(<OpExpr5> <("if" <OpExpr5>)?> <Block>)*> "}" <r#else:("else" <ElseTail>)?>
     => Top::MatchBy{
         target, by, branches, r#else: r#else.map(Into::into)
     },
