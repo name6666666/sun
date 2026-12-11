@@ -889,13 +889,13 @@ pub struct Builtin {
     pub detail: &'static str,
 }
 
-/// 按名字查全局（Lua 标准库 + 编译器注入的 `_sun` / `_SunArray`）。
+/// 按名字查全局（Lua 标准库 + 编译器注入的 `_sun` / `_SunArray` / `_SunEnum`）。
 pub fn builtin(name: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|b| b.name == name)
 }
 
 /// 全局环境里给的东西。前半是 Lua 标准库（不缺类型系统，先给个固定表——
-/// 补全 `pri` 能出 `print` 就够用了），最后两条是**编译器自己注入**的全局。
+/// 补全 `pri` 能出 `print` 就够用了），最后几条是**编译器自己注入**的全局。
 pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "print",
@@ -1081,5 +1081,10 @@ pub const BUILTINS: &[Builtin] = &[
         name: "_SunIsof",
         kind: CompletionKind::Function,
         detail: "function _SunIsof(value, cls)  — isof 的实现（编译器注入）",
+    },
+    Builtin {
+        name: "_SunEnum",
+        kind: CompletionKind::Class,
+        detail: "class _SunEnum  — 所有 enum 的基类（编译器注入）",
     },
 ];

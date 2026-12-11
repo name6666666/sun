@@ -2900,7 +2900,7 @@ print(Inner);
 // enum
 // ---------------------------------------------------------------------------
 
-/// 枚举落成一个类 + 一串实例成员（含序号与「实例 → 名字」的反查）。
+/// 枚举落成一个继承 `_SunEnum` 的类 + 一串实例成员（含序号与「实例 → 名字」的反查）。
 #[test]
 fn enum_lowers_to_a_class_of_instances() {
     let out = lua("enum Test { A, B = 2, C }");
@@ -2908,10 +2908,11 @@ fn enum_lowers_to_a_class_of_instances() {
         "local Test",
         "Test = {}",
         "Test.__index = Test",
-        "Test.init = function(self, number)",
-        "self._sunEnumNumber = number",
-        "Test.value = function(self)",
-        "return self._sunEnumNumber",
+        "Test.new = function",
+        // 基类只有一份：挂上、记住类型名、复制元方法
+        "setmetatable(Test, _G._SunEnum)",
+        "Test._sunEnumType = \"Test\"",
+        "Test.__tostring = _G._SunEnum.__tostring",
         "Test.A = Test.new(0)",
         "Test[Test.A] = \"A\"",
         "Test.B = Test.new(2)",
@@ -2921,8 +2922,30 @@ fn enum_lowers_to_a_class_of_instances() {
     ] {
         assert!(out.contains(needle), "缺少 `{}`：\n{}", needle, out);
     }
+    // 每个枚举不再各生成一份 init / value
+    assert!(!out.contains("Test.init ="), "{}", out);
+    assert!(!out.contains("Test.value ="), "{}", out);
     // 隐式值是「上一个成员 + 1」：显式值会重置序列，浮点保持浮点
     assert!(lua("enum E { A = 5, B, C = 1.5, D }").contains("E.D = E.new(2.5)"));
+}
+
+/// 基类补的东西：`name()` 报成员名，`__tostring` 拼成 `枚举.成员`。
+#[test]
+fn enum_members_print_as_type_dot_member() {
+    let src = r#"
+enum Color {
+    RED, GREEN = 2
+}
+print(Color.GREEN);
+print(Color.GREEN:name(), Color.RED:name());
+print(tostring(Color.RED) .. "!");
+print(Color);
+"#;
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "Color.GREEN\nGREEN\tRED\nColor.RED!\n<enum Color>");
+    }
+    // 空枚举没有成员，但类型名照样挂在类表上
+    assert!(lua("enum Empty {}").contains("Empty._sunEnumType = \"Empty\""));
 }
 
 /// 成员是实例：序号在 `value()` 上，名字靠 `Enum[成员]` 反查，`isof` 也认。
@@ -2980,13 +3003,14 @@ fn empty_enum_is_an_empty_class() {
     let src = r#"
 enum Empty {}
 let e = Empty.new();
-print(type(e), e:value());
+print(type(e), e:value(), e:name());
 "#;
     let out = lua(src);
     assert!(out.contains("Empty.__index = Empty"), "{}", out);
     assert!(out.contains("Empty.new = function"), "{}", out);
+    assert!(out.contains("setmetatable(Empty, _G._SunEnum)"), "{}", out);
     if let Some(stdout) = run(src) {
-        assert_eq!(stdout, "table\tnil");
+        assert_eq!(stdout, "table\tnil\tnil");
     }
 }
 
@@ -3017,8 +3041,17 @@ fn enum_rejects_duplicate_names_and_overflow() {
     assert!(err("enum E { A = 9223372036854775808 }").contains("64 位"));
     // 隐式加 1 溢出
     assert!(err("enum E { A = 9223372036854775807, B }").contains("64 位"));
-    // `new` / `init` / `value` / `_attrs` / `__index` 是类表上的入口
-    for name in ["new", "init", "value", "_attrs", "__index"] {
+    // `new` / `init` / `value` / `name` / `__index` / `__tostring` / `_sunEnumType`
+    // 都是类表上的入口
+    for name in [
+        "new",
+        "init",
+        "value",
+        "name",
+        "__index",
+        "__tostring",
+        "_sunEnumType",
+    ] {
         assert!(
             err(&format!("enum E {{ {} }}", name)).contains("不能当成员名"),
             "`{}` 应该被拒绝",

@@ -855,35 +855,38 @@ impl Lowerer {
         Ok(out)
     }
 
-    /// `enum Name { A, B = 2, C }` —— 一个类，每个成员是它的一个实例：
+    /// `enum Name { A, B = 2, C }` —— 一个继承 `_SunEnum` 的类，每个成员是它的一个实例：
     ///
     /// ```lua
-    /// local Name = {}                       -- 类表（下面这些和 class 完全一样）
+    /// local Name = {}                       -- 类骨架和 class 完全一样
     /// Name.__index = Name
-    /// Name._attrs = function(self) end
+    /// Name.__sun_internal_attrs = function(self) end   -- 实例字段初始化器
     /// Name.new = function(...) … end
-    /// Name.init = function(self, number) self._sunEnumNumber = number end
-    /// Name.value = function(self) return self._sunEnumNumber end
+    /// setmetatable(Name, _G._SunEnum)       -- 继承基类
+    /// Name._sunEnumType = "Name"            -- 供 __tostring 拼 "Name.A"
+    /// Name.__tostring = _G._SunEnum.__tostring
     /// Name.A = Name.new(0)                  -- 成员是实例
     /// Name[Name.A] = "A"                    -- 反查：实例 → 名字
     /// Name.B = Name.new(2)
     /// Name[Name.B] = "B"
     /// ```
     ///
-    /// 也就是和这段 Sun 等价：
+    /// 也就是和这段 Sun 等价（`_SunEnum` 是注入的基类）：
     ///
     /// ```sun
-    /// class Name {
-    ///     init(number) { self._sunEnumNumber = number; }
-    ///     value() { return self._sunEnumNumber; }
-    /// }
+    /// class Name extends _SunEnum {}
     /// Name.A = Name.new(0);
     /// Name[Name.A] = "A";
     /// ```
     ///
+    /// `init(number)` / `value()` / `name()` / `__tostring` 只有基类那一份，
+    /// 源码在 `src/ir/runtime/enum.lua`。每个枚举多出来的只有三件：挂基类、
+    /// 记自己的类型名、把 `__tostring` 复制到类表上（元方法不沿 `__index` 继承）。
+    ///
     /// 为什么摊成类：成员于是和普通实例一模一样——`Name.A isof Name` 成立、
-    /// `match 值 { isof Name { … } }` 直接能用、`Name.A.value()` 拿到序号。
-    /// 序号也存在成员自己身上（`_sunEnumNumber`），不靠「成员位置」去数。
+    /// `match 值 { isof Name { … } }` 直接能用、`Name.A:value()` 拿到序号、
+    /// `tostring(Name.A)` 得到 `"Name.A"`。序号也存在成员自己身上
+    /// （`_sunEnumNumber`），不靠「成员位置」去数。
     ///
     /// 几处刻意的选择：
     ///
@@ -892,8 +895,11 @@ impl Lowerer {
     ///   在运行期算就得让 `Name.new` 的前一个成员可见，多绕一圈没意义。
     /// * **序号保持整数/浮点的区别**：`A = 1.5` 后面的成员是 `2.5` 而不是 `2`，
     ///   打印出来也带 `.0`。
-    /// * 成员名不能是 `new` / `init` / `value` / `_attrs` / `__index`——它们都是类表上
-    ///   编译器生成的入口，占了就会把构造或取值搞坏，编译期直接报错。
+    /// * **不提供 `__eq`**：同值的两个成员是不同实例，两个枚举之间也不该判等。
+    ///   比较仍是「同一个成员」才算相等。
+    /// * 成员名不能是 `new` / `init` / `value` / `name` / `__index` / `__tostring` /
+    ///   `_sunEnumType`——它们都是类表上的入口，占了就会把构造、取值或打印搞坏，
+    ///   编译期直接报错。（实例字段初始化器带内部前缀，成员名撞不上，不在此列。）
     fn enum_stmt(
         &mut self,
         span: ir::Span,
@@ -908,46 +914,34 @@ impl Lowerer {
         let cls_span = sp(name.span);
         let class = || ir::Expr::name(cls.text.clone(), cls_span);
 
-        // `init(number) { self._sunEnumNumber = number; }`
-        let self_name = ir::Name::new("self", span);
-        let number = ir::Name::new("number", span);
-        let enum_number = || ir::Expr::dot(ir::Expr::name("self", span), ENUM_NUMBER_FIELD, span);
-        out.push(set_field(
-            class(),
-            "init",
-            ir::Expr::function(
-                ir::FuncBody {
-                    params: vec![ir::Param::new(self_name.clone()), ir::Param::new(number.clone())],
-                    vararg: false,
-                    span,
-                    body: ir::Block::new(
-                        vec![ir::Stmt::assign(
-                            vec![enum_number()],
-                            vec![ir::Expr::name(number.text.clone(), number.span)],
-                            span,
-                        )],
-                        span,
-                    ),
-                },
+        // 继承基类：`setmetatable(名字, _G._SunEnum)`。
+        // `init` / `value` / `name` / `__tostring` 都只有基类那一份
+        // （`src/ir/runtime/enum.lua`，编译期压成一行注入），每个枚举不再各生成一套。
+        out.push(ir::Stmt::call(
+            ir::Expr::call(
+                global("setmetatable", span),
+                ir::Args::list(vec![class(), global("_SunEnum", span)]),
                 span,
             ),
             span,
         ));
 
-        // `value() { return self._sunEnumNumber; }`
+        // `_tostring` 要拼出 `名字.成员`，先把自己叫什么记在类表上。
         out.push(set_field(
             class(),
-            "value",
-            ir::Expr::function(
-                ir::FuncBody {
-                    params: vec![ir::Param::new(self_name)],
-                    vararg: false,
-                    span,
-                    body: ir::Block::new(vec![ir::Stmt::ret(vec![enum_number()], span)], span),
-                },
-                span,
-            ),
-            span,
+            ENUM_TYPE_FIELD,
+            ir::Expr::string(name.node.as_str(), cls_span),
+            cls_span,
+        ));
+
+        // 元方法**不沿 `__index` 继承**：Lua 查元方法只读元表的原始字段
+        // （`luaT_gettmbyobj` 走 rawget），基类上的 `__tostring` 不会被看见，
+        // 所以显式挂一份到类表上——函数体仍是基类那个。
+        out.push(set_field(
+            class(),
+            "__tostring",
+            ir::Expr::dot(global("_SunEnum", span), "__tostring", span),
+            cls_span,
         ));
 
         let mut seen: Vec<&str> = Vec::new();
@@ -964,7 +958,7 @@ impl Lowerer {
             if ENUM_RESERVED.contains(&member.node.as_str()) {
                 return Err(Error::new(
                     format!(
-                        "`{}` 是枚举在类表上生成的入口（`new` / `init` / `value` / `_attrs` / `__index`），不能当成员名",
+                        "`{}` 是枚举类表上的入口（`new` / `init` / `value` / `name` / `__index` / `__tostring` / `_sunEnumType`），不能当成员名",
                         member.node
                     ),
                     sp(member.span),
@@ -2333,12 +2327,27 @@ fn set_field(obj: ir::Expr, field: &str, value: ir::Expr, span: ir::Span) -> ir:
     ir::Stmt::assign(vec![ir::Expr::dot(obj, field, span)], vec![value], span)
 }
 
-/// 枚举成员身上存序号的那个字段名（`Name.A.value()` 读的就是它）。
-const ENUM_NUMBER_FIELD: &str = "_sunEnumNumber";
+/// 枚举类表上存「自己叫什么」的字段：`__tostring` 拿它拼 `名字.成员`。
+///
+/// （序号那个字段 `_sunEnumNumber` 只活在运行时基类 `runtime/enum.lua` 里，
+/// 降级代码不直接碰它。）
+const ENUM_TYPE_FIELD: &str = "_sunEnumType";
 
-/// 枚举成员不能用的名字：这五个都是编译器在类表上生成的入口
-/// （占了就会把构造、取值或实例索引搞坏）。
-const ENUM_RESERVED: [&str; 5] = ["new", "init", "value", "_attrs", "__index"];
+/// 枚举成员不能用的名字：`new` / `__index` 是类骨架、`init` / `value` / `name` /
+/// `__tostring` 是基类给的入口、`_sunEnumType` 是枚举自己的类型名。占了就会把构造、
+/// 取值或打印搞坏，编译期直接报错。
+///
+/// 实例字段初始化器那个字段不在列——它带 `__sun_internal_` 前缀，且编译器会挑一个
+/// 源码里没出现过的前缀（见 `internal_prefix`），成员名撞不上。
+const ENUM_RESERVED: [&str; 7] = [
+    "new",
+    "init",
+    "value",
+    "name",
+    "__index",
+    "__tostring",
+    "_sunEnumType",
+];
 
 /// 枚举成员的值：编译期就算好的数字。
 ///

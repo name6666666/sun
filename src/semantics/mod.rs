@@ -22,10 +22,11 @@
 //! `setmetatable(Child, Parent)` 继承静态成员；实例方法补一个隐式 `self` 形参，
 //! 实例字段沿构造路径的 `_attrs` 按「父先子后」初始化（详见 [`lower`]）。
 //!
-//! `enum` 降级成**一个类 + 每个成员一个实例**：成员带 `init(number)` / `value()`
-//! 两件东西（序号存在 `_sunEnumNumber` 上），另有 `Enum[成员] = "名字"` 的反查。
-//! 于是 `Enum.A isof Enum` 成立、`match` 的 `isof` 模式认得出，序号仍在编译期
-//! 算好（详见 [`lower`]）。
+//! `enum` 降级成**一个继承 `_SunEnum` 的类 + 每个成员一个实例**：`init` / `value` /
+//! `name` / `__tostring` 都在注入的基类上（`src/ir/runtime/enum.lua`），每个枚举只
+//! 记一条自己的类型名、建实例、写 `Enum[成员] = "名字"` 的反查。于是
+//! `Enum.A isof Enum` 成立、`match` 的 `isof` 模式认得出、`tostring(Enum.A)` 就是
+//! `"Enum.A"`。序号仍在编译期算好（详见 [`lower`]）。
 //!
 //! 数组字面量 `[...]` 是 **0 基**表，元表指向全局 `_SunArray`，长度记在 `__sun_len`
 //! 上（Lua 的 `#` 只看数组部分，对 0 基表不可靠）：`[a, b]` 降级成
@@ -148,10 +149,11 @@ impl Options {
 /// 一步到位：Sun 源码 → Lua 源码 + 映射表（默认选项）。
 ///
 /// `path` 是 Sun 源文件路径：编译期报错会带上它（`path:行:列: 消息`），
-/// 生成的 Lua 最前面还会注入 `_G._SunArray` 类，并往全局 `_G._sun` 里登记本文件
+/// 生成的 Lua 最前面还会注入运行时支持（`_G._SunArray` / `_G._SunIsof` /
+/// `_G._SunEnum`），并往全局 `_G._sun` 里登记本文件
 /// （键是 `debug.getinfo` 的 source 原文，值是 `path` / `transformLine`），供运行时回溯。
-/// 两段注入都压在第 1 行，用户代码从第 2 行开始。
-/// 传空串表示"没有文件"——不注入这两段、报错也不带路径（测试/内存编译用；
+/// 全部注入都压在第 1 行，用户代码从第 2 行开始。
+/// 传空串表示"没有文件"——不注入这些、报错也不带路径（测试/内存编译用；
 /// 这时生成代码里引用的全局要由调用方自己提供）。
 pub fn emit(source: &str, path: &str) -> Result<ir::Output, Error> {
     emit_with(source, path, &Options::default())

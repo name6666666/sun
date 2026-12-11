@@ -512,3 +512,36 @@ fn array_prelude_is_a_compile_time_one_liner() {
     // 296 行源码压进 ~9KB 的一行，行数没变少就说明真的没丢内容
     assert!(src.lines().count() >= 290, "{}", src.lines().count());
 }
+
+/// 同样的规矩适用于 `_SunIsof` 与 `_SunEnum`：编译期常量、压成一行、不带注释。
+#[test]
+fn isof_and_enum_preludes_are_compile_time_one_liners() {
+    for (prelude, src, head) in [
+        (
+            emit::ISOF_PRELUDE,
+            include_str!("runtime/isof.lua"),
+            "if _G._SunIsof==nil then",
+        ),
+        (
+            emit::ENUM_PRELUDE,
+            include_str!("runtime/enum.lua"),
+            "if _G._SunEnum==nil then",
+        ),
+    ] {
+        let joined = src
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(prelude, joined, "编译期常量与源码不同步");
+        assert!(!prelude.contains('\n'), "注入段必须是一行");
+        assert!(!prelude.contains("--"), "注入段不该带 Lua 注释");
+        assert!(prelude.starts_with(head), "{}", prelude);
+        assert!(
+            prelude.ends_with("end"),
+            "…{}",
+            &prelude[prelude.len() - 12..]
+        );
+    }
+}

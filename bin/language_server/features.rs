@@ -386,7 +386,7 @@ fn symbol_kind(kind: DeclKind) -> SymbolKind {
 /// 1. 光标底下是**关键字** → 关键字文档（语法骨架 + 说明 + 示例）；
 /// 2. 是标识符、且能解析到本地声明 → **源码里的定义头**（`function update(dt) {`），
 ///    再补上是哪一类、属于哪个类、来自哪个模块；
-/// 3. 解析不到声明 → 编译器注入的全局（`_sun` / `_SunArray`）或 Lua 标准库；
+/// 3. 解析不到声明 → 编译器注入的全局（`_sun` / `_SunArray` / `_SunEnum`）或 Lua 标准库；
 ///    还不中就看它是不是 `#关键字` 那种逃生写法，把关键字的说明给出来。
 pub fn hover(analysis: &Analysis, src: &str, at: usize) -> Option<Hover> {
     let i = lexer::token_touching(&analysis.toks, at)?;
@@ -417,7 +417,7 @@ fn ident_hover(analysis: &Analysis, src: &str, i: usize) -> Option<(String, (usi
         return Some((decl_markdown(decl, token.escaped), token.span));
     }
     if let Some(builtin) = symbols::builtin(name) {
-        // 有专门文档的（`_sun` / `_SunArray`）连同说明一起给；其余（Lua 标准库）
+        // 有专门文档的（`_sun` / `_SunArray` / `_SunEnum`）连同说明一起给；其余（Lua 标准库）
         // 只有一行签名——它们的用法在 Lua 手册里，这里不重复编一遍。
         let out = match docs::global(name) {
             Some(global) => format!(

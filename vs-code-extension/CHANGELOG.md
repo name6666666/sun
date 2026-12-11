@@ -1,5 +1,19 @@
 # Change Log
 
+## [0.1.6]
+
+- 抽出**枚举基类 `_SunEnum`**（`src/ir/runtime/enum.lua`，和其它运行时一样编译期
+  压成一行、注入到生成代码第 1 行）。所有 `enum` 生成的类都
+  `setmetatable(类, _SunEnum)`，`init` / `value` / `name` / `__tostring` 只有一份：
+  - `成员:value()` 序号、`成员:name()` 成员名（等价于 `类[成员]` 反查）
+  - `tostring(成员)` / `print(成员)` 输出 `枚举.成员`（`tostring(Phase.Menu)`
+    就是 `"Phase.Menu"`）；打印类本身是 `<enum 枚举>`
+  - `__tostring` 因为是元方法（Lua 只读元表的原始字段、不沿 `__index`），
+    生成时复制一份到每个枚举的类表上，函数体共用
+  - 不给 `__eq`：同值成员仍是不同实例，跨枚举也不判等
+  - 成员名新增禁用 `name` / `__tostring` / `_sunEnumType`（和原有入口一起报错）
+- 文档：`enum` 重写，新增 `_SunEnum` 全局悬浮说明
+
 ## [0.1.5]
 
 - `enum` 的降级换成「**一个类 + 每个成员一个实例**」：

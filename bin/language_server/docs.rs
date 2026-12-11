@@ -413,29 +413,29 @@ pub const KEYWORDS: &[Keyword] = &[
         name: "enum",
         title: "定义枚举",
         syntax: "enum 名字 { 成员, 成员 = 值, ... }",
-        body: "一组有名字的常量。降级成**一个类 + 每个成员一个实例**，等价于：\n\
+        body: "一组有名字的常量。降级成**一个继承 `_SunEnum` 的类，每个成员一个实例**：\n\
+               基类 `_SunEnum` 由编译器注入（`src/ir/runtime/enum.lua`），`init` / `value` /\n\
+               `name` / `__tostring` 只有这一份；每个枚举只是 `setmetatable(类, _SunEnum)`、\n\
+               记下自己的类型名，然后 `类.成员 = 类.new(序号)`、`类[类.成员] = \"成员\"`。\n\
                \n\
-               ```sun\n\
-               class 名字 {\n\
-                   init(number) { self._sunEnumNumber = number; }\n\
-                   value() { return self._sunEnumNumber; }\n\
-               }\n\
-               名字.成员 = 名字.new(序号);\n\
-               名字[名字.成员] = \"成员\";\n\
-               ```\n\
+               * `成员:value()` —— 序号；\n\
+               * `成员:name()` —— 成员名（就是 `类[成员]` 那条反查）；\n\
+               * `tostring(成员)` / `print(成员)` —— 拼成 `枚举.成员`；\n\
+               * `类[成员]` —— 反查名字；`成员 isof 类` 为真，`match 值 { isof 类 { … } }` 认得出。\n\
                \n\
-               于是成员和普通实例完全一样：`名字.成员:value()` 拿序号、\n\
-               `名字[名字.成员]` 反查名字、`名字.成员 isof 名字` 为真，\n\
-               `match 值 { isof 名字 { … } }` 也能用。比较就是比较同一个实例：\n\
-               `Phase.Menu == Phase.Menu` 为真、`Phase.Menu == Phase.Playing` 为假。\n\
+               元方法只放基类不够：Lua 找元方法只看元表的**原始字段**、不沿 `__index`，\n\
+               所以每个枚举顺手把基类的 `__tostring` 复制到自己的类表上（函数体共用）。\n\
+               \n\
+               比较仍是比较同一个实例：`Phase.Menu == Phase.Menu` 为真、`== Phase.Playing`\n\
+               为假；同值的两个成员是不同实例，也不跨枚举判等（不提供 `__eq`）。\n\
                \n\
                序号默认从 0 开始，之后每个成员是「上一个 + 1」，也可以显式给数字；\n\
                显式值会重置这个序列（第一个是 0，`B = 2` 后面的 `C` 就是 3）。序号在\n\
                编译期算好，存在成员自己身上（`_sunEnumNumber`），不靠位置去数。\n\
-               成员名重复是编译期错误；`new` / `init` / `value` / `_attrs` / `__index`\n\
-               是类表上生成的入口，也不能当成员名。\n\
+               成员名重复是编译期错误；`new` / `init` / `value` / `name` / `__index` /\n\
+               `__tostring` / `_sunEnumType` 是类表上的入口，也不能当成员名。\n\
                只收数字字面量：类型标注和字符串值都不支持。",
-        example: "enum Color {\n    RED,\n    GREEN = 2,\n    BLUE\n}\n\nprint(Color.BLUE:value());\nprint(Color[Color.GREEN]);\nprint(Color.RED isof Color);\n\nlet c = Color.GREEN;\nmatch c {\n    == Color.RED {\n        print(\"red\");\n    }\n    isof Color {\n        print(\"some color\");\n    }\n}",
+        example: "enum Color {\n    RED,\n    GREEN = 2,\n    BLUE\n}\n\nprint(Color.BLUE:value());\nprint(Color.BLUE:name());\nprint(Color.BLUE);\nprint(Color[Color.GREEN]);\nprint(Color.RED isof Color);\n\nlet c = Color.GREEN;\nmatch c {\n    == Color.RED {\n        print(\"red\");\n    }\n    isof Color {\n        print(\"some color\");\n    }\n}",
     },
     Keyword {
         name: "label",
@@ -532,5 +532,23 @@ pub const GLOBALS: &[Global] = &[
                元表是类表，类表的元表是父类，所以继承天然被覆盖。\n\
                只用到了 `getmetatable`，因此手写了元表的普通表也能判断。",
         example: "print(_SunIsof(Dog.new(), Animal));\nprint(Dog.new() isof Animal);",
+    },
+    Global {
+        name: "_SunEnum",
+        signature: "class _SunEnum  -- 所有 enum 的基类",
+        body: "编译器注入的枚举基类。`enum 名字 { … }` 生成的类都\n\
+               `setmetatable(名字, _SunEnum)`，`init` / `value` / `name` / `__tostring`\n\
+               只有这一份：\n\
+               * `init(number)`：构造时把序号存进 `self._sunEnumNumber`；\n\
+               * `value()`：读回序号；\n\
+               * `name()`：成员名（查类表上的 `类[成员]` 反查项）；\n\
+               * `__tostring`：拼成 `枚举.成员`，类型名取自类表上的 `_sunEnumType`。\n\
+               \n\
+               元方法不会被继承（Lua 只看元表的原始字段），所以每个枚举生成时会把\n\
+               `__tostring` 复制到自己的类表上，函数体仍是这一个。\n\
+               `__eq` 故意不给：同值成员是不同实例、跨枚举也不该判等。\n\
+               注入段整段压在生成代码第 1 行，`_G._SunEnum` 已有值就跳过，不覆盖\n\
+               使用者自己的实现。",
+        example: "enum Color { RED, GREEN }\nprint(Color.RED:value(), Color.RED:name());\nprint(tostring(Color.GREEN));",
     },
 ];

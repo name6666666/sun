@@ -146,7 +146,7 @@ fn classify(src: &str, toks: &[Token], index: &Index, i: usize) -> u32 {
     if let Some(decl) = index.resolve(name, t.span.0) {
         return type_of(decl.kind);
     }
-    // 全局：Lua 标准库 + 编译器注入的 `_sun` / `_SunArray`。它们在源码里没有声明，
+    // 全局：Lua 标准库 + 编译器注入的 `_sun` / `_SunArray` / `_SunEnum`。它们在源码里没有声明，
     // 但补全/悬浮都认，染色也得跟上——`_SunArray` 该是类色，不是一片变量色。
     if let Some(builtin) = symbols::builtin(name) {
         return builtin_type(builtin.kind);

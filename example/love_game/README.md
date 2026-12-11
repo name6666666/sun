@@ -37,7 +37,7 @@ love .
 ## 这个示例演示了什么
 
 - **`class` / `extends` / 方法覆盖**：`Entity` → `Star`（继承匀速下落）、`Entity` → `Spark`（覆盖 `update`，加自重和阻力）。构造一律 `Star.new(x, speed)`，实例方法自带隐式 `self`。
-- **`enum`**：`enum Phase { Menu = 0, Playing, Over }` 降级成一个类 + 每个成员一个实例（`Phase.Playing:value() == 1`、`Phase[Phase.Playing] == "Playing"`），状态机直接 `phase == Phase.Playing`。
+- **`enum`**：`enum Phase { Menu = 0, Playing, Over }` 降级成一个**继承注入基类 `_SunEnum`** 的类 + 每个成员一个实例：`Phase.Playing:value() == 1`、`Phase.Playing:name() == "Playing"`、`tostring(Phase.Playing)` 就是 `"Phase.Playing"`，状态机直接 `phase == Phase.Playing`。
 - **`const`**：`const W = 960;`（关掉变量属性后退化成编译期检查，改它就报错）。
 - **模板字符串**：`` `SCORE  $score$` `` 直接生成 `"SCORE  " .. tostring(score)`，不用手写 `tostring`。
 - **`for i = n -> 1 by -1`**、`while`、`if / else if / else`、`continue`、复合赋值（`self.vx *= 0.985;`）。

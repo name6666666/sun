@@ -593,24 +593,29 @@ async fn service_publishes_diagnostics_on_open() {
 // 全局 / 关键字文档 / 重命名位置（第 47 轮）
 // ---------------------------------------------------------------------------
 
-/// `_sun` / `_SunArray` 是编译器注入的全局：补全要能出、hover 要有说明、
+/// `_sun` / `_SunArray` / `_SunEnum` 是编译器注入的全局：补全要能出、hover 要有说明、
 /// 染色别当成「认不出来的变量」。
 #[test]
 fn injected_globals_are_known_everywhere() {
-    let text = "let e = _sun;\nlet a = _SunArray;\n";
+    let text = "let e = _sun;\nlet a = _SunArray;\nlet n = _SunEnum;\n";
     let analysis = analyzed(text);
 
-    // 补全：不敲前缀时全局表里就有这两个名字
+    // 补全：不敲前缀时全局表里就有这几个名字
     let labels = labels(complete(text, text.len()));
     assert!(labels.contains(&"_sun".to_string()), "{labels:?}");
     assert!(labels.contains(&"_SunArray".to_string()), "{labels:?}");
+    assert!(labels.contains(&"_SunEnum".to_string()), "{labels:?}");
 
     // hover：`_sun` 给出它到底是干什么的
     let at = offset_of(text, "_sun", 0);
     let value = hover_text(&analysis, text, at);
     assert!(value.contains("transformLine"), "{value}");
+    // hover：`_SunEnum` 也一样（枚举基类）
+    let at = offset_of(text, "_SunEnum", 0);
+    let value = hover_text(&analysis, text, at);
+    assert!(value.contains("枚举基类"), "{value}");
 
-    // 染色：`_sun` 是变量，`_SunArray` 是类
+    // 染色：`_sun` 是变量，`_SunArray` / `_SunEnum` 是类
     let tokens = decoded(&features::semantic_tokens(&analysis, text));
     let at = |line, ch| {
         tokens
@@ -620,6 +625,7 @@ fn injected_globals_are_known_everywhere() {
     };
     assert_eq!(at(0, 8), Some(6), "_sun 该是变量色：{tokens:?}");
     assert_eq!(at(1, 8), Some(1), "_SunArray 该是类色：{tokens:?}");
+    assert_eq!(at(2, 8), Some(1), "_SunEnum 该是类色：{tokens:?}");
 }
 
 /// 悬浮的文本（测试用）。
@@ -755,9 +761,19 @@ fn multi_meaning_keywords_document_every_usage() {
         assert!(m.contains(needle), "`match` 漏了「{needle}」：\n{m}");
     }
 
-    // enum：是「类 + 实例」，不是一张数字表
+    // enum：是「继承 _SunEnum 的类 + 实例」，不是一张数字表
     let e = body("enum");
-    for needle in ["实例", ":value()", "_sunEnumNumber", "反查", "isof"] {
+    for needle in [
+        "实例",
+        ":value()",
+        ":name()",
+        "_sunEnumNumber",
+        "反查",
+        "isof",
+        "_SunEnum",
+        "tostring",
+        "元方法",
+    ] {
         assert!(e.contains(needle), "`enum` 漏了「{needle}」：\n{e}");
     }
 }

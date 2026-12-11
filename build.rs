@@ -14,6 +14,7 @@ fn main() {
         "array_prelude.rs",
     );
     emit_prelude("src/ir/runtime/isof.lua", "ISOF_PRELUDE", "isof_prelude.rs");
+    emit_prelude("src/ir/runtime/enum.lua", "ENUM_PRELUDE", "enum_prelude.rs");
 }
 
 /// 把一份给人读的运行时 Lua（缩进排版、能被 LuaJIT 单独语法检查）压成一行、
