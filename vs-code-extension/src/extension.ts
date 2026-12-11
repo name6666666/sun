@@ -69,12 +69,18 @@ async function start(command: string): Promise<void> {
   };
 
   const clientOptions: LanguageClientOptions = {
-    documentSelector: [{ scheme: 'file', language: 'sun' }],
+    // `sun-toml` 也挂在这个服务器上：Sun.toml 的键名、取值、模块规则都是编译器
+    // 自己定义的，没有任何通用 TOML 工具知道 `[modules] roots` 是什么。
+    documentSelector: [
+      { scheme: 'file', language: 'sun' },
+      { scheme: 'file', language: 'sun-toml' },
+    ],
     outputChannelName: CLIENT_NAME,
     synchronize: {
       // 跨文件 `import` 要靠文件系统通知：新建/改动别的 .sun 文件后跳转才准。
+      // Sun.toml 也要盯——改了 `[modules] roots`，跳转规则当场就得换。
       // watcher 每次 start 新建一个，stop 里统一 dispose，不跟着 client 一起活。
-      fileEvents: (watcher = vscode.workspace.createFileSystemWatcher('**/*.sun')),
+      fileEvents: (watcher = vscode.workspace.createFileSystemWatcher('**/{*.sun,Sun.toml}')),
     },
   };
 

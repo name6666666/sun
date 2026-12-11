@@ -284,6 +284,14 @@ if _G._SunArray==nil then
         for i=0,n-1 do out[i+1]=self[i] end
         return out
     end
+    local P={}
+    local proxied=setmt({},{__mode='k'})
+    local bound=setmt({},{__mode='k'})
+    function A:proxy()
+        local t={}
+        proxied[t]=self
+        return setmt(t,P)
+    end
     function A:__newindex(key,value)
         if type(key)=='number' then
             error('_SunArray: cannot add an element by index; use push() instead',2)
@@ -292,5 +300,47 @@ if _G._SunArray==nil then
     end
     function A:__tostring() return '_SunArray('..self.__sun_len..')' end
     A.__len=A.len
+    function P.__index(t,k)
+        local a=proxied[t]
+        if type(k)=='number' then
+            if k<1 then return nil end
+            return a[k-1]
+        end
+        local v=a[k]
+        if type(v)~='function' then return v end
+        local cache=bound[t]
+        if cache==nil then cache={} bound[t]=cache end
+        local f=cache[k]
+        if f==nil then
+            f=function(...) return v(a,...) end
+            cache[k]=f
+        end
+        return f
+    end
+    function P.__newindex(t,k,v)
+        local a=proxied[t]
+        if type(k)=='number' then
+            if k<1 then error('_SunArrayProxy: index must be >= 1 (the proxy is 1-based)',2) end
+            rawset(a,k-1,v)
+            if k>a.__sun_len then a.__sun_len=k end
+            return
+        end
+        rawset(a,k,v)
+    end
+    function P.__len(t) return proxied[t].__sun_len end
+    function P.__pairs(t)
+        local a=proxied[t]
+        local i=1
+        return function()
+            local n=a.__sun_len
+            if i>n then return nil end
+            local k=i
+            i=i+1
+            return k,a[k-1]
+        end
+    end
+    P.__ipairs=P.__pairs
+    function P.__tostring(t) return 'SunArrayProxy('..proxied[t].__sun_len..')' end
+    _G._SunArrayProxy=P
     _G._SunArray=A
 end

@@ -591,9 +591,32 @@ pub const GLOBALS: &[Global] = &[
                `reduce` / `every` / `some` / `find` / `findIndex` / `indexOf` /\n\
                `lastIndexOf` / `includes`。\n\
                下标一律 0 基，`slice` / `splice` 支持负下标（从末尾倒数）。\n\
+               要和只认 1 基表的库（`table.sort`、`love.graphics.polygon`）打交道时，\n\
+               用 `toTable()` 拿一份 1 基副本，或用 `proxy()` 拿一个跟着变的 1 基视图\n\
+               （见 `_SunArrayProxy`）。\n\
                注入段整段压在生成代码的第 1 行，`_G._SunArray` 已有值就跳过，不覆盖\n\
                使用者自己的实现。",
         example: "let list = [1, 2, 3];\nprint(list:len());\nlist:push(4);\nprint(list[1]);\nlist[1] = 20;\nfor i, v in list:iter() {\n    print(i, v);\n}",
+    },
+    Global {
+        name: "_SunArrayProxy",
+        signature: "class _SunArrayProxy  -- _SunArray 的 1 基视图",
+        body: "`数组:proxy()` 返回的东西：一个**1 基**的表，读写和长度都转发到原来的\n\
+               `_SunArray` 上，不复制元素。给只认 1 基的 Lua 库用（`table.sort`、\n\
+               `table.concat`、`unpack`、`love.graphics.polygon` 之类）。\n\n\
+               * `view[1]` 就是 `array[0]`；`view[i] = v` 直接写回 `array[i - 1]`；\n\
+               * 写到 `len` 之外会自动把数组拉长（中间空位仍是 `nil`）；下标 `<= 0` 报错；\n\
+               * `view:len()` 到处都能用；`#view` 需要宿主支持表的 `__len`（Lua 5.2+）。\n\
+                 **Lua 5.1 / LuaJIT 上 `#view` 恒为 0**，`pairs` 也走不到元方法——\n\
+                 这两个宿主要么用 `view:len()` + 显式下标，要么改用 `toTable()`；\n\
+               * 数组变了视图跟着变（视图里没有缓存），所以 `array:push(v)` 之后\n\
+                 `view[view:len()]` 立刻是新元素；\n\
+             * 数组的方法照样能用（`view:sort()`、`view:len()`、`view:toTable()`）：\n\
+               视图会把 `self` 换回原来的 `_SunArray` 再调，因为那些方法内部是 0 基\n\
+               读写，直接拿视图当 `self` 会整体错一位。所以 `view:sort()` 排的\n\
+               就是数组本身，视图跟着变；\n\
+             * 判定用 `getmetatable(x) == _SunArrayProxy`，别靠字段名嗅探。",
+        example: "let list = [3, 1, 2];\nlet view = list:proxy();\nprint(view[1], view:len());\nview[2] = 20;\nprint(list[1]);\nlist:sort();\nprint(view[1], view:len());\nprint(view:toTable():len());",
     },
     Global {
         name: "_SunIsof",

@@ -9,7 +9,7 @@
 //! 对齐」这类最难查的 bug。
 
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 use lsp_types::{
@@ -29,14 +29,18 @@ use tower_lsp::{Client, LanguageServer, LspService, Server, async_trait};
 
 use crate::analysis::{self, Analysis, Doc, DocumentStore};
 use crate::features;
+use sun::manifest::{Manifest, FILE_NAME};
 
 /// 一个客户端连接的完整状态。
 pub struct Backend {
     /// 用来主动发通知（诊断、日志）——就是那条「服务端 → 客户端」的通道。
     client: Client,
     docs: DocumentStore,
-    /// 工作区根目录：跨文件跳转在当前目录找不到时，退到这里再找一遍。
+    /// 工作区根目录：没有 `Sun.toml` 时，跨文件跳转退到这里再找一遍。
     root: RwLock<Option<PathBuf>>,
+    /// 工作区的 `Sun.toml`。有它时 `import` 的解析规则完全听它的——
+    /// 和 `sun build` 读的是同一份，编辑器和编译器不会再各说各话。
+    manifest: RwLock<Option<Manifest>>,
 }
 
 impl Backend {
@@ -45,11 +49,23 @@ impl Backend {
             client,
             docs: DocumentStore::default(),
             root: RwLock::new(None),
+            manifest: RwLock::new(None),
         }
     }
 
     fn root(&self) -> Option<PathBuf> {
         self.root.read().expect("根目录锁被毒化").clone()
+    }
+
+    fn manifest(&self) -> Option<Manifest> {
+        self.manifest.read().expect("清单锁被毒化").clone()
+    }
+
+    /// 从 `dir` 向上找 `Sun.toml` 并读进来。读坏了就当没有：语言服务器不该因为
+    /// 一份清单写错就整体失灵，`sun build` 会给出正经的报错。
+    fn reload_manifest(&self, dir: &Path) {
+        let loaded = Manifest::find(dir).and_then(|path| Manifest::load(&path).ok());
+        *self.manifest.write().expect("清单锁被毒化") = loaded;
     }
 
     /// 取文档，并把光标所在的字节偏移算出来。
@@ -132,6 +148,9 @@ impl LanguageServer for Backend {
                     .and_then(|folders| folders.first())
                     .and_then(|folder| folder.uri.to_file_path().ok())
             });
+        if let Some(dir) = &root {
+            self.reload_manifest(dir);
+        }
         *self.root.write().expect("根目录锁被毒化") = root;
 
         Ok(InitializeResult {
@@ -156,6 +175,15 @@ impl LanguageServer for Backend {
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
         let item = params.text_document;
         let doc = self.docs.open(item.uri.clone(), item.text, item.version);
+        if is_manifest_uri(&item.uri) {
+            // 刚打开/刚改了 Sun.toml → 立刻重读，后面的跳转马上按新规则走
+            if let Ok(path) = item.uri.to_file_path() {
+                if let Some(dir) = path.parent() {
+                    self.reload_manifest(dir);
+                }
+            }
+            return;
+        }
         self.publish(item.uri, &doc).await;
     }
 
@@ -167,6 +195,14 @@ impl LanguageServer for Backend {
             return;
         };
         let doc = self.docs.change(&uri, change.text, version);
+        if is_manifest_uri(&uri) {
+            if let Ok(path) = uri.to_file_path() {
+                if let Some(dir) = path.parent() {
+                    self.reload_manifest(dir);
+                }
+            }
+            return;
+        }
         self.publish(uri, &doc).await;
     }
 
@@ -182,6 +218,11 @@ impl LanguageServer for Backend {
         let Some(cursor) = self.doc_at(&pos.text_document.uri, pos.position) else {
             return Ok(None);
         };
+        // Sun.toml 不是 Sun 源码：键名和取值都是本编译器定义的，只能由这里补。
+        if is_manifest_uri(&pos.text_document.uri) {
+            let items = features::toml_completion(&cursor.doc.text, cursor.at);
+            return Ok(Some(CompletionResponse::Array(items)));
+        }
         let items = features::completion(&cursor.analysis(), &cursor.doc.text, cursor.at);
         Ok(Some(CompletionResponse::Array(items)))
     }
@@ -200,6 +241,7 @@ impl LanguageServer for Backend {
             cursor.at,
             &pos.text_document.uri,
             self.root().as_deref(),
+            self.manifest().as_ref(),
         ))
     }
 
@@ -279,6 +321,14 @@ impl LanguageServer for Backend {
         let tokens = features::semantic_tokens(&doc.analysis, &doc.text);
         Ok(Some(SemanticTokensResult::Tokens(tokens)))
     }
+}
+
+/// 这个 URI 是不是 `Sun.toml`。
+///
+/// 只比文件名：清单永远是 `<工程根>/Sun.toml`，比扩展名更准，也不会把
+/// 某个恰好叫 `foo.toml` 的无关文件卷进来。
+fn is_manifest_uri(uri: &Url) -> bool {
+    uri.path().rsplit('/').next() == Some(FILE_NAME)
 }
 
 /// 起一个 stdio 服务（`main` 只调这个）。

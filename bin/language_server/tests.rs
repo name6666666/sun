@@ -253,7 +253,7 @@ fn definition_points_at_the_declaration() {
     let analysis = analyzed(text);
     let at = offset_of(text, "print(alpha)", 0) + 6;
     let Some(GotoDefinitionResponse::Scalar(location)) =
-        features::definition(&analysis, text, at, &uri(), None)
+        features::definition(&analysis, text, at, &uri(), None, None)
     else {
         panic!("应该有跳转目标");
     };
@@ -278,7 +278,7 @@ fn definition_crosses_import_boundary() {
     let analysis = analyzed(main);
     let at = offset_of(main, "print(helper", 0) + 6;
     let Some(GotoDefinitionResponse::Scalar(location)) =
-        features::definition(&analysis, main, at, &main_uri, Some(&dir))
+        features::definition(&analysis, main, at, &main_uri, Some(&dir), None)
     else {
         panic!("应该跳到 lib.sun");
     };
@@ -1139,7 +1139,7 @@ fn else_and_iife_blocks_are_indexed() {
     ] {
         let at = offset_of(text, needle, 0) + 6;
         let Some(GotoDefinitionResponse::Scalar(loc)) =
-            features::definition(&analysis, text, at, &uri(), None)
+            features::definition(&analysis, text, at, &uri(), None, None)
         else {
             panic!("{needle} 该能跳到定义");
         };
@@ -1156,4 +1156,140 @@ fn else_and_iife_blocks_are_indexed() {
     };
     assert_eq!(at(10, 8), Some(6), "inner 声明：{tokens:?}");
     assert_eq!(at(11, 10), Some(6), "inner 使用：{tokens:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Sun.toml 补全
+// ---------------------------------------------------------------------------
+
+#[test]
+fn toml_completes_sections_at_top_level() {
+    let text = "[]\n";
+    let items = features::toml_completion(text, 1);
+    let got = labels(items);
+    assert!(got.contains(&"[package]".to_string()), "{got:?}");
+    assert!(got.contains(&"[build]".to_string()), "{got:?}");
+    assert!(got.contains(&"[modules]".to_string()), "{got:?}");
+}
+
+#[test]
+fn toml_completes_keys_inside_a_section() {
+    let text = "[build]\n";
+    let items = features::toml_completion(text, text.len());
+    let got = labels(items);
+    for key in ["src", "out", "target", "map", "keep"] {
+        assert!(got.contains(&key.to_string()), "缺 {key}：{got:?}");
+    }
+    // 别的分节的键不该串进来
+    assert!(!got.contains(&"roots".to_string()), "{got:?}");
+
+    // 已经敲了一半就按前缀收窄
+    let text = "[modules]\nro";
+    let got = labels(features::toml_completion(text, text.len()));
+    assert_eq!(got, vec!["roots".to_string()], "{got:?}");
+}
+
+#[test]
+fn toml_completes_values_for_target_and_map() {
+    let text = "[build]\ntarget = \"\"\n";
+    // 光标在两个引号中间
+    let at = text.find("\"\"").unwrap() + 1;
+    let got = labels(features::toml_completion(text, at));
+    assert!(got.contains(&"lua51".to_string()), "{got:?}");
+    assert!(got.contains(&"lua54".to_string()), "{got:?}");
+
+    let text = "[build]\nmap = t";
+    let got = labels(features::toml_completion(text, text.len()));
+    assert_eq!(got, vec!["true".to_string()], "{got:?}");
+}
+
+/// 值位置不该再给人一堆键名：`target = ` 后面写 `src` 没有意义。
+#[test]
+fn toml_value_position_does_not_offer_keys() {
+    let text = "[build]\ntarget = ";
+    let got = labels(features::toml_completion(text, text.len()));
+    assert!(!got.contains(&"src".to_string()), "{got:?}");
+}
+
+#[test]
+fn toml_unknown_section_offers_nothing() {
+    let text = "[whatever]\n";
+    assert!(features::toml_completion(text, text.len()).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Sun.toml 决定 import 落到哪个文件
+// ---------------------------------------------------------------------------
+
+/// 有清单时 `import framework.core.app` 必须落在 `<root>/src/framework/core/app.sun`。
+///
+/// 这个断言盯着一条真实的回归：早先编辑器按「当前文件目录 + 工作区根」找模块，
+/// 而 `sun build` 按 `[build] src` 找。`src/game/main.sun` 里的
+/// `import framework.core.app` 于是**编得过、点不进去**——两个都"对"，但不一样。
+#[test]
+fn manifest_decides_where_an_import_lands() {
+    use sun::manifest::Manifest;
+
+    let root = std::env::temp_dir().join("sun-lsp-manifest-goto");
+    let src = root.join("src");
+    std::fs::create_dir_all(src.join("framework/core")).unwrap();
+    std::fs::create_dir_all(src.join("game")).unwrap();
+    std::fs::write(
+        root.join("Sun.toml"),
+        "[build]\nsrc = \"src\"\nout = \"out\"\n\n[modules]\nroots = [\"src\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("framework/core/app.sun"),
+        "function create(config) {\n    return config;\n}\n\nreturn { create };\n",
+    )
+    .unwrap();
+
+    let manifest = Manifest::parse(
+        "[build]\nsrc = \"src\"\nout = \"out\"\n\n[modules]\nroots = [\"src\"]\n",
+        root.clone(),
+    )
+    .unwrap();
+
+    // 用 `-> create` 这种具名导入：跨文件只认目标文件的**顶层声明**，
+    // `as App` 的别名在目标里不存在，点了只能回到 import 这一行（这是已知边界，
+    // 跨文件的成员跳转要等类型系统）。
+    let text = "import framework.core.app -> create;\n\nlet app = create({});\n";
+    let main_path = src.join("game/main.sun");
+    let main_uri = Url::from_file_path(&main_path).unwrap();
+    let analysis = analyzed(text);
+    let at = offset_of(text, "create({}", 0);
+
+    let response = features::definition(
+        &analysis,
+        text,
+        at,
+        &main_uri,
+        Some(&root),
+        Some(&manifest),
+    )
+    .expect("应当跳到 app.sun");
+
+    let GotoDefinitionResponse::Scalar(location) = response else {
+        panic!("期望单个位置");
+    };
+    let target = location.uri.to_file_path().unwrap();
+    assert!(
+        target.ends_with("framework/core/app.sun"),
+        "跳错文件了：{target:?}"
+    );
+
+    // 同一个位置，没有清单时跳不到（旧行为找的是 src/game/… 和 <root>/…）
+    let without = features::definition(&analysis, text, at, &main_uri, Some(&root), None);
+    let lands_wrong = without
+        .map(|r| match r {
+            GotoDefinitionResponse::Scalar(l) => l
+                .uri
+                .to_file_path()
+                .map(|p| p.ends_with("framework/core/app.sun"))
+                .unwrap_or(false),
+            _ => false,
+        })
+        .unwrap_or(false);
+    assert!(!lands_wrong, "没有清单时不应该也能跳到 app.sun");
 }

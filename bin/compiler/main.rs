@@ -17,6 +17,8 @@
 
 // 前端模块都搬进 `src/lib.rs` 了：`sun-lsp-server` 要和编译器共用同一个解析器，
 // 所以这里只当 lib 的壳。
+mod build;
+
 use sun::semantics;
 
 use std::ffi::OsStr;
@@ -34,8 +36,15 @@ fn cli() -> Command {
         .after_help(
             "FILE 可以是文件也可以是目录。目录会递归找 `*.sun`，\
              默认就地生成同名 `.lua`；给了 `-o` 就把输出写进该目录（或该目录下），\
-             内部相对路径保持不变。`-o` / `--map` 只在单个输入时可用。",
+             内部相对路径保持不变。`-o` / `--map` 只在单个输入时可用。\n\n\
+             有 Sun.toml 的工程直接 `sun build`：不用每次把 src / out / target \
+             再敲一遍，也不会漏掉 --no-rawlen。",
         )
+        // 什么都不给时打帮助（里面列着 build），而不是只丢一句「缺少 <FILE>」
+        .arg_required_else_help(true)
+        // 有子命令时不再要求位置参数（`sun` 后面跟的是命令名，不是文件）
+        .subcommand_negates_reqs(true)
+        .subcommand(build::command())
         .arg(
             Arg::new("file")
                 .value_name("FILE")
@@ -98,6 +107,11 @@ fn cli() -> Command {
 
 fn main() -> ExitCode {
     let m = cli().get_matches();
+
+    // 子命令先分派：`build` 自己读 Sun.toml，跟下面的「给文件/目录」是两套输入。
+    if let Some(("build", sub)) = m.subcommand() {
+        return build::run(sub);
+    }
 
     let inputs: Vec<PathBuf> = m
         .get_many::<PathBuf>("file")
@@ -251,7 +265,7 @@ fn plan(
 }
 
 /// 递归收集 `*.sun`。排序后返回，保证每次编译的顺序一致；不跟符号链接（防环）。
-fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+pub(crate) fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let mut entries: Vec<_> = fs::read_dir(dir)
         .map_err(|e| format!("sun: {}: 无法读取目录：{e}", dir.display()))?
         .collect::<Result<Vec<_>, _>>()

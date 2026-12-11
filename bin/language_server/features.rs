@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use lsp_types::{
-    CompletionItem, CompletionItemKind, CompletionTextEdit, DocumentSymbol,
+    CompletionItem, CompletionItemKind, CompletionTextEdit, DocumentSymbol, Documentation,
     GotoDefinitionResponse, Hover, HoverContents, Location, MarkupContent, MarkupKind,
     PrepareRenameResponse, SemanticTokens, SemanticTokensLegend, SymbolKind, TextEdit, Url,
     WorkspaceEdit,
@@ -24,6 +24,7 @@ use crate::lexer::{self, Kind};
 use crate::symbols::{self, CompletionKind, Decl, DeclKind};
 use crate::text::LineIndex;
 use crate::tokens;
+use sun::manifest::Manifest;
 
 // ---------------------------------------------------------------------------
 // 染色
@@ -260,11 +261,16 @@ pub fn definition(
     at: usize,
     uri: &Url,
     root: Option<&Path>,
+    manifest: Option<&Manifest>,
 ) -> Option<GotoDefinitionResponse> {
     let (decl, _) = decl_at(analysis, src, at)?;
-    // import 进来的名字：优先跳到那个文件里的定义
+    // import 进来的名字：优先跳到那个文件里的定义。
+    // 找法完全交给 `imports`（有 Sun.toml 就按 [modules] 走），这样
+    // 「点得进去」和「编得过」是同一套规则。
     if let Some(module) = &decl.origin {
-        if let Some(location) = imports::module_location(uri, module, Some(&decl.name), root) {
+        if let Some(location) =
+            imports::module_location(uri, module, Some(&decl.name), root, manifest)
+        {
             return Some(GotoDefinitionResponse::Scalar(location));
         }
     }
@@ -536,4 +542,187 @@ fn keyword_markdown(keyword: &docs::Keyword) -> String {
 /// 包成 `sun` 代码块。文档里的代码和编辑器里的代码用同一套染色。
 fn fenced(code: &str) -> String {
     format!("```sun\n{}\n```", code.trim_end())
+}
+
+// ---------------------------------------------------------------------------
+// Sun.toml
+// ---------------------------------------------------------------------------
+
+/// `Sun.toml` 里的一个键：名字 + 一段说明 + 可选的取值提示。
+struct TomlKey {
+    name: &'static str,
+    /// 悬停/补全右侧显示的说明。
+    doc: &'static str,
+    /// 值位置直接推荐的候选（`target` 的四个版本、`map` 的两个布尔）。
+    values: &'static [&'static str],
+}
+
+/// 顶层能出现的三个分节。
+const TOML_SECTIONS: &[(&str, &str)] = &[
+    ("[package]", "工程名、版本、入口文件"),
+    ("[build]", "编什么、编到哪、编给哪个 Lua"),
+    ("[modules]", "模块名到文件/路径的映射，`sun build` 和编辑器共用"),
+];
+
+const TOML_PACKAGE_KEYS: &[TomlKey] = &[
+    TomlKey {
+        name: "name",
+        doc: "工程名。只用于提示和报错前缀，可以省略（省略时取目录名）。",
+        values: &[],
+    },
+    TomlKey {
+        name: "version",
+        doc: "版本号。目前只是记着，不参与编译。",
+        values: &[],
+    },
+    TomlKey {
+        name: "entry",
+        doc: "入口文件（相对 `[build] src`），比如 `\"main.sun\"`。只用于「编完跑哪个」的提示。",
+        values: &[],
+    },
+];
+
+const TOML_BUILD_KEYS: &[TomlKey] = &[
+    TomlKey {
+        name: "src",
+        doc: "输入根目录（相对 Sun.toml）。递归收集 `*.sun`，相对路径原样镜像到 `out`。",
+        values: &[],
+    },
+    TomlKey {
+        name: "out",
+        doc: "输出根目录（相对 Sun.toml）：`src/a/b.sun` → `<out>/a/b.lua`。不能和 `src` 重叠。",
+        values: &[],
+    },
+    TomlKey {
+        name: "target",
+        doc: "目标 Lua 版本，决定变量属性（`<const>`/`<close>`）和 `rawlen` 能不能用。\n\n\
+              `lua51` 是 LÖVE 11 / LuaJIT 的默认值。",
+        values: &["lua51", "lua52", "lua53", "lua54"],
+    },
+    TomlKey {
+        name: "map",
+        doc: "是否同时写 `.map.json`（Lua 行号 ↔ Sun 行列）。调试器/报错翻译要用。",
+        values: &["true", "false"],
+    },
+    TomlKey {
+        name: "keep",
+        doc: "`out` 里手写的文件（比如 `conf.lua`）。`--clean` 认这个白名单，不许删。",
+        values: &[],
+    },
+];
+
+const TOML_MODULES_KEYS: &[TomlKey] = &[
+    TomlKey {
+        name: "roots",
+        doc: "`import a.b` 的查找根（相对 Sun.toml），按顺序试。默认是 `[build] src`。",
+        values: &[],
+    },
+    TomlKey {
+        name: "pattern",
+        doc: "源码文件名模板，`{module}` 换成分隔路径的模块名：`a.b` → `a/b`。默认 `\"{module}.sun\"`。",
+        values: &["\"{module}.sun\""],
+    },
+    TomlKey {
+        name: "require",
+        doc: "运行时 `require` 的展开模板（相对输出根），决定 Lua 侧怎么找同名模块。默认 `\"{module}.lua\"`。",
+        values: &["\"{module}.lua\""],
+    },
+    TomlKey {
+        name: "host",
+        doc: "宿主/第三方提供的模块，找不到同名文件也不算错。一个条目覆盖它自己和子模块：\n\n\
+              `host = [\"love\"]` 同时放行 `love` 和 `love.graphics`。",
+        values: &[],
+    },
+];
+
+/// `Sun.toml` 的补全：分节名、分节里的键、`target` / `map` 的取值。
+///
+/// 语法高亮交给扩展里注册的 TOML 语法；这里只回答「这个位置能写什么」——
+/// 键名和取值都是本编译器定义的，没有任何通用的 TOML schema 知道它们。
+pub fn toml_completion(src: &str, at: usize) -> Vec<CompletionItem> {
+    let at = at.min(src.len());
+    let line_start = src[..at].rfind('\n').map_or(0, |i| i + 1);
+    let line = &src[line_start..at];
+
+    // 光标所在的分节：向上找最近一个 `[xxx]` 行。
+    let section = src[..line_start]
+        .lines()
+        .rev()
+        .find_map(|l| {
+            let l = l.trim();
+            l.strip_prefix('[')
+                .and_then(|r| r.split(']').next())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+
+    // 光标前有 `=` 就是值位置（`target = "lu|` → 值位置）。
+    let value_at = line.find('=');
+    let keys = match section.as_str() {
+        "package" => TOML_PACKAGE_KEYS,
+        "build" => TOML_BUILD_KEYS,
+        "modules" => TOML_MODULES_KEYS,
+        _ => &[],
+    };
+
+    match value_at {
+        Some(eq) => {
+            // 值位置：只推荐这一个键自己声明的取值
+            let key = line[..eq].trim();
+            let prefix = line[eq + 1..].trim_start().trim_start_matches('"');
+            let mut items = Vec::new();
+            for k in keys.iter().filter(|k| k.name == key) {
+                for v in k.values {
+                    items.push(CompletionItem {
+                        label: v.to_string(),
+                        kind: Some(CompletionItemKind::ENUM_MEMBER),
+                        detail: Some(format!("[build] {key}")),
+                        insert_text: Some(v.to_string()),
+                        ..Default::default()
+                    });
+                }
+            }
+            refine(items, prefix)
+        }
+        None => {
+            // 键位置：要么还在打字（`tar|`），要么刚要开始一行（空行/缩进）
+            let prefix = line.trim();
+            if section.is_empty() {
+                // 顶层：给三个分节头。写了一半的 `[bu|` 也要能配到 `[build]`，
+                // 所以过滤前先把已经敲进去的 `[` 摘掉（`refine` 按整串前缀比）。
+                let prefix = prefix.trim_start_matches('[');
+                return TOML_SECTIONS
+                    .iter()
+                    .filter(|(label, _)| label.trim_start_matches('[').starts_with(prefix))
+                    .map(|(label, doc)| CompletionItem {
+                        label: label.to_string(),
+                        kind: Some(CompletionItemKind::MODULE),
+                        detail: Some(doc.to_string()),
+                        insert_text: Some(label.to_string()),
+                        ..Default::default()
+                    })
+                    .collect();
+            }
+
+            let items: Vec<CompletionItem> = keys
+                .iter()
+                .map(|k| CompletionItem {
+                    label: k.name.to_string(),
+                    kind: Some(CompletionItemKind::PROPERTY),
+                    detail: Some(format!("[{section}]")),
+                    documentation: Some(Documentation::MarkupContent(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value: k.doc.to_string(),
+                    })),
+                    insert_text: Some(match k.values.first() {
+                        Some(v) if *v == "true" || *v == "false" => format!("{} = ", k.name),
+                        Some(v) if v.starts_with('"') => format!("{} = {}", k.name, v),
+                        _ => format!("{} = ", k.name),
+                    }),
+                    ..Default::default()
+                })
+                .collect();
+            refine(items, prefix)
+        }
+    }
 }

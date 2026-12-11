@@ -1,5 +1,19 @@
 # Change Log
 
+## [0.1.11]
+
+- **`Sun.toml` 是工程清单**：`[package]` / `[build]` / `[modules]` 三节，
+  `sun build` 和这个扩展读同一份。新增 `sun-toml` 语言（按文件名 `Sun.toml` 识别），
+  带高亮和补全：
+  - 分节名（`[package]` / `[build]` / `[modules]`）、每节里可用的键；
+  - `target` 的 `lua51 … lua54`、`map` 的 `true` / `false` 直接给值；
+  - `"{module}.sun"` 里的 `{module}` 单独上色——这是清单里最容易写错的地方。
+- **跨文件跳转改按清单解析**：`import` 的落点从「当前文件目录 → 工作区根」改成
+  `[modules] roots` × `pattern`（没清单时才退回旧行为）。旧规则和 `sun build`
+  的 `[build] src` 不一致，`src/` 作为源码根的项目里会「编得过、Ctrl+Click 点不进去」。
+  改了 `Sun.toml` 会立刻重读，不用重载窗口。
+- 顺手：文件监视从 `**/*.sun` 扩到 `**/{*.sun,Sun.toml}`。
+
 ## [0.1.10]
 
 - **扩展图标**：`icon.svg`（源）+ `icon.png`（256×256，打包用）。日轮从一段代码

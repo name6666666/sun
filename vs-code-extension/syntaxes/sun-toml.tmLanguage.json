@@ -1,0 +1,95 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Sun Manifest",
+  "scopeName": "source.sun-toml",
+  "comment": "Sun.toml 的高亮。只覆盖这份清单真正用到的 TOML 子集：分节、键、字符串、数字、布尔。日期和内联表也一起认了——手写清单里偶尔会冒出来，标成普通文本比标错好。",
+  "patterns": [
+    { "include": "#comment" },
+    { "include": "#section" },
+    { "include": "#key" },
+    { "include": "#punctuation" },
+    { "include": "#value" }
+  ],
+  "repository": {
+    "comment": {
+      "match": "#.*$",
+      "name": "comment.line.number-sign.sun-toml"
+    },
+    "section": {
+      "comment": "`[build]` / `[[x]]`：整个分节头一个名字，和键区分开",
+      "match": "^\\s*(\\[\\[?)([^\\]\\n]+)(\\]\\]?)",
+      "captures": {
+        "1": { "name": "punctuation.definition.table.begin.sun-toml" },
+        "2": { "name": "entity.name.section.sun-toml" },
+        "3": { "name": "punctuation.definition.table.end.sun-toml" }
+      }
+    },
+    "key": {
+      "comment": "键名：行首、可带引号，后面必须跟 `=` 才算键（否则就是值）",
+      "match": "^\\s*([A-Za-z0-9_-]+|\"[^\"]*\")\\s*(=)",
+      "captures": {
+        "1": { "name": "entity.name.tag.sun-toml" },
+        "2": { "name": "keyword.operator.assignment.sun-toml" }
+      }
+    },
+    "punctuation": {
+      "patterns": [
+        {
+          "match": ",",
+          "name": "punctuation.separator.sun-toml"
+        },
+        {
+          "match": "\\[|\\]",
+          "name": "punctuation.definition.array.sun-toml"
+        }
+      ]
+    },
+    "value": {
+      "patterns": [
+        { "include": "#boolean" },
+        { "include": "#string" },
+        { "include": "#number" },
+        { "include": "#placeholder" }
+      ]
+    },
+    "boolean": {
+      "match": "\\b(true|false)\\b",
+      "name": "constant.language.boolean.sun-toml"
+    },
+    "string": {
+      "comment": "双引号基本串 + 单引号字面串。清单里的 `\"{module}.sun\"` 就是要被染色的东西。",
+      "patterns": [
+        {
+          "begin": "\"",
+          "end": "\"",
+          "name": "string.quoted.double.sun-toml",
+          "patterns": [
+            {
+              "match": "\\\\.",
+              "name": "constant.character.escape.sun-toml"
+            },
+            {
+              "comment": "`{module}` 是模板占位符，单独挑出来——这是本清单最容易被忽略的地方",
+              "match": "\\{[A-Za-z_][A-Za-z0-9_]*\\}",
+              "name": "variable.parameter.sun-toml"
+            }
+          ]
+        },
+        {
+          "begin": "'",
+          "end": "'",
+          "name": "string.quoted.single.sun-toml"
+        }
+      ]
+    },
+    "number": {
+      "match": "\\b[+-]?(0x[0-9A-Fa-f_]+|\\d[\\d_]*(\\.[\\d_]+)?([eE][+-]?\\d+)?)\\b",
+      "name": "constant.numeric.sun-toml"
+    },
+    "placeholder": {
+      "comment": "数组里裸写的占位符（很少见，但别染成数字或键）",
+      "match": "\\{[A-Za-z_][A-Za-z0-9_]*\\}",
+      "name": "variable.parameter.sun-toml"
+    }
+  }
+}

@@ -2,7 +2,7 @@
   "name": "sun",
   "displayName": "Sun",
   "description": "Sun 语言支持：语义染色、补全、跳转、重命名（后端是 Rust 写的 sun-lsp-server）",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "publisher": "sun-lang",
   "icon": "./icon.png",
   "engines": {
@@ -13,7 +13,8 @@
   ],
   "main": "./dist/extension.js",
   "activationEvents": [
-    "onLanguage:sun"
+    "onLanguage:sun",
+    "onLanguage:sun-toml"
   ],
   "contributes": {
     "languages": [
@@ -31,6 +32,17 @@
           "dark": "./icons/sun-dark.png"
         },
         "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "sun-toml",
+        "aliases": [
+          "Sun Manifest",
+          "sun-toml"
+        ],
+        "filenames": [
+          "Sun.toml"
+        ],
+        "configuration": "./language-configuration.sun-toml.json"
       }
     ],
     "grammars": [
@@ -38,6 +50,11 @@
         "language": "sun",
         "scopeName": "source.sun",
         "path": "./syntaxes/sun.tmLanguage.json"
+      },
+      {
+        "language": "sun-toml",
+        "scopeName": "source.sun-toml",
+        "path": "./syntaxes/sun-toml.tmLanguage.json"
       }
     ],
     "configuration": {
