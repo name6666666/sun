@@ -310,7 +310,7 @@ impl Lowerer {
 
             ast::Top::Enum { name, members } => {
                 // 枚举和类一样是一次声明：遮蔽外层同名 `const`，自己不是常量
-                // （生成出来的是张普通表，用户可以继续往上加东西）。
+                // （生成出来的就是一张类表，用户可以继续往上加成员）。
                 self.declare_all([(name.node.as_str(), false)]);
                 return self.enum_stmt(span, name, members);
             }
@@ -855,34 +855,101 @@ impl Lowerer {
         Ok(out)
     }
 
-    /// `enum Name { A, B = 2, C }` —— 一张双向映射表：
+    /// `enum Name { A, B = 2, C }` —— 一个类，每个成员是它的一个实例：
     ///
     /// ```lua
-    /// local Name = {A = 0, B = 2, C = 3, [0] = "A", [2] = "B", [3] = "C"}
+    /// local Name = {}                       -- 类表（下面这些和 class 完全一样）
+    /// Name.__index = Name
+    /// Name._attrs = function(self) end
+    /// Name.new = function(...) … end
+    /// Name.init = function(self, number) self._sunEnumNumber = number end
+    /// Name.value = function(self) return self._sunEnumNumber end
+    /// Name.A = Name.new(0)                  -- 成员是实例
+    /// Name[Name.A] = "A"                    -- 反查：实例 → 名字
+    /// Name.B = Name.new(2)
+    /// Name[Name.B] = "B"
     /// ```
+    ///
+    /// 也就是和这段 Sun 等价：
+    ///
+    /// ```sun
+    /// class Name {
+    ///     init(number) { self._sunEnumNumber = number; }
+    ///     value() { return self._sunEnumNumber; }
+    /// }
+    /// Name.A = Name.new(0);
+    /// Name[Name.A] = "A";
+    /// ```
+    ///
+    /// 为什么摊成类：成员于是和普通实例一模一样——`Name.A isof Name` 成立、
+    /// `match 值 { isof Name { … } }` 直接能用、`Name.A.value()` 拿到序号。
+    /// 序号也存在成员自己身上（`_sunEnumNumber`），不靠「成员位置」去数。
     ///
     /// 几处刻意的选择：
     ///
-    /// * **隐式的值在编译期算好**。表构造器里没法引用前面的字段：`{A = 0, B = A + 1}`
-    ///   里的 `A` 是**全局变量**，根本不是这张表的 `A`；所以只能编译器自己数。
-    ///   第一个成员是 0，之后每个隐式成员是「上一个成员的值 + 1」——显式值会重置这个
-    ///   序列（`B = 2` 后面的 `C` 就是 3）。
-    /// * **反向表写在成员后面**，顺序和源码一致。重复的值只留**最后一个**成员
-    ///   （TS 的枚举也是后写的覆盖前面的反向映射；而 Lua 表构造器里重复键的先后
-    ///   是未定义的，索性只写一个）。
-    /// * **值保持整数/浮点的区别**：`A = 1.5` 后面的成员是 `2.5` 而不是 `2`，
-    ///   打印出来也带 `.0`（`1.0` 和 `1` 在 Lua 里是同一个键，但字面量该长什么样就长什么样）。
-    /// * 成员名是 Lua 关键字也照样能用：正向上字段键走 `["end"] = 0` 的方括号写法，
-    ///   反向上的值只是个字符串。
+    /// * **隐式的值在编译期算好**。第一个成员是 0，之后每个隐式成员是「上一个成员
+    ///   的值 + 1」——显式值会重置这个序列（`B = 2` 后面的 `C` 就是 3）。
+    ///   在运行期算就得让 `Name.new` 的前一个成员可见，多绕一圈没意义。
+    /// * **序号保持整数/浮点的区别**：`A = 1.5` 后面的成员是 `2.5` 而不是 `2`，
+    ///   打印出来也带 `.0`。
+    /// * 成员名不能是 `new` / `init` / `value` / `_attrs` / `__index`——它们都是类表上
+    ///   编译器生成的入口，占了就会把构造或取值搞坏，编译期直接报错。
     fn enum_stmt(
         &mut self,
         span: ir::Span,
         name: &ast::StringNode,
         members: &[(ast::StringNode, Option<ast::StringNode>)],
     ) -> Result<Vec<ir::Stmt>, Error> {
-        let mut fields: Vec<ir::Field> = Vec::with_capacity(members.len() * 2);
-        // 反向表：(值, 生成位置, 成员名)。同值的旧项会被后写的顶掉。
-        let mut reverse: Vec<(EnumValue, ir::Span, &str)> = Vec::new();
+        // 先铺类骨架（`__index` / `_attrs` / `new`），后面再补方法、成员。
+        // 复用 `class_stmt` 是刻意的：枚举和 class 必须是同一套元表形状，
+        // 否则 `isof`（沿 `getmetatable` 链上溯）和 `match` 的 `isof` 模式就认不出来。
+        let mut out = self.class_stmt(span, name, None, &[])?;
+        let cls = name_of(name);
+        let cls_span = sp(name.span);
+        let class = || ir::Expr::name(cls.text.clone(), cls_span);
+
+        // `init(number) { self._sunEnumNumber = number; }`
+        let self_name = ir::Name::new("self", span);
+        let number = ir::Name::new("number", span);
+        let enum_number = || ir::Expr::dot(ir::Expr::name("self", span), ENUM_NUMBER_FIELD, span);
+        out.push(set_field(
+            class(),
+            "init",
+            ir::Expr::function(
+                ir::FuncBody {
+                    params: vec![ir::Param::new(self_name.clone()), ir::Param::new(number.clone())],
+                    vararg: false,
+                    span,
+                    body: ir::Block::new(
+                        vec![ir::Stmt::assign(
+                            vec![enum_number()],
+                            vec![ir::Expr::name(number.text.clone(), number.span)],
+                            span,
+                        )],
+                        span,
+                    ),
+                },
+                span,
+            ),
+            span,
+        ));
+
+        // `value() { return self._sunEnumNumber; }`
+        out.push(set_field(
+            class(),
+            "value",
+            ir::Expr::function(
+                ir::FuncBody {
+                    params: vec![ir::Param::new(self_name)],
+                    vararg: false,
+                    span,
+                    body: ir::Block::new(vec![ir::Stmt::ret(vec![enum_number()], span)], span),
+                },
+                span,
+            ),
+            span,
+        ));
+
         let mut seen: Vec<&str> = Vec::new();
         let mut prev: Option<EnumValue> = None;
 
@@ -894,6 +961,15 @@ impl Lowerer {
                 ));
             }
             seen.push(member.node.as_str());
+            if ENUM_RESERVED.contains(&member.node.as_str()) {
+                return Err(Error::new(
+                    format!(
+                        "`{}` 是枚举在类表上生成的入口（`new` / `init` / `value` / `_attrs` / `__index`），不能当成员名",
+                        member.node
+                    ),
+                    sp(member.span),
+                ));
+            }
 
             let value = match explicit {
                 Some(num) => EnumValue::parse(&num.node, sp(num.span))?,
@@ -902,35 +978,32 @@ impl Lowerer {
                     None => EnumValue::Int(0),
                 },
             };
-
-            fields.push(ir::Field {
-                kind: ir::FieldKind::Named {
-                    name: name_of(member),
-                    value: value.expr(sp(member.span)),
-                },
-                span: sp(member.span),
-            });
-
-            reverse.retain(|(old, _, _)| !old.same(value));
-            reverse.push((value, sp(member.span), member.node.as_str()));
             prev = Some(value);
+
+            let member_span = sp(member.span);
+            let member_ref = || ir::Expr::dot(class(), member.node.as_str(), member_span);
+
+            // `Name.A = Name.new(0)`
+            out.push(set_field(
+                class(),
+                member.node.as_str(),
+                ir::Expr::call(
+                    ir::Expr::dot(class(), "new", member_span),
+                    ir::Args::list(vec![value.expr(member_span)]),
+                    member_span,
+                ),
+                member_span,
+            ));
+
+            // `Name[Name.A] = "A"`——反查表，键是那个实例本身
+            out.push(ir::Stmt::assign(
+                vec![ir::Expr::index(class(), member_ref(), member_span)],
+                vec![ir::Expr::string(member.node.as_str(), member_span)],
+                member_span,
+            ));
         }
 
-        for (value, vspan, member) in reverse {
-            fields.push(ir::Field {
-                kind: ir::FieldKind::Computed {
-                    key: value.expr(vspan),
-                    value: ir::Expr::string(member, vspan),
-                },
-                span: vspan,
-            });
-        }
-
-        Ok(vec![ir::Stmt::local(
-            vec![ir::LocalName::plain(name_of(name))],
-            vec![ir::Expr::table(fields, span)],
-            span,
-        )])
+        Ok(out)
     }
 
     /// 赋值：`=` 直通，`+=` 之类展开成 `目标 = 目标 op 值`。
@@ -1265,6 +1338,7 @@ impl Lowerer {
     /// 守卫在**绑定之后**求值，可以引用模式绑定的名字。
     ///
     /// 没有 `else`：兜底写变量模式 `x { … }`（想筛一层就加守卫）。
+    /// 一条分支都没有（`match x { }`）时整条语句**什么也不生成**，连目标都不求值。
     fn match_stmt(
         &mut self,
         span: ir::Span,
@@ -1276,12 +1350,10 @@ impl Lowerer {
         let subject = self.internal(&format!("match{}", id), span);
         let matched = self.internal(&format!("matched{}", id), span);
 
-        // 空的 `match x { }` 生成出来是「求个值什么也不做」，没有意义。
+        // 空的 `match x { }` 一条分支都不生成，于是整条语句**什么也不留下**
+        // （目标也不求值）：多用于条件编译掉的分支表，`match` 本身不该因此报错。
         if branches.is_empty() {
-            return Err(Error::new(
-                "`match` 至少需要一个 `模式 -> { … }` 分支",
-                span,
-            ));
+            return Ok(Vec::new());
         }
 
         // 目标在前，模式里的表达式（`==` 右侧、计算键）按源码顺序跟在后面。
@@ -2261,6 +2333,13 @@ fn set_field(obj: ir::Expr, field: &str, value: ir::Expr, span: ir::Span) -> ir:
     ir::Stmt::assign(vec![ir::Expr::dot(obj, field, span)], vec![value], span)
 }
 
+/// 枚举成员身上存序号的那个字段名（`Name.A.value()` 读的就是它）。
+const ENUM_NUMBER_FIELD: &str = "_sunEnumNumber";
+
+/// 枚举成员不能用的名字：这五个都是编译器在类表上生成的入口
+/// （占了就会把构造、取值或实例索引搞坏）。
+const ENUM_RESERVED: [&str; 5] = ["new", "init", "value", "_attrs", "__index"];
+
 /// 枚举成员的值：编译期就算好的数字。
 ///
 /// Sun 的数字字面量只有 `[0-9]+(\.[0-9]+)?` 两种形状（见 lexer 的 `NUMBER`），
@@ -2292,21 +2371,6 @@ impl EnumValue {
                 .map(EnumValue::Int)
                 .ok_or_else(|| Error::new("枚举的隐式值超出 64 位整数范围", span)),
             EnumValue::Float(v) => Ok(EnumValue::Float(v + 1.0)),
-        }
-    }
-
-    /// 反向表的两个键在 Lua 里是不是同一个（`1` 和 `1.0` 是同一个键）。
-    fn same(self, other: EnumValue) -> bool {
-        match (self, other) {
-            (EnumValue::Int(a), EnumValue::Int(b)) => a == b,
-            (a, b) => a.to_f64() == b.to_f64(),
-        }
-    }
-
-    fn to_f64(self) -> f64 {
-        match self {
-            EnumValue::Int(v) => v as f64,
-            EnumValue::Float(v) => v,
         }
     }
 

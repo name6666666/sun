@@ -147,7 +147,9 @@ pub const KEYWORDS: &[Keyword] = &[
                * `raw \"…\"` / `raw '…'` → **原始字符串**：反斜杠就是反斜杠，`\\n` 是两个字符。\n\
                  唯一的例外是定界引号本身（`\\\"` / `\\'`），因为词法上没别的办法把它写进去。\n\
                * ``raw `…` `` → **原始模板**：文本段不转义，但 `$…$` 插值照常进行。\n\
-               前三种和普通运算符同级（比较那一层），混着写要加括号：`(a raw == b) && c`。",
+               前三种和普通比较同级（同一层、左结合），和 `&&` / `||` 混写不必加括号：\n\
+               `a raw == b && c` 就是 `(a raw == b) && c`。但**比较连着比较**要加括号——\n\
+               `a == b raw == c` 会按左结合解析成 `(a == b) raw == c`，完全不是本意。",
         example: "let same = a raw == b;\nlet has = \"hp\" raw in state;\nlet n = raw oneofnonnegativeintborderorstrlenof list;\n\nprint(raw \"C:\\new\\table\");\nprint(raw `a\\nb = $1 + 1$`);",
     },
     Keyword {
@@ -320,7 +322,10 @@ pub const KEYWORDS: &[Keyword] = &[
                自己的后）→ 调 `init(...)`（返回值丢掉）→ 返回实例。类本身不是可调用值，\n\
                写 `类名(...)` 不会构造。\n\
                成员按源码顺序求值，静态初值因此能引用前面已定义的静态成员，也能沿元表\n\
-               取到父类的。",
+               取到父类的。\n\
+               `@装饰器` 套在**类本身**上（和函数装饰器同一套写法与顺序），拿到类表、\n\
+               返回的东西再赋回类名；装饰单个方法就写在那方法前面。\n\
+               成员不能叫 `new`（构造入口）或 `__index`（实例索引链），编译期报错。",
         example: "class Entity {\n    hp = 100;\n    static count = 0;\n\n    init(hp) {\n        self.hp = hp;\n    }\n\n    update(dt) {\n        self.hp -= dt;\n    }\n\n    static spawn() -> Entity {\n        Entity.count += 1;\n        return Entity.new(100);\n    }\n}\n\nlet e = Entity.new(50);",
     },
     Keyword {
@@ -351,7 +356,8 @@ pub const KEYWORDS: &[Keyword] = &[
                降级成 `_G._SunIsof(a, B)` 函数调用：Lua 没有现成的「属于某类」运算符，\n\
                元方法也帮不上忙（`__eq` 只管两个值比较，拿不到类）。实现只有一处，\n\
                见 `src/ir/runtime/isof.lua`，编译期压成一行注入。\n\
-               它也是 `match` 的模式之一：`isof 类 -> { … }`，判定方式完全相同。",
+               它也是 `match` 的模式之一：`isof 类 { … }`，判定方式完全相同。\n\
+               枚举成员也是实例，所以 `Color.RED isof Color` 为真。",
         example: "class Animal { speak() { return \"...\"; } }\nclass Dog extends Animal { speak() { return \"woof\"; } }\n\nlet d = Dog.new();\nprint(d isof Dog);\nprint(d isof Animal);\nprint(!(d isof Animal));",
     },
     Keyword {
@@ -387,7 +393,9 @@ pub const KEYWORDS: &[Keyword] = &[
         title: "起别名",
         syntax: "import 模块 as 别名      import 模块 -> 名字 as 别名",
         body: "给引入的模块或名字换一个本地名字，避免重名、或者把长名字缩短。\n\
-               两个位置：模块后面（整个模块改名）、`->` 列表里某一项后面（只改那一项）。",
+               两个位置：模块后面（整个模块改名）、`->` 列表里某一项后面（只改那一项）。\n\
+               两处可以同时写：`import m as p -> f;` 会先 `local p = require(\"m\")`，\n\
+               再取 `local f = p.f;`（`as` 之后那个名字还能接着用）。",
         example: "import physics.collision as collision;\nimport math -> sqrt as root;",
     },
     Keyword {
@@ -405,12 +413,29 @@ pub const KEYWORDS: &[Keyword] = &[
         name: "enum",
         title: "定义枚举",
         syntax: "enum 名字 { 成员, 成员 = 值, ... }",
-        body: "一组有名字的常量，降级成一张局部表。成员默认从 0 开始递增，也可以显式给出\n\
-               数字；显式值之后的成员继续从它 +1 往下排。\n\
-               正反两张表都有：`Enum.成员` 是数字，`Enum[数字]` 是成员名（同值的话后者\n\
-               覆盖前者，「后写的赢」）。成员名重复是编译期错误。\n\
-               类型标注和字符串值都不支持——只收数字字面量。",
-        example: "enum Color {\n    RED,\n    GREEN = 2,\n    BLUE\n}\n\nlet c = Color.GREEN;\nprint(Color.BLUE, Color[2]);",
+        body: "一组有名字的常量。降级成**一个类 + 每个成员一个实例**，等价于：\n\
+               \n\
+               ```sun\n\
+               class 名字 {\n\
+                   init(number) { self._sunEnumNumber = number; }\n\
+                   value() { return self._sunEnumNumber; }\n\
+               }\n\
+               名字.成员 = 名字.new(序号);\n\
+               名字[名字.成员] = \"成员\";\n\
+               ```\n\
+               \n\
+               于是成员和普通实例完全一样：`名字.成员:value()` 拿序号、\n\
+               `名字[名字.成员]` 反查名字、`名字.成员 isof 名字` 为真，\n\
+               `match 值 { isof 名字 { … } }` 也能用。比较就是比较同一个实例：\n\
+               `Phase.Menu == Phase.Menu` 为真、`Phase.Menu == Phase.Playing` 为假。\n\
+               \n\
+               序号默认从 0 开始，之后每个成员是「上一个 + 1」，也可以显式给数字；\n\
+               显式值会重置这个序列（第一个是 0，`B = 2` 后面的 `C` 就是 3）。序号在\n\
+               编译期算好，存在成员自己身上（`_sunEnumNumber`），不靠位置去数。\n\
+               成员名重复是编译期错误；`new` / `init` / `value` / `_attrs` / `__index`\n\
+               是类表上生成的入口，也不能当成员名。\n\
+               只收数字字面量：类型标注和字符串值都不支持。",
+        example: "enum Color {\n    RED,\n    GREEN = 2,\n    BLUE\n}\n\nprint(Color.BLUE:value());\nprint(Color[Color.GREEN]);\nprint(Color.RED isof Color);\n\nlet c = Color.GREEN;\nmatch c {\n    == Color.RED {\n        print(\"red\");\n    }\n    isof Color {\n        print(\"some color\");\n    }\n}",
     },
     Keyword {
         name: "label",
@@ -427,6 +452,8 @@ pub const KEYWORDS: &[Keyword] = &[
         syntax: "match 目标 { 模式 [ if 守卫 ] { … }  … }",
         body: "把 `目标` 求值**一次**，然后从上往下试每一条分支，第一条成立的就执行它的块；\n\
                全都不成立就什么也不做（**没有 `else`**，兜底写变量模式 `x { … }`）。\n\
+               一条分支都不写（`match 值 { }`）时整条语句**什么也不生成**，连目标都\n\
+               不求值——分支表被条件编译掉时不用留空壳。\n\
                目标先存进内部局部变量，分支里再引用它——所以 `match f() { … }` 里 `f`\n\
                只跑一趟，带副作用的表达式不会被各分支重复求值。\n\
                \n\
@@ -468,9 +495,10 @@ pub const GLOBALS: &[Global] = &[
         body: "编译器注入的**行号映射表**。键是 `debug.getinfo(n, \"S\").source` 的原文\n\
                （带 `@` 前缀，不改写），值里有 `path`（对应的 Sun 文件）和\n\
                `transformLine(lua_line)`（把 Lua 行号翻回 Sun 行号，查不到返回 `nil`）。\n\n\
-               因为注入的代码全压在第 1 行，Lua 里看到的行号比 Sun 源码少 1——\n\
-               `transformLine` 就是干这个的。做栈回溯、包一层 `xpcall` 时用它把\n\
-               Lua 的行号换成人能看懂的位置。",
+               因为注入的代码全压在第 1 行，Lua 文件里看到的行号比 Sun 源码**多 1**\n\
+               （Sun 第 1 行 = Lua 第 2 行）——`transformLine` 就是减掉这个偏移的。\n\
+               做栈回溯、包一层 `xpcall` 时用它把 Lua 的行号换成人能看懂的位置。\n\
+               同一份产物重复装载不会互相覆盖：`_sun` 已存在就往里插新条目。",
         example: "let entry = _sun[debug.getinfo(1, \"S\").source];\nif entry != nil {\n    print(entry.path, entry.transformLine(2));\n}",
     },
     Global {
@@ -482,10 +510,14 @@ pub const GLOBALS: &[Global] = &[
                只能通过 `push` / `insert` / `splice` 增加元素：`a[5] = v` 这种「新下标」\n\
                会撞上 `__newindex` 报错（已存在的下标可以正常赋值）；非数字键\n\
                （`a.name = v`）允许。删元素用 `remove`，别赋 `nil`。\n\
-               常用方法：`push` / `pop` / `shift` / `unshift` / `insert` / `remove` /\n\
-               `splice` / `slice` / `map` / `filter` / `reduce` / `forEach` / `find` /\n\
-               `includes` / `indexOf` / `reverse` / `sort` / `join` / `concat` / `len` /\n\
-               `iter`（给泛型 `for` 用的 0 基迭代器）等。\n\
+               方法（全部）：\n\
+               `push` / `pop` / `shift` / `unshift` / `append` / `insert` / `remove` /\n\
+               `splice` / `slice` / `concat` / `join` / `reverse` / `sort` / `fill` /\n\
+               `copy` / `clear` / `toTable` / `len` / `isEmpty` / `first` / `last` /\n\
+               `iter`（给泛型 `for` 用的 0 基迭代器）/ `forEach` / `map` / `filter` /\n\
+               `reduce` / `every` / `some` / `find` / `findIndex` / `indexOf` /\n\
+               `lastIndexOf` / `includes`。\n\
+               下标一律 0 基，`slice` / `splice` 支持负下标（从末尾倒数）。\n\
                注入段整段压在生成代码的第 1 行，`_G._SunArray` 已有值就跳过，不覆盖\n\
                使用者自己的实现。",
         example: "let list = [1, 2, 3];\nprint(list:len());\nlist:push(4);\nprint(list[1]);\nlist[1] = 20;\nfor i, v in list:iter() {\n    print(i, v);\n}",

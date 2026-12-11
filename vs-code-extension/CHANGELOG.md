@@ -1,5 +1,17 @@
 # Change Log
 
+## [0.1.5]
+
+- `enum` 的降级换成「**一个类 + 每个成员一个实例**」：
+  - `Color.GREEN:value()` 拿序号，`Color[Color.GREEN]` 反查名字
+  - `Color.RED isof Color` 成立，`match` 的 `isof 类` 模式也能用
+  - 序号仍在编译期算好（显式值会重置递增序列），存在成员的 `_sunEnumNumber` 上
+  - 成员不能叫 `new` / `init` / `value` / `_attrs` / `__index`，编译期报错
+  - 同值的两个成员现在各有各的实例，反查不再互相覆盖
+- `match 值 { }`（一条分支都没有）现在**什么也不生成**，不再报编译错误
+- 文档校正：`enum` 重写、`match` 补空分支语义、`_sun` 的行号偏移方向、
+  `_SunArray` 方法补全、`raw` 的优先级说明、`isof` 在 `match` 里的写法
+
 ## [0.1.4]
 
 - `match` 的分支语法改成 `模式 [ if 守卫 ] { … }`（去掉 `->`，也去掉 `else`）

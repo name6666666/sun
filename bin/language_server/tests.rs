@@ -750,8 +750,15 @@ fn multi_meaning_keywords_document_every_usage() {
         "子集匹配",
         "_SunArray",
         "守卫",
+        "什么也不生成",
     ] {
         assert!(m.contains(needle), "`match` 漏了「{needle}」：\n{m}");
+    }
+
+    // enum：是「类 + 实例」，不是一张数字表
+    let e = body("enum");
+    for needle in ["实例", ":value()", "_sunEnumNumber", "反查", "isof"] {
+        assert!(e.contains(needle), "`enum` 漏了「{needle}」：\n{e}");
     }
 }
 

@@ -17,7 +17,7 @@ const PADDLE_W = 140;
 const PADDLE_H = 18;
 const CATCH_Y = H - 90;      -- 光栅上沿：星星落到这一带就算接住
 
--- 三个阶段。enum 会生成双向表：{Menu = 0, [0] = "Menu", …}
+-- 三个阶段。enum 是一个类，成员是它的实例：Phase.Menu:value() == 0，Phase[Phase.Menu] == "Menu"
 enum Phase { Menu = 0, Playing, Over }
 
 -- ---------------------------------------------------------------------------

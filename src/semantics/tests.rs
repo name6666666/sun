@@ -516,10 +516,13 @@ fn match_rejects_duplicate_bindings() {
     assert!(err("match 1 { { a, b = a } { print(a); } }").contains("两次"));
 }
 
-/// 空 `match` 没有意义，也没有可生成的分支。
+/// 空 `match` 一条分支也不生成——目标都不求值，整条语句凭空消失。
 #[test]
-fn match_needs_at_least_one_branch() {
-    assert!(err("match 1 { }").contains("至少"));
+fn empty_match_compiles_to_nothing() {
+    assert_eq!(lua("match 1 { }"), "");
+    assert_eq!(lua("let x = 1;\nmatch x { }\nprint(x);"), "local x = 1\nprint(x)\n");
+    // 分支表可能整张被条件编译掉，所以 `match` 本身不该因为「空了」报错
+    assert_eq!(lua("function f() {\n    match 1 { }\n    return 2;\n}"), "local function f()\n    return 2\nend\n");
 }
 
 #[test]
@@ -2897,71 +2900,93 @@ print(Inner);
 // enum
 // ---------------------------------------------------------------------------
 
-/// 枚举就落成一张双向表：名字 → 值、值 → 名字，隐式的值在编译期数好。
+/// 枚举落成一个类 + 一串实例成员（含序号与「实例 → 名字」的反查）。
 #[test]
-fn enum_lowers_to_two_way_table() {
-    assert_eq!(
-        lua("enum Test { A, B = 2, C }"),
-        "local Test = {A = 0, B = 2, C = 3, [0] = \"A\", [2] = \"B\", [3] = \"C\"}\n"
-    );
-    // 空枚举就是空表
-    assert_eq!(lua("enum Empty {}"), "local Empty = {}\n");
-    // 显式值会重置隐式序列
-    assert_eq!(
-        lua("enum E { A = 5, B, C = 1.5, D }"),
-        "local E = {A = 5, B = 6, C = 1.5, D = 2.5, [5] = \"A\", [6] = \"B\", [1.5] = \"C\", [2.5] = \"D\"}\n"
-    );
+fn enum_lowers_to_a_class_of_instances() {
+    let out = lua("enum Test { A, B = 2, C }");
+    for needle in [
+        "local Test",
+        "Test = {}",
+        "Test.__index = Test",
+        "Test.init = function(self, number)",
+        "self._sunEnumNumber = number",
+        "Test.value = function(self)",
+        "return self._sunEnumNumber",
+        "Test.A = Test.new(0)",
+        "Test[Test.A] = \"A\"",
+        "Test.B = Test.new(2)",
+        "Test[Test.B] = \"B\"",
+        "Test.C = Test.new(3)",
+        "Test[Test.C] = \"C\"",
+    ] {
+        assert!(out.contains(needle), "缺少 `{}`：\n{}", needle, out);
+    }
+    // 隐式值是「上一个成员 + 1」：显式值会重置序列，浮点保持浮点
+    assert!(lua("enum E { A = 5, B, C = 1.5, D }").contains("E.D = E.new(2.5)"));
 }
 
-/// 用户给的例子原样跑：正反两向都对上，中间没定义的值是 nil。
+/// 成员是实例：序号在 `value()` 上，名字靠 `Enum[成员]` 反查，`isof` 也认。
 #[test]
-fn enum_matches_the_intended_structure_at_runtime() {
+fn enum_members_behave_like_instances() {
     let src = r#"
 enum Test {
     A, B = 2, C
 }
-print(Test.A, Test.B, Test.C);
-print(Test[0], Test[2], Test[3]);
-print(Test[1]);
+print(Test.A:value(), Test.B:value(), Test.C:value());
+print(Test[Test.A], Test[Test.B], Test[Test.C]);
+print(Test.A isof Test);
+print(Test.A == Test.B, Test.A == Test.A);
 "#;
     if let Some(stdout) = run(src) {
-        assert_eq!(stdout, "0\t2\t3\nA\tB\tC\nnil");
+        assert_eq!(stdout, "0\t2\t3\nA\tB\tC\ntrue\nfalse\ttrue");
     }
 }
 
-/// 同值成员只留最后一个做反向映射（TS 的枚举也是后写的覆盖前面的）。
+/// 同值成员各有各的实例，反查互不干扰（以前是「后写的覆盖前面的」）。
 #[test]
-fn enum_duplicate_values_keep_the_last_member() {
-    assert_eq!(
-        lua("enum E { A = 1, B = 1 }"),
-        "local E = {A = 1, B = 1, [1] = \"B\"}\n"
-    );
+fn enum_duplicate_values_are_still_distinct_members() {
     let src = r#"
 enum E { A = 1, B = 1 }
-print(E.A, E.B, E[1]);
+print(E.A:value(), E.B:value());
+print(E[E.A], E[E.B]);
+print(E.A == E.B);
 "#;
     if let Some(stdout) = run(src) {
-        assert_eq!(stdout, "1\t1\tB");
+        assert_eq!(stdout, "1\t1\nA\tB\nfalse");
     }
 }
 
-/// 成员名可以是 Lua 关键字：正向上退成方括号键，反向的值只是个字符串。
+/// 成员名可以是 Lua 关键字：类表上退成方括号键。
 #[test]
 fn enum_keyword_members_use_brackets() {
     let src = r#"
 enum K {
     end, local = 3
 }
-print(K["end"], K["local"], K[0], K[3]);
+print(K["end"]:value(), K["local"]:value());
+print(K[K["end"]], K[K["local"]]);
 "#;
     let out = lua(src);
-    assert!(
-        out.contains(r#"local K = {["end"] = 0, ["local"] = 3, [0] = "end", [3] = "local"}"#),
-        "{}",
-        out
-    );
+    assert!(out.contains(r#"K["end"] = K.new(0)"#), "{}", out);
+    assert!(out.contains(r#"K["local"] = K.new(3)"#), "{}", out);
     if let Some(stdout) = run(src) {
-        assert_eq!(stdout, "0\t3\tend\tlocal");
+        assert_eq!(stdout, "0\t3\nend\tlocal");
+    }
+}
+
+/// 空枚举就是空类：能 `new`，但没有成员。
+#[test]
+fn empty_enum_is_an_empty_class() {
+    let src = r#"
+enum Empty {}
+let e = Empty.new();
+print(type(e), e:value());
+"#;
+    let out = lua(src);
+    assert!(out.contains("Empty.__index = Empty"), "{}", out);
+    assert!(out.contains("Empty.new = function"), "{}", out);
+    if let Some(stdout) = run(src) {
+        assert_eq!(stdout, "table\tnil");
     }
 }
 
@@ -2973,19 +2998,18 @@ enum E { A }
 E = nil;
 do {
     enum Inner { X, Y }
-    print(Inner.X, Inner.Y, Inner[1]);
+    print(Inner.X:value(), Inner.Y:value(), Inner[Inner.Y]);
 }
 print(Inner);
 "#;
     if let Some(stdout) = run(src) {
-        // `Inner[1]` 是第二个成员的名字
         assert_eq!(stdout, "0\t1\tY\nnil");
     }
     // 同名 `const` 被这次声明遮蔽，不算改常量
     lua_no_attrs("let const E = 1; enum E { A }");
 }
 
-/// 成员重名、值越界都要在编译期说清楚。
+/// 成员重名、值越界、占用生成的入口，都要在编译期说清楚。
 #[test]
 fn enum_rejects_duplicate_names_and_overflow() {
     assert!(err("enum E { A, A }").contains("出现了两次"));
@@ -2993,6 +3017,14 @@ fn enum_rejects_duplicate_names_and_overflow() {
     assert!(err("enum E { A = 9223372036854775808 }").contains("64 位"));
     // 隐式加 1 溢出
     assert!(err("enum E { A = 9223372036854775807, B }").contains("64 位"));
+    // `new` / `init` / `value` / `_attrs` / `__index` 是类表上的入口
+    for name in ["new", "init", "value", "_attrs", "__index"] {
+        assert!(
+            err(&format!("enum E {{ {} }}", name)).contains("不能当成员名"),
+            "`{}` 应该被拒绝",
+            name
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
