@@ -22,7 +22,7 @@ pub struct Cli {
 #[command(name = "run", version, about)]
 enum CliSub {
     /// Run sun file with a embeded luajit runtime.
-    QRun {
+    Run {
         file: String,
         #[arg(long)]
         no_inject: bool,
@@ -34,7 +34,7 @@ enum CliSub {
         no_traceback: bool
     },
     /// Build a sun file into lua file with the output and map file you specified.
-    QBuild {
+    Build {
         file: String,
         #[arg(short)]
         output: String,
@@ -51,6 +51,16 @@ enum CliSub {
     },
     /// Open the sun language server.
     Lsp,
+    /// Sun package manager.
+    Spm {
+        #[command(subcommand)]
+        sub: SpmSub
+    },
+}
+
+#[derive(Subcommand, Debug)]
+#[command(name = "spm", version, about)]
+enum SpmSub {
     /// Initialize a sun package at current work directory.
     Init,
 }
@@ -139,7 +149,7 @@ fn build(
 impl Cli {
     pub fn run(&self) -> ExitCode {
         match &self.clisub {
-            CliSub::QRun { file, no_inject, no_var_attrs, no_rawlen, no_traceback } => {
+            CliSub::Run { file, no_inject, no_var_attrs, no_rawlen, no_traceback } => {
                 if let Err(e) = run_lua::<mlua::Value>(file, Options {
                     var_attrs: !*no_var_attrs, rawlen: !*no_rawlen, inject: !*no_inject, traceback: !*no_traceback
                 }, None) {
@@ -154,7 +164,7 @@ impl Cli {
                     .expect("Creating tokio runtime failed.");
                 rt.block_on(lsp::run_stdio());
             },
-            CliSub::QBuild {
+            CliSub::Build {
                 file, output, map, no_inject, no_var_attrs, no_rawlen, no_traceback
             } => {
                 if let Err(e) = build(file, output, map, Options {
@@ -164,21 +174,23 @@ impl Cli {
                     return ExitCode::FAILURE;
                 }
             },
-            CliSub::Init => {
-                let is_exist = match fs::read_dir(".") {
-                    Ok(mut dir) => dir.next().is_some(),
-                    Err(e) => {
-                        eprintln!("{}", e);
+            CliSub::Spm { sub } => match sub {
+                SpmSub::Init => {
+                    let is_exist = match fs::read_dir(".") {
+                        Ok(mut dir) => dir.next().is_some(),
+                        Err(e) => {
+                            eprintln!("{}", e);
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    if is_exist {
+                        eprintln!("Can not initialize non-empty directory.");
                         return ExitCode::FAILURE;
                     }
-                };
-                if is_exist {
-                    eprintln!("Can not initialize non-empty directory.");
-                    return ExitCode::FAILURE;
-                }
-                if fs::write("package.sun", include_str!("package.sun")).is_err() {
-                    eprintln!("Initialize failed.");
-                    return ExitCode::FAILURE;
+                    if fs::write("package.sun", include_str!("package.sun")).is_err() {
+                        eprintln!("Initialize failed.");
+                        return ExitCode::FAILURE;
+                    }
                 }
             }
         }
