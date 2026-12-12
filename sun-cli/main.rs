@@ -27,8 +27,6 @@ enum CliSub {
         #[arg(long)]
         no_inject: bool,
         #[arg(long)]
-        no_var_attrs: bool,
-        #[arg(long)]
         no_rawlen: bool,
         #[arg(long)]
         no_traceback: bool
@@ -149,9 +147,9 @@ fn build(
 impl Cli {
     pub fn run(&self) -> ExitCode {
         match &self.clisub {
-            CliSub::Run { file, no_inject, no_var_attrs, no_rawlen, no_traceback } => {
+            CliSub::Run { file, no_inject, no_rawlen, no_traceback } => {
                 if let Err(e) = run_lua::<mlua::Value>(file, Options {
-                    var_attrs: !*no_var_attrs, rawlen: !*no_rawlen, inject: !*no_inject, traceback: !*no_traceback
+                    var_attrs: false, rawlen: !*no_rawlen, inject: !*no_inject, traceback: !*no_traceback
                 }, None) {
                     eprintln!("{}", e);
                     return ExitCode::FAILURE;
