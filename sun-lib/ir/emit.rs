@@ -23,23 +23,49 @@ pub struct Output {
     pub map: Mapping,
 }
 
+/// 前置段的选择：往产物第 1 行塞什么。
+///
+/// `semantics::Options` 到这里只剩两个布尔——`ir` 不认识「目标版本」「编译选项」
+/// 这些上层概念，只认「这段代码要不要」。
+///
+/// 两者都会把用户代码顶到第 2 行（`path` 为空时 `runtime` 不生效，见 [`Output::inject`]）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Injection {
+    /// 运行时四段：`_G._SunArray`（数组类）、`_G._SunIsof`（`isof` 助手）、
+    /// `_G._SunEnum`（枚举基类）、`_G._sun`（行号登记表）。
+    pub runtime: bool,
+    /// 把整个产物包进 `xpcall`，并注入错误处理器 `_G._SunTrace`。
+    ///
+    /// 未捕获的错误会打印「Sun 文件:行」的完整栈回溯，然后按**原错误值**重新抛出
+    /// ——外层 `pcall` / LÖVE 的 `love.errorhandler` 看到的还是原来那个值。
+    pub traceback: bool,
+}
+
+impl Injection {
+    /// 要哪些段，就给哪些段——`path` 为空时 `runtime` 会被 [`Output::inject`] 否掉。
+    pub fn new(runtime: bool, traceback: bool) -> Self {
+        Injection {
+            runtime,
+            traceback,
+        }
+    }
+}
+
 impl Output {
     /// 带 Sun 行列的映射 JSON（`sl/sc/el/ec`）。
     pub fn map_json(&self, src: &str) -> String {
         self.map.to_json_with_source(&super::SourceIndex::new(src))
     }
 
-    /// 在生成的 Lua **最前面**注入运行时支持：数组类 `_G._SunArray`、`isof`
-    /// 的助手 `_G._SunIsof`、枚举基类 `_G._SunEnum`，以及行号映射登记表 `_G._sun`。
+    /// 在生成的 Lua **最前面**注入前置段，按 [`Injection`] 决定塞哪几段。
     ///
-    /// 四段都**压在第 1 行**。LÖVE / LuaJIT 装载一个 chunk 时按行号记账，注入占多少行
+    /// 所有段都**压在第 1 行**。LÖVE / LuaJIT 装载一个 chunk 时按行号记账，注入占多少行
     /// 就把用户代码顶下去多少行；压成一行后用户代码永远从第 2 行开始，跑起来看到的
     /// 行号和源码基本对得上，注入量再大也不会改变这一点。
     ///
-    /// 数组类那段是**编译期常量**（`build.rs` 把 `runtime/array.lua` 压成一行写进
-    /// `OUT_DIR`，这里 `include!` 进来），运行时只做一次 `push_str`；`isof` 的
-    /// 助手、枚举基类同样如此（`runtime/isof.lua`、`runtime/enum.lua`）。只有行号
-    /// 映射段是现拼的，因为 `rows` 随源文件而变。
+    /// [`Injection::runtime`] 那一段是**编译期常量**（`build.rs` 把 `runtime/*.lua`
+    /// 压成一行写进 `OUT_DIR`，这里 `include!` 进来），运行时只做一次 `push_str`；
+    /// 只有行号映射段是现拼的，因为 `rows` 随源文件而变。
     ///
     /// `_SunArray` / `_SunIsof` / `_SunEnum` **无条件注入**（只要给了 `path`）：用它
     /// 不只是数组字面量、`isof`、`enum`——跨文件传来的数组、别的模块造出来的表都可能
@@ -54,33 +80,76 @@ impl Output {
     /// 键**原样用** `debug.getinfo(1, "S").source`（含 `@` 前缀，不剥不改），
     /// 这样 `_sun[debug.getinfo(n, "S").source]` 一定命中；同一个 Lua 状态里
     /// 装载多少个编译产物都不会互相覆盖，`_sun` 已存在就往里插，不存在才新建。
+    /// 它在 [`Injection::runtime`] 和 [`Injection::traceback`] 任一开着时都要有：
+    /// 前者带它走，后者离了它翻不回 Sun 行。
     ///
     /// 代价是第 1 行里的行号全是 1，所以映射表整体下移 1 行（`delta`），行号翻译照旧准确。
     ///
-    /// `path` 为空表示不注入——内存里编译、只看代码时用。
-    pub fn inject_position_map(mut self, src: &str, path: &str) -> Self {
-        if path.is_empty() {
-            return self;
+    /// [`Injection::traceback`] 那一段做两件事：注入 `_G._SunTrace`（`xpcall` 的
+    /// 错误处理器 + 栈回溯格式化，见下面 `TRACEBACK_PRELUDE` 的说明），并把**整个
+    /// 产物**包进它调用的闭包——第 1 行写 `return _G._SunTrace(function(...)`，
+    /// 文件末尾补 `end,{n=…,...}`。用户代码一行不动、行号也不移位，所以映射表用
+    /// 同一个 `delta`。
+    ///
+    /// `path` 为空时：运行时和 `_sun` 都不注入（没有路径就没有 `_sun` 的键），
+    /// 但 traceback 包装照样成立——那时栈里显示的是 Lua 行号。
+    pub fn inject(mut self, src: &str, path: &str, inj: Injection) -> Self {
+        let has_path = !path.is_empty();
+        let runtime = inj.runtime && has_path;
+        // `_sun` 登记：运行时前言本来带着它；只开 traceback 时也必须有。
+        let map = has_path && (inj.runtime || inj.traceback);
+        if !runtime && !map && !inj.traceback {
+            // 什么都不加。有路径时只把文件名记到映射表上（报错定位、外部工具查行号都要它）。
+            return self.label_source(path);
         }
-        let index = super::SourceIndex::new(src);
-        let rows = self.map.to_rows(&index);
 
         // 注入内容整段占第 1 行，用户代码从第 2 行开始。
         const DELTA: u32 = 1;
-        let mut prelude = String::with_capacity(
-            ARRAY_PRELUDE.len() + ISOF_PRELUDE.len() + ENUM_PRELUDE.len() + 512 + rows.len() * 32,
+        let mut head = String::with_capacity(
+            ARRAY_PRELUDE.len()
+                + ISOF_PRELUDE.len()
+                + ENUM_PRELUDE.len()
+                + TRACEBACK_PRELUDE.len()
+                + 1024,
         );
-        prelude.push_str(ARRAY_PRELUDE);
-        prelude.push(' ');
-        prelude.push_str(ISOF_PRELUDE);
-        prelude.push(' ');
-        prelude.push_str(ENUM_PRELUDE);
-        prelude.push(' ');
-        prelude.push_str(&position_helper(path, &rows, DELTA));
+        if runtime {
+            for part in [ARRAY_PRELUDE, ISOF_PRELUDE, ENUM_PRELUDE] {
+                head.push_str(part);
+                head.push(' ');
+            }
+        }
+        if map {
+            let index = super::SourceIndex::new(src);
+            let rows = self.map.to_rows(&index);
+            head.push_str(&position_helper(path, &rows, DELTA));
+            head.push(' ');
+        }
+        if inj.traceback {
+            head.push_str(TRACEBACK_PRELUDE);
+            head.push(' ');
+            // 产物从这里开始整个进闭包。用户代码的每一行都还在原位（第 2 行起），
+            // 所以映射表只按 DELTA 下移一次就够。
+            head.push_str("return _G._SunTrace(function(...)");
+        }
+        if head.ends_with(' ') {
+            head.pop();
+        }
+        head.push('\n');
 
         self.map.shift_lines(DELTA);
-        self.map.set_file(path);
-        self.code.insert_str(0, &prelude);
+        if has_path {
+            self.map.set_file(path);
+        }
+        self.code.insert_str(0, &head);
+
+        if inj.traceback {
+            // 闭包收尾：`end` + 参数包。顶层 `...` 原样转交给闭包，
+            // 否则 `require` 的 `(modname, path)` 之类会在地上丢掉。
+            let keep = self.code.trim_end_matches('\n').len();
+            self.code.truncate(keep);
+            self.code.push('\n');
+            self.code.push_str(TRACEBACK_TAIL);
+        }
         self
     }
 
@@ -174,13 +243,63 @@ include!(concat!(env!("OUT_DIR"), "/isof_prelude.rs"));
 // 才能沿元表找到基类方法；实例的 `__index` 是类表，再到类表的元表，链就通了。
 include!(concat!(env!("OUT_DIR"), "/enum_prelude.rs"));
 
-/// 注入段（`_SunArray` / `_SunIsof` / `_SunEnum`）的指纹。
+// `xpcall` 包装用到的 `_G._SunTrace`，同样是构建期压好的一行。
+//
+// 源码在 `src/ir/runtime/traceback.lua`。它做的不是「把 Lua 的回溯字符串拼一下」，
+// 而是**全程用 `debug` 拿结构化数据**，再拿 `_sun` 把坐标翻回 Sun：
+//
+// * 栈：`debug.getinfo(level, "Slnf")` 逐层取 `source` / `currentline` / `what` /
+//   `name` / `namewhat` / `linedefined`。不解析任何错误文本；
+// * 坐标：`source` 直接下标 `_sun`（键就是 source 原文），`transformLine(lua行)`
+//   给 Sun 行；查不到（宿主自己的 Lua 代码、C 函数）就退回 Lua 的 `short_src:行`；
+// * 错误消息里 Lua 自己加的那层 `<short_src>:<行>: ` 前缀（`luaL_where` 加的）
+//   要剥掉，否则头顶会出现两份位置。剥法是**用同一层 debug 信息算出这个前缀再逐
+//   字节比**，不做任何模式匹配——`luaL_where` 用的正是 `short_src`，两者必然一致；
+// * 自己的转发闭包按**函数身份**（`info.func == call`）认出来，走到它就停：
+//   于是栈底不是 `<文件>:1: in function <…>` 这种由包装引入的噪音；
+// * 顶层代码现在整个在那个闭包里，它的那一帧改叫 `in main chunk`（和未包装时一致）。
+//
+// 改这段之前先记住两条（都是踩过的）：
+//
+// 1. **取栈只能在处理器本体里做**。`debug.getinfo` 的层级是从「当前函数」往上数的，
+//    中间多一层 Lua 函数（比如为了兜错先 `pcall(格式化, …)`）整份栈就错一位——
+//    表现是头顶冒出一个 `<文件>:1:` 的假位置、第一帧变成我们自己。所以要格式化的
+//    东西都做成「吃 info 表」的纯函数（`where` / `describe`），只有处理器里那一次
+//    循环碰 `debug.getinfo(2, …)`。
+// 2. 处理器**不许抛**：本体外面没有第二道 `pcall` 兜着（见上一条），所以里面只做
+//    不会抛的事——`tostring` 包了 `pcall`、`_sun` 条目的字段先查类型。
+//
+// 宿主**必须加载 debug 库**：这条路的栈和坐标全靠 `debug.getinfo`。宿主没加载时
+// （`mlua` 的 `Lua::new()` 就是——它只开 `StdLib::ALL_SAFE`，debug 属于 unsafe 库）
+// 会静默退化：`_sun` 登记不上，行号是**生成 Lua 的**，栈也取不到；更阴的是宿主若把
+// chunkname 设成 `.sun` 路径（`sun run` 就是这么做的），报错看起来是 `.sun:10`，
+// 实则是 Lua 的第 10 行。所以退化时会额外打一行提示，别让这个坑再埋一次。
+//
+// 语义上的保证：返回值和顶层 `...` 都由 `pack` / `unpack` 原样透传，所以
+// 「包一层」对 `require` 拿到的东西、对 Lua 脚本的命令行参数都不可见。
+//
+// 重抛出去的**值**只动一处：`error("x")` 自带的前缀（`luaL_where` 加的
+// `short_src:行: `）换成 Sun 的 `path:行: `，剥法同上（算出来再逐字节比）。
+// 不改的话，报告写着 `a.sun:15`、而外层 `pcall` / 宿主错误处理器抓到的还是
+// `a.sun:10`（Lua 行号），两边对不上——`mlua` 就会拿后者再打一份错误。
+// 非字符串、或本来就带 `0` 偏移（没有前缀）的值原样返回。
+include!(concat!(env!("OUT_DIR"), "/traceback_prelude.rs"));
+
+/// 包装的收尾：关掉闭包，再把顶层 `...` 打成表交给 `_SunTrace`。
+///
+/// `n` 是**参数的个数**（`select('#', ...)` 而不是 `#`）——`nil` 参数在表里留不住，
+/// 只有 `n` 能说清到底传了几个。和 `_SunTrace` 里的 `pack` 是同一个约定。
+const TRACEBACK_TAIL: &str = r##"end,{n=_G.select("#",...),...})"##;
+
+/// 注入段（`_SunArray` / `_SunIsof` / `_SunEnum` / `_SunTrace`）的指纹。
 ///
 /// 给 `sun build` 用：它把指纹写进 `<out>/.sunbuild`，下一轮对不上就全量重编。
 /// 光靠 `CARGO_PKG_VERSION` 不够——改了 `runtime/*.lua` 却没升版本号时，
 /// 增量构建会留下一堆「旧运行时 + 新源码」的产物；而这些产物是自包含的
 /// （每个 `.lua` 都自带一份 prelude），混装的表现是**先加载的那个文件说了算**：
 /// `_G._SunArray` 已经有值，后来者整段跳过，于是新方法凭空消失。
+///
+/// `_sun` 登记段是按文件现拼的，不在这份指纹里；影响它的是映射算法本身。
 pub fn prelude_fingerprint() -> u64 {
     fn mix(mut h: u64, s: &str) -> u64 {
         for b in s.as_bytes() {
@@ -190,7 +309,7 @@ pub fn prelude_fingerprint() -> u64 {
         h
     }
     let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for s in [ARRAY_PRELUDE, ISOF_PRELUDE, ENUM_PRELUDE] {
+    for s in [ARRAY_PRELUDE, ISOF_PRELUDE, ENUM_PRELUDE, TRACEBACK_PRELUDE] {
         h = mix(h, s);
     }
     h
@@ -200,6 +319,7 @@ pub fn prelude_fingerprint() -> u64 {
 ///
 /// 整段**一行、无注释**：读生成结果时它就是噪音，注释更会让「第 1 行是什么」变得可疑；
 /// 压成一行后，用户代码严格从第 2 行开始（`delta` = 1，但这里仍按实参算，不写死）。
+/// 结尾**不带换行**——第 1 行后面还要拼别的段，由调用方收口。
 ///
 /// 语句之间显式写 `;`：单行时靠换行分辨语句的机会没了，
 /// 而 Lua 的 `a = b\n(f)()`、`return\nx` 这类歧义正是拿换行当分隔符的。
@@ -244,7 +364,7 @@ fn position_helper(path: &str, rows: &[[u32; 8]], delta: u32) -> String {
     let _ = write!(
         // 键是 source 原文（`@a.lua` / `=(command line)` / `[string "..."]` 都照抄）
         s,
-        "if file~=nil then _G._sun[file]={{path={},transformLine=transformLine}} end end\n",
+        "if file~=nil then _G._sun[file]={{path={},transformLine=transformLine}} end end",
         lua_str(path)
     );
     s

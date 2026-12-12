@@ -1416,6 +1416,194 @@ fn injection_fits_on_the_first_line() {
     assert!(out.map.lookup(line, col).is_some(), "第 3 行该有映射");
 }
 
+// ---------------------------------------------------------------------------
+// 栈回溯包装（Options::traceback）
+// ---------------------------------------------------------------------------
+
+/// 默认不包：没要求就别改「错误怎么出去」。
+#[test]
+fn traceback_is_off_by_default() {
+    let out = emit("let x = 1;\n", "a.sun").unwrap();
+    assert!(!out.code.contains("_SunTrace"), "{}", out.code);
+    assert!(!Options::default().traceback);
+}
+
+/// 包装的形状：第 1 行以 `return _G._SunTrace(function(...)` 收尾，文件末尾补
+/// `end,{n=…,…}`。**用户代码一行不动、也不缩进**——所以行号和映射表都不受影响。
+#[test]
+fn traceback_wraps_the_whole_program() {
+    let src = "let a = [1, 2];\nprint(a:len());\n";
+    let out = emit_with(src, "game/main.sun", &Options::with_traceback()).unwrap();
+    let first = out.code.lines().next().unwrap();
+
+    // 第 1 行里同时有：运行时、`_sun` 登记、`_SunTrace` 本体、闭包的开口
+    assert!(first.contains("if _G._SunArray==nil then"), "{}", first);
+    assert!(first.contains("if _G._sun==nil then"), "{}", first);
+    assert!(first.contains("if _G._SunTrace==nil then"), "{}", first);
+    assert!(
+        first.ends_with("return _G._SunTrace(function(...)"),
+        "{}",
+        first
+    );
+    // 注入段依旧是给机器看的：不带注释
+    assert!(!first.contains("--"), "{}", first);
+
+    // 用户代码还在第 2 行，和不开包装时一模一样
+    assert!(
+        out.code.starts_with(&format!("{first}\nlocal a")),
+        "{}",
+        out.code
+    );
+    // 收尾：`end` + 顶层 `...` 的参数包（`n` 记个数，nil 参数才不丢）
+    assert!(
+        out.code
+            .trim_end()
+            .ends_with(r##"end,{n=_G.select("#",...),...})"##),
+        "{}",
+        out.code
+    );
+
+    // 映射表只按「注入占 1 行」下移，多出来的闭包不改变任何行号
+    let (line, col) = lua_pos(&out.code, "print(a:len())");
+    assert_eq!(line, 3);
+    assert!(out.map.lookup(line, col).is_some(), "第 3 行该有映射");
+    assert_eq!(out.map.file(), Some("game/main.sun"));
+}
+
+/// 只开包装、不开运行时：`_SunArray` 那些一个字节都不出现，但 `_sun` 登记还在
+/// ——没有它，栈里翻不回 Sun 行（那就只是个普通的 Lua 回溯）。
+#[test]
+fn traceback_without_runtime_still_registers_the_map() {
+    let out = emit_with("let x = 1;\n", "a.sun", &Options::traceback_only()).unwrap();
+    let first = out.code.lines().next().unwrap();
+    assert!(!first.contains("_SunArray"), "{}", first);
+    assert!(!first.contains("_SunIsof"), "{}", first);
+    assert!(!first.contains("_SunEnum"), "{}", first);
+    assert!(first.contains("if _G._sun==nil then"), "{}", first);
+    assert!(first.contains("return _G._SunTrace(function(...)"), "{}", first);
+    // 代码仍然是用户代码本身，别的一句没多
+    assert!(out.code.starts_with(&format!("{first}\nlocal x")), "{}", out.code);
+}
+
+/// 没给路径也照样包：包装不依赖路径，只是 `_sun` 登记不写（栈里显示 Lua 行号）。
+#[test]
+fn traceback_without_path_has_no_map() {
+    let out = emit_with("let x = 1;\n", "", &Options::with_traceback()).unwrap();
+    let first = out.code.lines().next().unwrap();
+    assert!(!first.contains("_SunArray"), "{}", first);
+    // 只查「登记段」，别查 `_G._sun`：处理器自己要读那张表（查不到就退回 Lua 行号）
+    assert!(!first.contains("if _G._sun==nil then"), "{}", first);
+    // 处理器本体还是要有的，否则包装立刻 `attempt to call a nil value`
+    assert!(first.contains("if _G._SunTrace==nil then"), "{}", first);
+    assert!(first.ends_with("return _G._SunTrace(function(...)"), "{}", first);
+    // 用户代码仍在第 2 行
+    assert!(out.code.starts_with(&format!("{first}\nlocal x")), "{}", out.code);
+}
+
+/// 端到端：真挂了，stderr 上是**Sun 坐标**的栈，Lua 的 `short_src:行:` 前缀被剥掉。
+///
+/// 栈的每一层都来自 `debug.getinfo` 的结构化字段，不解析任何错误文本；
+/// 头顶的位置也来自它，所以不会出现「`a.sun:2: a.lua:2: …`」这种两份位置。
+#[test]
+fn traceback_prints_the_sun_stack() {
+    // 别用尾调用（`return boom(nil)`）：尾调用会把 `outer` 那一帧抹掉，
+    // 而我们要看的是「每层调用各占一行」。
+    let src = "function boom(t) {\n    return t.x;\n}\n\
+               function outer() {\n    let r = boom(nil);\n    return r;\n}\n\
+               outer();\n";
+    let out = emit_with(src, "lib/a.sun", &Options::with_traceback()).unwrap();
+
+    // 丢进文件再 `dofile`：这样 `luajit` 自己的报错不会掺进来，stderr 上只剩
+    // `_SunTrace` 打的那份报告——要验的正是「我们打的那一份长什么样」。
+    let dir = std::env::temp_dir().join(format!("sun-traceback-edge-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("boom.lua");
+    std::fs::write(&file, &out.code).unwrap();
+    let Some(r) = luajit(&format!("pcall(dofile,{:?})", file)) else {
+        eprintln!("跳过：没找到 luajit");
+        return;
+    };
+    let err = String::from_utf8_lossy(&r.stderr).replace("\r\n", "\n");
+
+    // 头顶：Sun 路径 + Sun 行 + 原始消息（Lua 自己加的 `…:行: ` 前缀没了）
+    assert!(
+        err.starts_with("lib/a.sun:2: attempt to index"),
+        "{err}"
+    );
+    // 栈：由内向外，全是 Sun 的 `文件:行`
+    assert!(err.contains("\nstack traceback:\n"), "{err}");
+    assert!(err.contains("lib/a.sun:2: in function 'boom'"), "{err}");
+    assert!(err.contains("lib/a.sun:5: in function 'outer'"), "{err}");
+    // 顶层代码现在整个在包装闭包里，但回溯里它还是 main chunk
+    assert!(err.contains("lib/a.sun:8: in main chunk"), "{err}");
+    // 包装引入的那几层（转发闭包、`_SunTrace` 自己）都不该露出来
+    assert!(!err.contains("in function <"), "{err}");
+    assert!(!err.contains("_SunTrace"), "{err}");
+    assert!(!err.contains("[C]"), "{err}");
+    // 整个文件只有这三行栈，没有多出来的「宿主 Lua」坐标
+    assert_eq!(err.trim_end().lines().count(), 5, "{err}");
+    let _ = std::fs::remove_dir(&dir);
+}
+
+/// 重抛出去的值也换成 Sun 坐标：外层 `pcall` / 宿主的错误处理器拿到的
+/// 第一行就是 `文件:行: 消息`，不是生成 Lua 的行号。
+///
+/// 不带这一手的话，`throw` 在 Sun 里是第 3 行、在生成 Lua 里是第 4 行，
+/// 打出来的报告写着 3，宿主 `pcall` 抓到的却是 `t.lua:4: boom`，两边对不上。
+#[test]
+fn traceback_translates_the_thrown_message() {
+    let src = "let a = 1;\nlet b = 2;\nthrow \"boom\";\n";
+    let out = emit_with(src, "lib/t.sun", &Options::with_traceback()).unwrap();
+
+    let dir = std::env::temp_dir().join(format!("sun-traceback-value-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("t.lua");
+    std::fs::write(&file, &out.code).unwrap();
+
+    let prog = format!(
+        "local f=assert(loadfile({file:?}))\n\
+         local ok,e=pcall(f)\n\
+         print(tostring(e))",
+        file = file
+    );
+    if let Some(r) = luajit(&prog) {
+        let stdout = String::from_utf8_lossy(&r.stdout).replace("\r\n", "\n");
+        assert_eq!(stdout.trim(), "lib/t.sun:3: boom");
+    }
+    let _ = std::fs::remove_dir(&dir);
+}
+
+/// 包一层对调用者不可见：返回值、多返回值、顶层 `...` 都原样穿出去。
+#[test]
+fn traceback_keeps_return_values_and_varargs() {
+    let src = "let n = select('#', ...);\nreturn n, ...;\n";
+    let out = emit_with(src, "a.sun", &Options::with_traceback()).unwrap();
+
+    let dir = std::env::temp_dir().join(format!("sun-traceback-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("ret.lua");
+    std::fs::write(&file, &out.code).unwrap();
+
+    // 把编译产物当 chunk 调：`(nil, 2, nil)` 里的 nil 也要留住，所以看 `n`
+    let prog = format!(
+        "local f=assert(loadfile({file:?}))\n\
+         local n,a,b,c=f(nil,2,nil)\n\
+         print(n,a,b,c)",
+        file = file
+    );
+    if let Some(r) = luajit(&prog) {
+        assert!(
+            r.status.success(),
+            "--- stderr ---\n{}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&r.stdout).replace("\r\n", "\n");
+        // 参数个数 3（nil 也算），返回值 `3, nil, 2, nil` 一个不少
+        assert_eq!(stdout.trim(), "3\tnil\t2\tnil");
+    }
+    let _ = std::fs::remove_dir(&dir);
+}
+
 /// 压成一行的注入段能过 LuaJIT（LÖVE 用的那套 5.1 语义）。
 ///
 /// 这行有好几千字符，全靠空格分隔语句：一旦拼错（比如漏了空格、或误加 `;`），

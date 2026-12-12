@@ -34,6 +34,11 @@ fn main() {
         "ENUM_PRELUDE",
         "enum_prelude.rs",
     );
+    emit_prelude(
+        "sun-lib/ir/runtime/traceback.lua",
+        "TRACEBACK_PRELUDE",
+        "traceback_prelude.rs",
+    );
 }
 
 /// 把一份给人读的运行时 Lua（缩进排版、能被 LuaJIT 单独语法检查）压成一行、

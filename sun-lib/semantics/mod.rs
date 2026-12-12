@@ -84,7 +84,38 @@
 //!
 //! 注入可以关（[`Options::inject`]）：关掉之后产物是裸 Lua，四个全局
 //! （`_SunArray` / `_SunIsof` / `_SunEnum` / `_sun`）由宿主提供，映射表照样带文件名。
-//! `path` 为空时则**无论**怎么设都不注入——没有路径就没有 `_sun` 的键。
+//! `path` 为空时不注入任何东西——没有路径就没有 `_sun` 的键，登记段无从写起
+//! （唯一例外是 [`Options::traceback`]：那个包装不依赖路径，照样包）。
+//!
+//! # 栈回溯（[`Options::traceback`]）
+//!
+//! 打开之后，产物**整个**被包进 `xpcall`：第 1 行以
+//! `return _G._SunTrace(function(...)` 开头，文件末尾补 `end,{n=…,…}`。用户代码
+//! 一行不动、也不缩进，所以行号、映射表、映射段都不受影响（仍只按注入的 1 行下移）。
+//!
+//! 未捕获的错误会打印完整栈回溯，坐标**全是 Sun 的**：
+//!
+//! ```text
+//! lib/player.sun:42: attempt to index a nil value (field 'hp')
+//! stack traceback:
+//!         lib/player.sun:42: in function 'hurt'
+//!         lib/game.sun:17: in function 'update'
+//!         lib/game.sun:88: in main chunk
+//! ```
+//!
+//! 这一路**不解析任何错误文本**：栈来自 `debug.getinfo(level, "Slnf")` 的结构化字段，
+//! 坐标靠 `_sun[source].transformLine`，连「剥掉 Lua 自己加在消息前面的 `文件:行: `」
+//! 都是拿同一层 debug 信息算出前缀再逐字节比。说明见 `ir/emit.rs` 里
+//! `TRACEBACK_PRELUDE` 那段注释，Lua 源码在 `sun-lib/ir/runtime/traceback.lua`。
+//!
+//! 打完回溯后按**原错误值**重新抛出（`error(err, 0)`）：外层 `pcall` / LÖVE 的
+//! `love.errorhandler` 收到的还是原来那个值，包装对调用者不可见。返回值和顶层
+//! `...` 也原样透传，`require` 拿到的表和命令行参数都不变。
+//!
+//! **覆盖范围**是「装载并执行这一份产物」这条链：顶层代码，以及它同步调用到的
+//! 一切（初始化、注册回调时立刻执行的代码……）。产物返回之后，宿主再回头调它
+//! 导出的函数，已经不在这层 `xpcall` 里了——那时要不要回溯是宿主的事（LÖVE 有
+//! 自己的错误屏，游戏循环里也可以自己包一层）。
 //!
 //! # 编译选项一览
 //!
@@ -93,6 +124,7 @@
 //! | [`Options::var_attrs`] | 开 | `<const>` / `<close>` | `defer` 报错，`const` 退化成编译期检查 |
 //! | [`Options::rawlen`] | 开 | `raw oneof…lenof x` → `rawlen(x)` | 降级成 `#x` |
 //! | [`Options::inject`] | 开 | 产物自带运行时前言 | 裸 Lua，运行时由宿主提供 |
+//! | [`Options::traceback`] | 关 | 整个产物包进 `xpcall`，未捕获错误打 Sun 行号的栈 | 本来就关：报错只有 Lua 行号 |
 
 use std::fmt;
 
@@ -141,6 +173,26 @@ pub struct Options {
     /// 注意：`path` 为空时**无论如何都不注入**——没有文件路径，`_sun` 的键无从谈起。
     /// 这个开关只对「有路径」的编译有意义。
     pub inject: bool,
+    /// 是否把整个产物包进 `xpcall`，让未捕获的错误打一份 Sun 坐标的栈回溯。
+    ///
+    /// * 关（默认）：产物就是个普通 chunk，报错只有 Lua 自己的 `文件:行`。
+    /// * 开：第 1 行变成 `return _G._SunTrace(function(...)`、文件末尾补
+    ///   `end,{n=…,…}`（见 [`Options::inject`] 上面那段说明）。栈里的
+    ///   `path:行` 全部来自 `_sun` 的翻译，Lua 那边的 `short_src:行` 只作兜底
+    ///   （宿主自己的 Lua 代码、C 函数）。
+    ///
+    /// **默认关**的理由不是性能（一次 `xpcall` 而已），而是它改变「错误怎么出去」：
+    /// 打开后每个未被接住的错误都会先往 stderr 打一段回溯，再按原值重新抛出。
+    /// 这对开发期的 `sun run` 正是要的，对打包出去的产物则未必（LÖVE 有自己的
+    /// 错误屏，CI 里也会重复一份）。所以由调用方按场景决定，编译器不替它选。
+    ///
+    /// 它需要 `_sun` 才能翻回 Sun 行：`path` 不为空时，即使 [`Options::inject`]
+    /// 关着，也会单独注入那一段登记代码（只是往全局表里加条目，不是运行时前言）。
+    /// `path` 为空时照样包，只是栈里显示 Lua 行号。
+    ///
+    /// 覆盖的是**这一份产物的执行**：顶层代码和它同步调到的一切。产物返回之后
+    /// 宿主再调它导出的函数，就不经过这层 `xpcall` 了（见模块文档末尾那段说明）。
+    pub traceback: bool,
 }
 
 impl Default for Options {
@@ -149,6 +201,7 @@ impl Default for Options {
             var_attrs: true,
             rawlen: true,
             inject: true,
+            traceback: false,
         }
     }
 }
@@ -190,6 +243,26 @@ impl Options {
             ..Options::default()
         }
     }
+
+    /// 打开栈回溯包装：未捕获的错误先打一份 Sun 坐标的栈，再按原值抛出。
+    ///
+    /// 开发期（`sun run`、`sun check --traceback`）该开；打包产物默认不开。
+    /// 细节见 [`Options::traceback`]。
+    pub fn with_traceback() -> Self {
+        Options {
+            traceback: true,
+            ..Options::default()
+        }
+    }
+
+    /// 只包回溯、不带运行时前言（宿主集中提供运行时的那种工程用）。
+    pub fn traceback_only() -> Self {
+        Options {
+            inject: false,
+            traceback: true,
+            ..Options::default()
+        }
+    }
 }
 
 /// 一步到位：Sun 源码 → Lua 源码 + 映射表（默认选项）。
@@ -204,24 +277,26 @@ impl Options {
 ///
 /// 有路径但又不想注入（宿主自带运行时），用 [`emit_with`] +
 /// [`Options::without_inject`]：映射表照样带文件名，代码是裸的。
+/// 想要带 Sun 行号的栈回溯，用 [`emit_with`] + [`Options::with_traceback`]。
 pub fn emit(source: &str, path: &str) -> Result<ir::Output, Error> {
     emit_with(source, path, &Options::default())
 }
 
 /// 同 [`emit`]，但可以指定 [`Options`]。
 ///
-/// 是否注入由 [`Options::inject`] 决定；`path` 为空时永远不注入
-/// （没有路径就没有 `_sun` 的键，登记段无从写起）。
+/// 三件事由 [`Options`] 决定，互不牵连：
+///
+/// * [`Options::inject`]——要不要运行时前言（`_SunArray` 等 + `_sun` 登记）；
+/// * [`Options::traceback`]——要不要把整个产物包进 `xpcall`（[`Options::inject`]
+///   关着时也会单独登记 `_sun`，否则回溯翻不回 Sun 行）；
+/// * [`Options::var_attrs`] / [`Options::rawlen`]——降级目标的能力。
+///
+/// `path` 为空时永远不登记 `_sun`（没有路径就没有键），运行时前言也不注入；
+/// 只有 traceback 包装照做，那时栈里是 Lua 行号。
 pub fn emit_with(source: &str, path: &str, opts: &Options) -> Result<ir::Output, Error> {
     let block = lower_with(source, opts).map_err(|e| e.with_path(path))?;
     let out = block.to_lua();
-    Ok(if opts.inject {
-        out.inject_position_map(source, path)
-    } else {
-        // 不注入：代码一个字节都不动，但映射表还得知道自己来自哪个文件
-        // （报错定位、外部工具查行号都靠它）。
-        out.label_source(path)
-    })
+    Ok(out.inject(source, path, ir::Injection::new(opts.inject, opts.traceback)))
 }
 
 /// 只降级、不生成代码（想自己检查 IR 或再遍历一遍时用）。

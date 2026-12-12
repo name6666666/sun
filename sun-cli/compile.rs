@@ -151,6 +151,16 @@ impl Compiler {
         self
     }
 
+    /// 是否把整个产物包进 `xpcall`，让未捕获的错误打一份 Sun 坐标的栈回溯。
+    ///
+    /// 默认关：它改变「错误怎么出去」（先打 stderr，再按原值重抛）。`sun run`
+    /// 这类开发期命令值得开，`sun build` 出来的产物默认不必。细节见
+    /// [`Options::traceback`]。
+    pub fn with_traceback(mut self, traceback: bool) -> Self {
+        self.options.traceback = traceback;
+        self
+    }
+
     pub fn target(&self) -> Target {
         self.target
     }
