@@ -5,15 +5,11 @@ edition = "2024"
 
 [lib]
 name = "sun"
-path = "src/lib.rs"
+path = "sun-lib/lib.rs"
 
 [[bin]]
 name = "sun"
-path = "bin/compiler/main.rs"
-
-[[bin]]
-name = "sun-lsp-server"
-path = "bin/language_server/main.rs"
+path = "sun-cli/main.rs"
 
 [build-dependencies]
 lalrpop = "0.23.2"
