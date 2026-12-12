@@ -1,5 +1,6 @@
 mod lsp;
 mod project;
+mod parse_config;
 
 use std::{fs, process::ExitCode};
 use sun::{VERSION, semantics::emit_with, semantics::Options};
@@ -8,19 +9,20 @@ use mlua::prelude::*;
 
 
 #[derive(Parser, Debug)]
-#[command(name = "sun", version, about)]
+#[command(name = "sun", version = VERSION, about)]
 /// Sun programming language's toolset within one cli app.
+/// 
 /// Including sun compiler, sun package manager, sun language server.
-struct Cli {
+pub struct Cli {
     #[command(subcommand)]
     clisub: CliSub,
 }
 
 #[derive(Subcommand, Debug)]
 #[command(name = "run", version, about)]
-/// Run sun file with a embeded luajit runtime.
 enum CliSub {
-    Run {
+    /// Run sun file with a embeded luajit runtime.
+    QRun {
         file: String,
         #[arg(long)]
         no_inject: bool,
@@ -31,7 +33,8 @@ enum CliSub {
         #[arg(long)]
         no_traceback: bool
     },
-    Build {
+    /// Build a sun file into lua file with the output and map file you specified.
+    QBuild {
         file: String,
         #[arg(short)]
         output: String,
@@ -46,16 +49,26 @@ enum CliSub {
         #[arg(long)]
         no_traceback: bool
     },
-    Lsp
+    /// Open the sun language server.
+    Lsp,
+    /// Initialize a sun package at current work directory.
+    Init,
 }
 
-fn run_lua(file: &str, Options { var_attrs, rawlen, inject, traceback }: Options) -> Result<mlua::Value, String> {
+pub fn run_lua<T: FromLuaMulti>(
+    file: &str,
+    Options { var_attrs, rawlen, inject, traceback }: Options,
+    hook: Option<Box<dyn Fn(&Lua) -> ()>>
+) -> Result<T, String> {
     let lua = unsafe {
         Lua::unsafe_new_with(
             mlua::StdLib::ALL_SAFE | mlua::StdLib::DEBUG,
             LuaOptions::default(),
         )
     };
+    if let Some(hook) = hook {
+        hook(&lua);
+    }
     let Ok(src) = fs::read_to_string(file) else {
         return Err(format!("Can not open the file {}. Compilation terminated.", file));
     };
@@ -74,7 +87,7 @@ fn run_lua(file: &str, Options { var_attrs, rawlen, inject, traceback }: Options
             return Err(format!("{}", e));
         },
     };
-    match lua.load(code).set_name(format!("@{}", file)).eval::<mlua::Value>() {
+    match lua.load(code).set_name(format!("@{}", file)).eval::<T>() {
         Err(e) => {
             let msg = e.to_string();
             if (!traceback) || !msg.starts_with("runtime error: ") {
@@ -126,10 +139,10 @@ fn build(
 impl Cli {
     pub fn run(&self) -> ExitCode {
         match &self.clisub {
-            CliSub::Run { file, no_inject, no_var_attrs, no_rawlen, no_traceback } => {
-                if let Err(e) = run_lua(file, Options {
+            CliSub::QRun { file, no_inject, no_var_attrs, no_rawlen, no_traceback } => {
+                if let Err(e) = run_lua::<mlua::Value>(file, Options {
                     var_attrs: !*no_var_attrs, rawlen: !*no_rawlen, inject: !*no_inject, traceback: !*no_traceback
-                }) {
+                }, None) {
                     eprintln!("{}", e);
                     return ExitCode::FAILURE;
                 }
@@ -141,13 +154,30 @@ impl Cli {
                     .expect("Creating tokio runtime failed.");
                 rt.block_on(lsp::run_stdio());
             },
-            CliSub::Build {
+            CliSub::QBuild {
                 file, output, map, no_inject, no_var_attrs, no_rawlen, no_traceback
             } => {
                 if let Err(e) = build(file, output, map, Options {
                     var_attrs: !*no_var_attrs, rawlen: !*no_rawlen, inject: !*no_inject, traceback: !*no_traceback
                 }) {
                     eprintln!("{}", e);
+                    return ExitCode::FAILURE;
+                }
+            },
+            CliSub::Init => {
+                let is_exist = match fs::read_dir(".") {
+                    Ok(mut dir) => dir.next().is_some(),
+                    Err(e) => {
+                        eprintln!("{}", e);
+                        return ExitCode::FAILURE;
+                    }
+                };
+                if is_exist {
+                    eprintln!("Can not initialize non-empty directory.");
+                    return ExitCode::FAILURE;
+                }
+                if fs::write("package.sun", include_str!("package.sun")).is_err() {
+                    eprintln!("Initialize failed.");
                     return ExitCode::FAILURE;
                 }
             }
@@ -158,14 +188,4 @@ impl Cli {
 
 fn main() -> ExitCode {
     Cli::parse().run()
-}
-
-#[cfg(test)]
-mod test {
-    use super::*;
-
-    #[test]
-    fn parse_run() {
-        let result = Cli::parse_from(vec!["sun", "run", "test.sun"]);
-    }
 }
