@@ -1,5 +1,22 @@
 # Change Log
 
+## [0.2.0]
+
+**破坏性变更**：语言服务器不再随扩展打包。
+
+- 仓库重构成「一个二进制包 + 一个库」之后，`sun-lsp-server` 不再单独存在，
+  它是 `sun` 的 `lsp` 子命令。扩展于是改成**纯客户端**：拉 `sun lsp`，
+  不再内置 `bin/<platform>-<arch>/` 里的二进制。
+- vsix 不再分平台（里面只有 JS），同一个包发所有平台；`scripts/stage-server.mjs`
+  删掉，`npm run package` 直接 esbuild + vsce。
+- 设置项 `sun.server.path` 换成 `sun.server.command` + `sun.server.args`：
+  - `command` 留空 = 用 `PATH` 上的 `sun`，也可以填命令名或可执行文件路径；
+  - `args` 默认 `["lsp"]`。
+- 开发期回退改成 `target/<profile>/examples/lsp`（过渡入口，见 `examples/lsp.rs`），
+  不再找 `target/<profile>/sun-lsp-server`。
+- 启动失败/找不到命令时的提示改成能指导下一步的说法（装工具链、设 command、
+  或先 `cargo build --example lsp`）。
+
 ## [0.1.11]
 
 - **`Sun.toml` 是工程清单**：`[package]` / `[build]` / `[modules]` 三节，

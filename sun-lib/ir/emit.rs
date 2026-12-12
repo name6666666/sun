@@ -14,6 +14,10 @@ use super::ast::*;
 use super::map::{Mapping, Seg};
 
 /// 生成结果。
+///
+/// `Debug` / `Clone` 是给调用方的：`Result<Output, _>::unwrap_err()` 要求 `Output`
+/// 能 `Debug`，构建系统也常想先留一份产物、失败了再决定写不写盘。
+#[derive(Clone, Debug)]
 pub struct Output {
     pub code: String,
     pub map: Mapping,

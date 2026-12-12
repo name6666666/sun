@@ -13,7 +13,7 @@
 //!
 //! 语法以 `src/parser.lalrpop` 为准；两边不一致时以语法为准，改这里。
 
-use crate::text::{is_ident_continue, is_ident_start};
+use crate::lsp::text::{is_ident_continue, is_ident_start};
 
 /// Token 类别。只分到「UI 上需要区别对待」的程度。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

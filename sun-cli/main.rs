@@ -1,5 +1,9 @@
-use sun::semantics::{emit_with, Options};
+mod compile;
+mod lsp;
+mod project;
+
+use sun::{VERSION, semantics::emit_with, semantics::Options};
 
 fn main() {
-    todo!()
+    todo!("子命令待重写：编译 / 构建 / 校验 / lsp")
 }

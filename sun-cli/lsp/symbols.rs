@@ -13,7 +13,7 @@
 //! 声明的位置用 `name_span`（标识符本身的字节区间），作用域用 `scope`。
 //! 两者都不做 pretty print，重命名时直接把 `name_span` 换掉即可。
 
-use crate::lexer::{Kind, Token, after_dot};
+use crate::lsp::lexer::{Kind, Token, after_dot};
 use sun::ast::{self, BlockNode, Member, Top};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

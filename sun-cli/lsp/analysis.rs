@@ -16,9 +16,9 @@ use std::sync::{Arc, RwLock};
 
 use lsp_types::{Diagnostic, DiagnosticSeverity, Url};
 
-use crate::lexer::{self, Token};
-use crate::symbols::{self, Index};
-use crate::text::LineIndex;
+use crate::lsp::lexer::{self, Token};
+use crate::lsp::symbols::{self, Index};
+use crate::lsp::text::LineIndex;
 use sun::ast;
 use sun::semantics;
 

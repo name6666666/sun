@@ -1,11 +1,20 @@
 //! 此模块（不包含子模块）由AI负责
-//! `sun-lsp-server`：Sun 语言的语言服务器。
+//! Sun 语言的语言服务器。
 //!
-//! 传输层用 [`tower_lsp`]（JSON-RPC 分帧、请求取消、能力协商、退出码都是它的活），
-//! 客户端（VSCode、Neovim、Helix…）直接拉起这个可执行文件：
+//! 传输层用 [`tower_lsp`]（JSON-RPC 分帧、请求取消、能力协商、退出码都是它的活）。
+//! 这是 **`sun` 二进制的一部分**，单独的进程都起不来：入口只有一个，
+//! 由 CLI 的 `sun lsp` 子命令调 [`run_stdio`] / [`run_stdio_with`]。
+//!
+//! 客户端（VSCode、Neovim、Helix…）要的就是「一个进程 + stdio」：
 //!
 //! ```text
-//! sun-lsp-server            # 从 stdin 读 JSON-RPC，往 stdout 写
+//! sun lsp                   # 从 stdin 读 JSON-RPC，往 stdout 写
+//! ```
+//!
+//! CLI 还没重写完时，用同一份代码的过渡入口：
+//!
+//! ```text
+//! cargo run --example lsp
 //! ```
 //!
 //! 现在提供的能力（类型提示还没做）：
@@ -15,7 +24,7 @@
 //! * **补全** `textDocument/completion`：作用域内可见的名字、类成员（`.` / `:`
 //!   之后）、关键字、Lua 标准库；
 //! * **跳转** `textDocument/definition`：局部变量、形参、类/枚举、成员，以及
-//!   跨文件的 `import`（按 `a.b` → `a/b.sun` 找）；
+//!   跨文件的 `import`（规则由 [`crate::project::ModuleResolver`] 决定）；
 //! * **重构** `textDocument/rename` + `prepareRename`：按作用域改，同名遮蔽的
 //!   变量不会被误改；`textDocument/references` 顺带给了；
 //! * 诊断（`publishDiagnostics`）、大纲（`documentSymbol`）、hover。
@@ -44,7 +53,10 @@ mod tokens;
 #[cfg(test)]
 mod tests;
 
-#[tokio::main]
-async fn main() {
-    server::run().await;
-}
+// `sun lsp` 还没接上，这些名字目前没有 crate 内的调用方；
+// 子命令一落地就删掉这行 `allow`。
+#[allow(unused_imports)]
+pub use server::{Backend, capabilities, run_stdio, run_stdio_with};
+
+/// 服务端自报的名字（`initialize` 的 `serverInfo.name`）。
+pub const SERVER_NAME: &str = "sun";

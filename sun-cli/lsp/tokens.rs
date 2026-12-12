@@ -7,16 +7,16 @@
 //! 协议上有两条硬约束：
 //!
 //! 1. 一个 token **不能跨行**（跨行的注释/长字符串要按行切开）；
-//! 2. `length` 和 `startChar` 都按 **UTF-16 码元**算（见 [`crate::text`]）。
+//! 2. `length` 和 `startChar` 都按 **UTF-16 码元**算（见 [`crate::lsp::text`]）。
 //!
 //! 输出直接用 [`SemanticToken`]：`lsp_types` 自己会在序列化时摊平成
 //! 「每 5 个数一组」的 `data` 数组，不用手拼。
 
 use lsp_types::{SemanticToken, SemanticTokenModifier, SemanticTokenType, SemanticTokensLegend};
 
-use crate::lexer::{Kind, Token, after_dot, followed_by_call};
-use crate::symbols::{self, CompletionKind, DeclKind, Index};
-use crate::text::{LineIndex, utf16_len};
+use crate::lsp::lexer::{Kind, Token, after_dot, followed_by_call};
+use crate::lsp::symbols::{self, CompletionKind, DeclKind, Index};
+use crate::lsp::text::{LineIndex, utf16_len};
 
 /// token 类型表。下标就是协议里的 `tokenType`，**改动只能往后追加**，
 /// 不然客户端缓存的 legend 和我们发出去的数字会对不上。

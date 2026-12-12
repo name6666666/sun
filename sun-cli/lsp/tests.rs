@@ -15,11 +15,12 @@ use lsp_types::{
 };
 use tower_lsp::LanguageServer;
 
-use crate::analysis::{self, analyze};
-use crate::features;
-use crate::lexer::{self, Kind};
-use crate::symbols;
-use crate::text::LineIndex;
+use crate::lsp::analysis::{self, analyze};
+use crate::lsp::features;
+use crate::lsp::lexer::{self, Kind};
+use crate::lsp::symbols;
+use crate::lsp::text::LineIndex;
+use crate::project::ModuleLayout;
 
 /// 在源码里找 `needle` 第 `nth` 次出现的起点，再转成字节偏移。
 fn offset_of(text: &str, needle: &str, nth: usize) -> usize {
@@ -253,7 +254,7 @@ fn definition_points_at_the_declaration() {
     let analysis = analyzed(text);
     let at = offset_of(text, "print(alpha)", 0) + 6;
     let Some(GotoDefinitionResponse::Scalar(location)) =
-        features::definition(&analysis, text, at, &uri(), None, None)
+        features::definition(&analysis, text, at, &uri(), &ModuleLayout::new())
     else {
         panic!("应该有跳转目标");
     };
@@ -278,7 +279,13 @@ fn definition_crosses_import_boundary() {
     let analysis = analyzed(main);
     let at = offset_of(main, "print(helper", 0) + 6;
     let Some(GotoDefinitionResponse::Scalar(location)) =
-        features::definition(&analysis, main, at, &main_uri, Some(&dir), None)
+        features::definition(
+            &analysis,
+            main,
+            at,
+            &main_uri,
+            &ModuleLayout::new().with_workspace(&dir),
+        )
     else {
         panic!("应该跳到 lib.sun");
     };
@@ -515,7 +522,7 @@ fn constants_use_the_readonly_modifier() {
     // 普通变量一票修饰符都不带
     assert_eq!(colored_at("let x = 1;\n", 0, 4), Some((6, 0)));
     // legend 里得真的报了 `readonly`，不然客户端不认这个位
-    let legend = crate::tokens::legend();
+    let legend = crate::lsp::tokens::legend();
     assert!(
         legend
             .token_modifiers
@@ -541,7 +548,7 @@ fn semantic_tokens_never_span_lines() {
             ch = token.delta_start;
         }
         assert!(token.length > 0, "长度不能为 0");
-        let line_len = crate::text::utf16_len(lines.line_text(text, line));
+        let line_len = crate::lsp::text::utf16_len(lines.line_text(text, line));
         assert!(
             ch + token.length <= line_len,
             "token 越过了行尾：line={line} ch={ch} len={} 行长={line_len}",
@@ -598,7 +605,7 @@ fn hover_shows_the_declaration() {
 
 #[test]
 fn capabilities_cover_the_features() {
-    let caps = crate::server::capabilities();
+    let caps = crate::lsp::server::capabilities();
     assert!(matches!(caps.definition_provider, Some(OneOf::Left(true))));
     assert!(matches!(caps.references_provider, Some(OneOf::Left(true))));
     let Some(OneOf::Right(rename)) = caps.rename_provider else {
@@ -618,7 +625,7 @@ fn capabilities_cover_the_features() {
     // legend 里的类型必须和 `tokens::build` 发出去的数字对得上
     assert_eq!(
         tokens.legend.token_types.len(),
-        crate::tokens::TOKEN_TYPES.len()
+        crate::lsp::tokens::TOKEN_TYPES.len()
     );
 
     let triggers = caps.completion_provider.expect("补全").trigger_characters;
@@ -636,7 +643,7 @@ async fn service_publishes_diagnostics_on_open() {
     use tower_lsp::LspService;
     use tower_lsp::jsonrpc::Request;
 
-    let (mut service, socket) = LspService::new(crate::server::Backend::new);
+    let (mut service, socket) = LspService::new(crate::lsp::server::Backend::new);
     let (mut requests, _responses) = socket.split();
 
     // 必须先 initialize：tower-lsp 在收到成功的 initialize 之前会**丢弃**服务端
@@ -736,12 +743,12 @@ fn hover_text(analysis: &analysis::Analysis, text: &str, at: usize) -> String {
 fn keywords_have_docs_with_examples() {
     for keyword in lexer::KEYWORDS {
         assert!(
-            crate::docs::keyword(keyword).is_some(),
+            crate::lsp::docs::keyword(keyword).is_some(),
             "`{keyword}` 缺文档"
         );
     }
     assert_eq!(
-        crate::docs::KEYWORDS.len(),
+        crate::lsp::docs::KEYWORDS.len(),
         lexer::KEYWORDS.len(),
         "多写了没用的文档"
     );
@@ -769,10 +776,10 @@ fn doc_examples_compile() {
         sun::semantics::lower_with(example, &opts)
             .unwrap_or_else(|e| panic!("`{what}` 的示例编译失败：{e:?}\n{example}"));
     };
-    for keyword in crate::docs::KEYWORDS {
+    for keyword in crate::lsp::docs::KEYWORDS {
         check(keyword.name, keyword.example);
     }
-    for global in crate::docs::GLOBALS {
+    for global in crate::lsp::docs::GLOBALS {
         check(global.name, global.example);
     }
 }
@@ -813,7 +820,7 @@ fn match_keyword_and_bindings_are_indexed() {
 /// 写 `a raw == b` 或 `k in t` 的人看到的解释是错的。这条测试把它们钉住。
 #[test]
 fn multi_meaning_keywords_document_every_usage() {
-    let body = |k: &str| crate::docs::keyword(k).unwrap().body;
+    let body = |k: &str| crate::lsp::docs::keyword(k).unwrap().body;
 
     // raw：rawequal / rawget / rawlen / 原始字符串 / 原始模板
     let raw = body("raw");
@@ -1139,7 +1146,7 @@ fn else_and_iife_blocks_are_indexed() {
     ] {
         let at = offset_of(text, needle, 0) + 6;
         let Some(GotoDefinitionResponse::Scalar(loc)) =
-            features::definition(&analysis, text, at, &uri(), None, None)
+            features::definition(&analysis, text, at, &uri(), &ModuleLayout::new())
         else {
             panic!("{needle} 该能跳到定义");
         };
@@ -1221,35 +1228,26 @@ fn toml_unknown_section_offers_nothing() {
 // Sun.toml 决定 import 落到哪个文件
 // ---------------------------------------------------------------------------
 
-/// 有清单时 `import framework.core.app` 必须落在 `<root>/src/framework/core/app.sun`。
+/// 工程规则说 `framework.core.app` 落在 `<root>/src/...` 时，跳转必须听它的。
 ///
 /// 这个断言盯着一条真实的回归：早先编辑器按「当前文件目录 + 工作区根」找模块，
-/// 而 `sun build` 按 `[build] src` 找。`src/game/main.sun` 里的
+/// 而构建系统按 `[build] src` 找。`src/game/main.sun` 里的
 /// `import framework.core.app` 于是**编得过、点不进去**——两个都"对"，但不一样。
+/// 现在规则由调用方（构建系统）建好递进来，两边共用一份。
 #[test]
-fn manifest_decides_where_an_import_lands() {
-    use sun::manifest::Manifest;
-
-    let root = std::env::temp_dir().join("sun-lsp-manifest-goto");
+fn resolver_decides_where_an_import_lands() {
+    let root = std::env::temp_dir().join("sun-lsp-resolver-goto");
     let src = root.join("src");
     std::fs::create_dir_all(src.join("framework/core")).unwrap();
     std::fs::create_dir_all(src.join("game")).unwrap();
-    std::fs::write(
-        root.join("Sun.toml"),
-        "[build]\nsrc = \"src\"\nout = \"out\"\n\n[modules]\nroots = [\"src\"]\n",
-    )
-    .unwrap();
     std::fs::write(
         src.join("framework/core/app.sun"),
         "function create(config) {\n    return config;\n}\n\nreturn { create };\n",
     )
     .unwrap();
 
-    let manifest = Manifest::parse(
-        "[build]\nsrc = \"src\"\nout = \"out\"\n\n[modules]\nroots = [\"src\"]\n",
-        root.clone(),
-    )
-    .unwrap();
+    // 构建系统读清单后要构造的东西：源码根 = `src`
+    let layout = ModuleLayout::new().with_workspace(&root).with_root("src");
 
     // 用 `-> create` 这种具名导入：跨文件只认目标文件的**顶层声明**，
     // `as App` 的别名在目标里不存在，点了只能回到 import 这一行（这是已知边界，
@@ -1260,15 +1258,8 @@ fn manifest_decides_where_an_import_lands() {
     let analysis = analyzed(text);
     let at = offset_of(text, "create({}", 0);
 
-    let response = features::definition(
-        &analysis,
-        text,
-        at,
-        &main_uri,
-        Some(&root),
-        Some(&manifest),
-    )
-    .expect("应当跳到 app.sun");
+    let response = features::definition(&analysis, text, at, &main_uri, &layout)
+        .expect("应当跳到 app.sun");
 
     let GotoDefinitionResponse::Scalar(location) = response else {
         panic!("期望单个位置");
@@ -1279,8 +1270,9 @@ fn manifest_decides_where_an_import_lands() {
         "跳错文件了：{target:?}"
     );
 
-    // 同一个位置，没有清单时跳不到（旧行为找的是 src/game/… 和 <root>/…）
-    let without = features::definition(&analysis, text, at, &main_uri, Some(&root), None);
+    // 同一个位置，没有规则（只剩「当前文件目录 + 工作区根」的兜底）时跳不到
+    let fallback = ModuleLayout::new().with_workspace(&root);
+    let without = features::definition(&analysis, text, at, &main_uri, &fallback);
     let lands_wrong = without
         .map(|r| match r {
             GotoDefinitionResponse::Scalar(l) => l
@@ -1291,5 +1283,5 @@ fn manifest_decides_where_an_import_lands() {
             _ => false,
         })
         .unwrap_or(false);
-    assert!(!lands_wrong, "没有清单时不应该也能跳到 app.sun");
+    assert!(!lands_wrong, "没有源码根时不应该也能跳到 app.sun");
 }

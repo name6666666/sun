@@ -10,7 +10,3 @@ tsconfig.json
 esbuild.mjs
 **/*.map
 
-# bin/ 里只留二进制本身（stage-server.mjs 会把它放在 bin/<platform>-<arch>/）
-bin/**
-!bin/**/sun-lsp-server
-!bin/**/sun-lsp-server.exe

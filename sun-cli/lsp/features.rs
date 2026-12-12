@@ -4,11 +4,10 @@
 //! `server.rs` 负责把 HTTP 风格的参数拆出来、把错误翻成 JSON-RPC 错误码。
 //! 这样拆的好处是测试可以直接调这些函数，不用起一个假客户端。
 //!
-//! 索引本身的规则（作用域、遮蔽、成员归属）在 [`crate::symbols`] 里，这里只做
+//! 索引本身的规则（作用域、遮蔽、成员归属）在 [`crate::lsp::symbols`] 里，这里只做
 //! 「查什么、怎么表现成 LSP 结构」。
 
 use std::collections::HashMap;
-use std::path::Path;
 
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionTextEdit, DocumentSymbol, Documentation,
@@ -17,14 +16,14 @@ use lsp_types::{
     WorkspaceEdit,
 };
 
-use crate::analysis::Analysis;
-use crate::docs;
-use crate::imports;
-use crate::lexer::{self, Kind};
-use crate::symbols::{self, CompletionKind, Decl, DeclKind};
-use crate::text::LineIndex;
-use crate::tokens;
-use sun::manifest::Manifest;
+use crate::lsp::analysis::Analysis;
+use crate::lsp::docs;
+use crate::lsp::imports;
+use crate::lsp::lexer::{self, Kind};
+use crate::lsp::symbols::{self, CompletionKind, Decl, DeclKind};
+use crate::lsp::text::LineIndex;
+use crate::lsp::tokens;
+use crate::project::ModuleResolver;
 
 // ---------------------------------------------------------------------------
 // 染色
@@ -260,17 +259,13 @@ pub fn definition(
     src: &str,
     at: usize,
     uri: &Url,
-    root: Option<&Path>,
-    manifest: Option<&Manifest>,
+    resolver: &dyn ModuleResolver,
 ) -> Option<GotoDefinitionResponse> {
     let (decl, _) = decl_at(analysis, src, at)?;
-    // import 进来的名字：优先跳到那个文件里的定义。
-    // 找法完全交给 `imports`（有 Sun.toml 就按 [modules] 走），这样
-    // 「点得进去」和「编得过」是同一套规则。
+    // import 进来的名字：优先跳到那个文件里的定义。找法完全交给 `resolver`，
+    // 这样「点得进去」和「编得过」是同一套规则。
     if let Some(module) = &decl.origin {
-        if let Some(location) =
-            imports::module_location(uri, module, Some(&decl.name), root, manifest)
-        {
+        if let Some(location) = imports::module_location(uri, module, Some(&decl.name), resolver) {
             return Some(GotoDefinitionResponse::Scalar(location));
         }
     }
@@ -384,8 +379,8 @@ fn is_valid_name(name: &str) -> bool {
     let Some(first) = chars.next() else {
         return false;
     };
-    crate::text::is_ident_start(first)
-        && chars.all(crate::text::is_ident_continue)
+    crate::lsp::text::is_ident_start(first)
+        && chars.all(crate::lsp::text::is_ident_continue)
         && !lexer::is_keyword(name)
 }
 

@@ -3,18 +3,37 @@
 
 use std::path::{Path, PathBuf};
 
+/// 语法文件与运行时 Lua 都在 `sun-lib/` 下（这个包只是外壳，代码全在那边）。
+///
+/// 注意 `lalrpop` 的默认约定认死 `src/`：仓库拆成 `sun-lib` / `sun-cli` 之后
+/// `process_src()` 会去 `./src` 找 `.lalrpop`，找不到就直接 panic。所以这里
+/// **显式**给输入/输出目录，不依赖约定。
+const LIB: &str = "sun-lib";
+
 fn main() {
-    // 语法文件变了必须重跑：`process_src` 自己不声明这条依赖，
+    // 语法文件变了必须重跑：lalrpop 自己不声明这条依赖，
     // 少了它改 `parser.lalrpop` 会用回上次生成的旧解析器。
-    println!("cargo:rerun-if-changed=src/parser.lalrpop");
-    lalrpop::process_src().unwrap();
+    println!("cargo:rerun-if-changed={LIB}/parser.lalrpop");
+    lalrpop::Configuration::new()
+        .set_in_dir(LIB)
+        .set_out_dir(std::env::var("OUT_DIR").expect("OUT_DIR"))
+        .process()
+        .unwrap();
     emit_prelude(
-        "src/ir/runtime/array.lua",
+        "sun-lib/ir/runtime/array.lua",
         "ARRAY_PRELUDE",
         "array_prelude.rs",
     );
-    emit_prelude("src/ir/runtime/isof.lua", "ISOF_PRELUDE", "isof_prelude.rs");
-    emit_prelude("src/ir/runtime/enum.lua", "ENUM_PRELUDE", "enum_prelude.rs");
+    emit_prelude(
+        "sun-lib/ir/runtime/isof.lua",
+        "ISOF_PRELUDE",
+        "isof_prelude.rs",
+    );
+    emit_prelude(
+        "sun-lib/ir/runtime/enum.lua",
+        "ENUM_PRELUDE",
+        "enum_prelude.rs",
+    );
 }
 
 /// 把一份给人读的运行时 Lua（缩进排版、能被 LuaJIT 单独语法检查）压成一行、

@@ -1,8 +1,8 @@
 {
   "name": "sun",
   "displayName": "Sun",
-  "description": "Sun 语言支持：语义染色、补全、跳转、重命名（后端是 Rust 写的 sun-lsp-server）",
-  "version": "0.1.11",
+  "description": "Sun 语言支持：语义染色、补全、跳转、重命名（后端是 `sun lsp`）",
+  "version": "0.2.0",
   "publisher": "sun-lang",
   "icon": "./icon.png",
   "engines": {
@@ -60,10 +60,20 @@
     "configuration": {
       "title": "Sun",
       "properties": {
-        "sun.server.path": {
+        "sun.server.command": {
           "type": "string",
           "default": "",
-          "description": "sun-lsp-server 的路径（可执行文件或它所在的目录）。留空时用扩展自带的二进制；在仓库里开发时回退到 target/debug/sun-lsp-server。"
+          "description": "启动语言服务的命令。留空则用 PATH 上的 `sun`（在仓库里开发时回退到 target/*/examples/lsp）。可填命令名或可执行文件路径，支持 ${workspaceFolder} 与 ~。"
+        },
+        "sun.server.args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "lsp"
+          ],
+          "description": "传给上面的命令的参数。默认 `lsp`，也就是 `sun lsp`。"
         }
       }
     }
@@ -73,8 +83,7 @@
     "compile": "node esbuild.mjs && tsc --noEmit",
     "watch": "node esbuild.mjs --watch",
     "vscode:prepublish": "node esbuild.mjs --production",
-    "stage": "node scripts/stage-server.mjs",
-    "package": "npm run stage"
+    "package": "npm run vscode:prepublish && vsce package --out ../target/vsix/sun.vsix"
   },
   "dependencies": {
     "vscode-languageclient": "^12.0.0"

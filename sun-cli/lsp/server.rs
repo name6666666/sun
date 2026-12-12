@@ -2,15 +2,15 @@
 //!
 //! 传输、JSON-RPC 分帧、`Content-Length`、请求取消、`shutdown`/`exit` 的退出码、
 //! 能力协商全部由 `tower-lsp` 负责——这里只写「收到 `CompletionParams` 之后干什么」。
-//! 每个回调都瘦成三行：取文档 → 调 [`crate::features`] → 返回。
+//! 每个回调都瘦成三行：取文档 → 调 [`crate::lsp::features`] → 返回。
 //!
 //! 同步策略是 **full**（`TextDocumentSyncKind::FULL`）：每次 `didChange` 都给整份
 //! 文本。Sun 源文件都很小，重解析比维护增量 diff 便宜得多，也不会出现「增量没
 //! 对齐」这类最难查的 bug。
 
 use std::borrow::Cow;
-use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 
 use lsp_types::{
     CompletionOptions, CompletionParams, CompletionResponse, DidChangeTextDocumentParams,
@@ -27,45 +27,60 @@ use lsp_types::{
 use tower_lsp::jsonrpc::{Error, Result};
 use tower_lsp::{Client, LanguageServer, LspService, Server, async_trait};
 
-use crate::analysis::{self, Analysis, Doc, DocumentStore};
-use crate::features;
-use sun::manifest::{Manifest, FILE_NAME};
+use crate::lsp::analysis::{self, Analysis, Doc, DocumentStore};
+use crate::lsp::features;
+use crate::project::{MANIFEST_FILE, ModuleLayout, ModuleResolver};
 
 /// 一个客户端连接的完整状态。
 pub struct Backend {
     /// 用来主动发通知（诊断、日志）——就是那条「服务端 → 客户端」的通道。
     client: Client,
     docs: DocumentStore,
-    /// 工作区根目录：没有 `Sun.toml` 时，跨文件跳转退到这里再找一遍。
+    /// 工作区根目录：没递解析器时，跨文件跳转按「当前文件目录 + 这里」猜。
     root: RwLock<Option<PathBuf>>,
-    /// 工作区的 `Sun.toml`。有它时 `import` 的解析规则完全听它的——
-    /// 和 `sun build` 读的是同一份，编辑器和编译器不会再各说各话。
-    manifest: RwLock<Option<Manifest>>,
+    /// 跨文件模块解析规则。由起服务的人递进来（构建系统读工程清单后构造），
+    /// 和 `sun build` 用的是同一个实例，编辑器和编译器不会再各说各话。
+    ///
+    /// 这里只管**持有**：规则要不要热更新（改完清单不重启）是实现者的事——
+    /// 在 `candidates` 里自己读 `RwLock` 即可，服务端不掺和。
+    resolver: RwLock<Option<Arc<dyn ModuleResolver>>>,
 }
 
 impl Backend {
+    /// 只有默认规则：从工作区根按「当前文件目录 → 工作区根」猜。
     pub fn new(client: Client) -> Self {
         Backend {
             client,
             docs: DocumentStore::default(),
             root: RwLock::new(None),
-            manifest: RwLock::new(None),
+            resolver: RwLock::new(None),
         }
+    }
+
+    /// 带上工程自己的模块解析规则（`Arc` 因为要跨请求共享）。
+    pub fn with_resolver(client: Client, resolver: Arc<dyn ModuleResolver>) -> Self {
+        let backend = Backend::new(client);
+        *backend.resolver.write().expect("解析规则锁被毒化") = Some(resolver);
+        backend
     }
 
     fn root(&self) -> Option<PathBuf> {
         self.root.read().expect("根目录锁被毒化").clone()
     }
 
-    fn manifest(&self) -> Option<Manifest> {
-        self.manifest.read().expect("清单锁被毒化").clone()
-    }
-
-    /// 从 `dir` 向上找 `Sun.toml` 并读进来。读坏了就当没有：语言服务器不该因为
-    /// 一份清单写错就整体失灵，`sun build` 会给出正经的报错。
-    fn reload_manifest(&self, dir: &Path) {
-        let loaded = Manifest::find(dir).and_then(|path| Manifest::load(&path).ok());
-        *self.manifest.write().expect("清单锁被毒化") = loaded;
+    /// 本次请求用的解析规则。
+    ///
+    /// 递进来的解析器优先；没有就按当前工作区根建一份默认的（`ModuleLayout`
+    /// 只是几个 `PathBuf`，每次建一份的代价可以忽略，跳转本来就不是热路径）。
+    fn resolver(&self) -> Arc<dyn ModuleResolver> {
+        if let Some(resolver) = self.resolver.read().expect("解析规则锁被毒化").clone() {
+            return resolver;
+        }
+        let mut layout = ModuleLayout::new();
+        if let Some(root) = self.root() {
+            layout = layout.with_workspace(root);
+        }
+        Arc::new(layout)
     }
 
     /// 取文档，并把光标所在的字节偏移算出来。
@@ -148,23 +163,22 @@ impl LanguageServer for Backend {
                     .and_then(|folders| folders.first())
                     .and_then(|folder| folder.uri.to_file_path().ok())
             });
-        if let Some(dir) = &root {
-            self.reload_manifest(dir);
-        }
         *self.root.write().expect("根目录锁被毒化") = root;
 
         Ok(InitializeResult {
             capabilities: capabilities(),
             server_info: Some(ServerInfo {
-                name: env!("CARGO_BIN_NAME").to_string(),
-                version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                // 二进制入口由 `sun lsp` 提供，名字写死比 `env!("CARGO_BIN_NAME")`
+                // 稳：这个模块已经编进 lib，不再是 bin 的一部分。
+                name: crate::lsp::SERVER_NAME.to_string(),
+                version: Some(sun::VERSION.to_string()),
             }),
         })
     }
 
     async fn initialized(&self, _: InitializedParams) {
         self.client
-            .log_message(MessageType::INFO, "sun-lsp-server 已就绪")
+            .log_message(MessageType::INFO, "Sun 语言服务已就绪")
             .await;
     }
 
@@ -176,12 +190,8 @@ impl LanguageServer for Backend {
         let item = params.text_document;
         let doc = self.docs.open(item.uri.clone(), item.text, item.version);
         if is_manifest_uri(&item.uri) {
-            // 刚打开/刚改了 Sun.toml → 立刻重读，后面的跳转马上按新规则走
-            if let Ok(path) = item.uri.to_file_path() {
-                if let Some(dir) = path.parent() {
-                    self.reload_manifest(dir);
-                }
-            }
+            // Sun.toml 是 TOML，不是 Sun 源码：别拿 Sun 的解析器去染它、
+            // 也别为它推诊断。清单的语义归构建系统管。
             return;
         }
         self.publish(item.uri, &doc).await;
@@ -196,11 +206,6 @@ impl LanguageServer for Backend {
         };
         let doc = self.docs.change(&uri, change.text, version);
         if is_manifest_uri(&uri) {
-            if let Ok(path) = uri.to_file_path() {
-                if let Some(dir) = path.parent() {
-                    self.reload_manifest(dir);
-                }
-            }
             return;
         }
         self.publish(uri, &doc).await;
@@ -240,8 +245,7 @@ impl LanguageServer for Backend {
             &cursor.doc.text,
             cursor.at,
             &pos.text_document.uri,
-            self.root().as_deref(),
-            self.manifest().as_ref(),
+            &*self.resolver(),
         ))
     }
 
@@ -323,18 +327,37 @@ impl LanguageServer for Backend {
     }
 }
 
-/// 这个 URI 是不是 `Sun.toml`。
+/// 这个 URI 是不是工程清单。
 ///
 /// 只比文件名：清单永远是 `<工程根>/Sun.toml`，比扩展名更准，也不会把
 /// 某个恰好叫 `foo.toml` 的无关文件卷进来。
 fn is_manifest_uri(uri: &Url) -> bool {
-    uri.path().rsplit('/').next() == Some(FILE_NAME)
+    uri.path().rsplit('/').next() == Some(MANIFEST_FILE)
 }
 
-/// 起一个 stdio 服务（`main` 只调这个）。
-pub async fn run() {
+/// 起一个 stdio 服务（客户端直接拉起进程，从 stdin 读 JSON-RPC）。
+///
+/// 跨文件跳转用默认规则：当前文件目录 → 工作区根。工程有自己的一套模块规则时，
+/// 用 [`run_stdio_with`]。
+pub async fn run_stdio() {
+    serve(None).await;
+}
+
+/// 同 [`run_stdio`]，但用工程自己的模块解析规则。
+///
+/// 这是给 `sun lsp` 用的口子：构建系统读清单（`[modules] roots` / `pattern`）
+/// 构造一个 [`ModuleResolver`]，这里原样交给服务端——**规则只有一份**，
+/// 「编得过」和「点得进去」于是不可能不一致。
+pub async fn run_stdio_with(resolver: Arc<dyn ModuleResolver>) {
+    serve(Some(resolver)).await;
+}
+
+async fn serve(resolver: Option<Arc<dyn ModuleResolver>>) {
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
-    let (service, socket) = LspService::new(Backend::new);
+    let (service, socket) = LspService::new(move |client| match resolver {
+        Some(resolver) => Backend::with_resolver(client, resolver),
+        None => Backend::new(client),
+    });
     Server::new(stdin, stdout, socket).serve(service).await;
 }
