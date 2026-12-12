@@ -1349,6 +1349,46 @@ fn array_class_is_always_injected() {
     );
 }
 
+/// 关掉注入：产物是裸 Lua，但映射表照样带文件名。
+///
+/// 宿主集中提供运行时（打包只留一份、LÖVE 工程自带 `sun_runtime.lua`）时用。
+/// 和「`path` 为空」不是一回事：这里**知道**文件是谁，只是不往代码里塞东西。
+#[test]
+fn injection_can_be_turned_off() {
+    let src = "let a = [1, 2];\nprint(a:len());\n";
+    let out = emit_with(src, "game/main.sun", &Options::without_inject()).unwrap();
+
+    // 四段注入一个字节都不该剩。注意**不能**断言「不含 `_SunArray`」：
+    // 数组字面量生成的就是 `_G.setmetatable({…}, _G._SunArray)`，那个引用
+    // 是用户代码的一部分——关掉注入之后它才真的指向宿主提供的那份。
+    // 该断言的是注入段的特征：`if _G.X==nil then`。
+    for needle in [
+        "if _G._SunArray==nil then",
+        "if _G._SunIsof==nil then",
+        "if _G._SunEnum==nil then",
+        "if _G._sun==nil then",
+    ] {
+        assert!(!out.code.contains(needle), "{needle} 还在：{}", out.code);
+    }
+
+    // 第 1 行就是用户代码：行号没被顶下去，所以映射表也不该移位
+    assert!(out.code.starts_with("local a"), "{}", out.code);
+    assert_eq!(out.code.lines().count(), 2, "{}", out.code);
+
+    // 映射表仍然知道自己来自哪个文件（报错定位、外部工具查行号都要这个）
+    assert_eq!(out.map.file(), Some("game/main.sun"));
+}
+
+/// `inject` 和「编给哪个 Lua」是两件事：5.1 目标照样默认注入。
+///
+/// 写这条是因为两个开关以前是混着表达的——`inject` 曾经只看 `path` 空不空，
+/// 于是一关 `rawlen` 很容易顺手以为注入也关了。
+#[test]
+fn lua51_target_still_injects() {
+    let out = emit_with("let x = 1;", "a.sun", &Options::for_lua51()).unwrap();
+    assert!(out.code.starts_with("if _G._SunArray==nil then"), "{}", out.code);
+}
+
 /// 注入内容**全部压在第 1 行**：用户代码从第 2 行开始。
 ///
 /// LÖVE / LuaJIT 按行号记账，注入占几行就把用户代码顶下去几行；压成一行后，

@@ -78,8 +78,21 @@
 //! [`emit`] 还做两件和"文件"有关的事（都只认 `path` 参数）：
 //!
 //! * 编译期错误带上 `path:行:列`；
-//! * 在生成的 Lua 顶部登记全局表 `_G._sun`（键是 `debug.getinfo` 的 source 原文，
-//!   值是 `path` + `transformLine`），运行时栈回溯里的行号可以就地翻译回 Sun 源码行。
+//! * 在生成的 Lua 顶部注入运行时前言，并登记全局表 `_G._sun`（键是
+//!   `debug.getinfo` 的 source 原文，值是 `path` + `transformLine`），
+//!   运行时栈回溯里的行号可以就地翻译回 Sun 源码行。
+//!
+//! 注入可以关（[`Options::inject`]）：关掉之后产物是裸 Lua，四个全局
+//! （`_SunArray` / `_SunIsof` / `_SunEnum` / `_sun`）由宿主提供，映射表照样带文件名。
+//! `path` 为空时则**无论**怎么设都不注入——没有路径就没有 `_sun` 的键。
+//!
+//! # 编译选项一览
+//!
+//! | 字段 | 默认 | 影响 | 关掉之后 |
+//! | --- | --- | --- | --- |
+//! | [`Options::var_attrs`] | 开 | `<const>` / `<close>` | `defer` 报错，`const` 退化成编译期检查 |
+//! | [`Options::rawlen`] | 开 | `raw oneof…lenof x` → `rawlen(x)` | 降级成 `#x` |
+//! | [`Options::inject`] | 开 | 产物自带运行时前言 | 裸 Lua，运行时由宿主提供 |
 
 use std::fmt;
 
@@ -111,6 +124,23 @@ pub struct Options {
     /// 反过来，**5.2+ 上别关**：那几版的 `#` 会先看 `__len`（`_SunArray` 就带
     /// `__len`），和 `rawlen` 不是一回事。
     pub rawlen: bool,
+    /// 是否把运行时前言注入产物最前面。
+    ///
+    /// 注入的是四段自包含代码：`_G._SunArray`（数组字面量与全部方法）、
+    /// `_G._SunIsof`（`isof`）、`_G._SunEnum`（枚举基类）、`_G._sun`（行号登记表）。
+    /// 它们**每份产物各带一份**，靠「已经存在就整段跳过」共存。
+    ///
+    /// * 开（默认）：产物单独就能跑，`require` 到哪个先就是哪个——不依赖宿主。
+    /// * 关：产物是裸 Lua。`[1, 2]`、`isof`、`enum` 全都要求宿主**已经**提供那三个
+    ///   全局，否则运行期 `attempt to index a nil value`；栈回溯里也只剩 Lua 行号，
+    ///   没有 `_sun` 可翻译回 Sun 行。
+    ///
+    /// 什么时候该关：宿主集中提供运行时（`sun bundle` 只注入一份、LÖVE 工程自带
+    /// `sun_runtime.lua`）、或者只想看看「剥掉前言之后代码长什么样」做对比。
+    ///
+    /// 注意：`path` 为空时**无论如何都不注入**——没有文件路径，`_sun` 的键无从谈起。
+    /// 这个开关只对「有路径」的编译有意义。
+    pub inject: bool,
 }
 
 impl Default for Options {
@@ -118,6 +148,7 @@ impl Default for Options {
         Options {
             var_attrs: true,
             rawlen: true,
+            inject: true,
         }
     }
 }
@@ -139,11 +170,24 @@ impl Options {
         }
     }
 
+    /// 关掉运行时前言注入：产物是裸 Lua，`_SunArray` / `_SunIsof` / `_SunEnum`
+    /// 与 `_sun` 登记表全由宿主提供。
+    ///
+    /// 和 `path` 为空不是一回事：`path` 空连「自己该叫什么文件」都不知道，
+    /// 这个开关是**有**路径但不往代码里塞东西（映射表照样带文件名）。
+    pub fn without_inject() -> Self {
+        Options {
+            inject: false,
+            ..Options::default()
+        }
+    }
+
     /// 目标是最老的 Lua 5.1 / LuaJIT：变量属性和 `rawlen` 都没有。
     pub fn for_lua51() -> Self {
         Options {
             var_attrs: false,
             rawlen: false,
+            ..Options::default()
         }
     }
 }
@@ -157,14 +201,27 @@ impl Options {
 /// 全部注入都压在第 1 行，用户代码从第 2 行开始。
 /// 传空串表示"没有文件"——不注入这些、报错也不带路径（测试/内存编译用；
 /// 这时生成代码里引用的全局要由调用方自己提供）。
+///
+/// 有路径但又不想注入（宿主自带运行时），用 [`emit_with`] +
+/// [`Options::without_inject`]：映射表照样带文件名，代码是裸的。
 pub fn emit(source: &str, path: &str) -> Result<ir::Output, Error> {
     emit_with(source, path, &Options::default())
 }
 
 /// 同 [`emit`]，但可以指定 [`Options`]。
+///
+/// 是否注入由 [`Options::inject`] 决定；`path` 为空时永远不注入
+/// （没有路径就没有 `_sun` 的键，登记段无从写起）。
 pub fn emit_with(source: &str, path: &str, opts: &Options) -> Result<ir::Output, Error> {
     let block = lower_with(source, opts).map_err(|e| e.with_path(path))?;
-    Ok(block.to_lua().inject_position_map(source, path))
+    let out = block.to_lua();
+    Ok(if opts.inject {
+        out.inject_position_map(source, path)
+    } else {
+        // 不注入：代码一个字节都不动，但映射表还得知道自己来自哪个文件
+        // （报错定位、外部工具查行号都靠它）。
+        out.label_source(path)
+    })
 }
 
 /// 只降级、不生成代码（想自己检查 IR 或再遍历一遍时用）。

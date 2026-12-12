@@ -83,6 +83,20 @@ impl Output {
         self.code.insert_str(0, &prelude);
         self
     }
+
+    /// 只把源路径记到映射表上，**不**往产物里塞任何东西。
+    ///
+    /// 关掉注入（`Options::inject == false`）时走这里：`Output.map` 仍然知道自己
+    /// 来自哪个文件，报错定位和外部工具查行号都靠它；生成代码保持裸 Lua，
+    /// 运行时（`_SunArray` / `_SunIsof` / `_SunEnum` / `_sun`）由宿主自己提供。
+    ///
+    /// 行号**不移位**：没往前面插东西，Lua 行号就是 `to_lua` 刚吐出来的那个。
+    pub fn label_source(mut self, path: &str) -> Self {
+        if !path.is_empty() {
+            self.map.set_file(path);
+        }
+        self
+    }
 }
 
 // 数组字面量（`[...]`）用的全局 `_SunArray` 类，**已经是压好的一行**。

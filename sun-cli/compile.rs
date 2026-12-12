@@ -140,6 +140,17 @@ impl Compiler {
         self
     }
 
+    /// 是否把运行时前言（`_SunArray` / `_SunIsof` / `_SunEnum` / `_sun`）注入产物。
+    ///
+    /// 默认真；关掉之后产物是裸 Lua，那三个全局与 `_sun` 登记表全得由宿主提供。
+    /// 什么时候关：宿主集中提供运行时（打包时只注入一份、LÖVE 工程自带
+    /// `sun_runtime.lua`）。单独一个开关而不并进 [`Target`]，是因为它和
+    /// 「编给哪个 Lua」没关系：同一个 5.1 目标，既可自带前言也可裸着。
+    pub fn with_injection(mut self, inject: bool) -> Self {
+        self.options.inject = inject;
+        self
+    }
+
     pub fn target(&self) -> Target {
         self.target
     }
