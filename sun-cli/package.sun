@@ -2,19 +2,15 @@ const config = {
     name = "name",
     author = "author",
     version = "1.0.0",
-    input = "src",
-    output = "dist",
-    main = "src/main.sun",
     scripts = {
         function build() {
 
         },
         function run() {
-            
+
         },
     },
+    requirePaths = "",
 };
-
-config.requirePaths = `$config.output$/?`;
 
 return config;

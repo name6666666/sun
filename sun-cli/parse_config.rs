@@ -9,9 +9,6 @@ pub struct PackageConfig {
     name: String,
     author: String,
     version: String,
-    input: String,
-    output: String,
-    main: String,
     scripts: HashMap<String, LuaFunction>,
     require_paths: String,
 }
@@ -60,10 +57,8 @@ impl FromLua for PackageConfig {
         let name: String = table.get("name")?;
         let author: String = table.get("author")?;
         let version: String = table.get("version")?;
-        let input: String = table.get("input")?;
-        let output: String = table.get("output")?;
-        let main: String = table.get("main")?;
         let require_paths: String = table.get("requirePaths")?;
+        let runtime_cwd: String = table.get("runtimeCwd")?;
 
         let scripts_table: LuaTable = table.get("scripts")?;
         let mut scripts = HashMap::new();
@@ -77,11 +72,8 @@ impl FromLua for PackageConfig {
             name,
             author,
             version,
-            input,
-            output,
             scripts,
-            main,
-            require_paths
+            require_paths,
         })
     }
 }
