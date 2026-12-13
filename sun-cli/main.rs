@@ -7,6 +7,7 @@ use std::{fs, process::ExitCode};
 use sun::{VERSION, semantics::emit_with, semantics::Options};
 use clap::{Parser, Subcommand};
 use sun_runner::run_lua;
+use parse_config::ProjectConfig;
 
 
 #[derive(Parser, Debug)]
@@ -141,7 +142,14 @@ impl Cli {
                 }
             },
             CliSub::Build => {
-                
+                let config = match ProjectConfig::from_sun() {
+                    Ok(ok) => ok,
+                    Err(e) => {
+                        eprintln!("{}", e);
+                        return ExitCode::FAILURE;
+                    }
+                };
+                config;
             }
         }
         ExitCode::SUCCESS

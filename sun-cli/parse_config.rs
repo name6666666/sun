@@ -4,14 +4,14 @@ use crate::run_lua;
 
 
 pub struct ProjectConfig {
-    input: String,
-    output: String,
-    var_attrs: bool,
-    inject: bool,
-    traceback: bool,
-    rawlen: bool,
-    map: bool,
-    require_paths: String,
+    pub input: String,
+    pub output: String,
+    pub var_attrs: bool,
+    pub inject: bool,
+    pub traceback: bool,
+    pub rawlen: bool,
+    pub map: bool,
+    pub require_paths: String,
 }
 
 impl ProjectConfig {
