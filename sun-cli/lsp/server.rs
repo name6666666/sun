@@ -228,7 +228,15 @@ impl LanguageServer for Backend {
             let items = features::toml_completion(&cursor.doc.text, cursor.at);
             return Ok(Some(CompletionResponse::Array(items)));
         }
-        let items = features::completion(&cursor.analysis(), &cursor.doc.text, cursor.at);
+        let items = features::completion(
+            &cursor.analysis(),
+            &cursor.doc.text,
+            cursor.at,
+            Some(features::Imports {
+                uri: &pos.text_document.uri,
+                resolver: &*self.resolver(),
+            }),
+        );
         Ok(Some(CompletionResponse::Array(items)))
     }
 

@@ -45,10 +45,45 @@ pub fn semantic_tokens(analysis: &Analysis, src: &str) -> SemanticTokens {
 // 补全
 // ---------------------------------------------------------------------------
 
+/// 另一个文件里的声明 → 补全项。
+///
+/// 签名（`detail`）也是从**那个文件**的源码切出来的，所以悬停/列表里看到的是
+/// 那边真实的写法，不是这台服务器拼出来的假原型。
+fn module_items(found: Vec<Decl>) -> Vec<CompletionItem> {
+    let mut items: Vec<CompletionItem> = found
+        .iter()
+        .map(|decl| CompletionItem {
+            label: decl.name.clone(),
+            kind: Some(completion_kind(decl.kind)),
+            detail: Some(decl.detail()),
+            ..Default::default()
+        })
+        .collect();
+    items.sort_by(|a, b| a.label.cmp(&b.label));
+    items
+}
+
+/// 补全时要用的跨文件信息。
+///
+/// 没有它也能补：只是「成员」只能看本文件里的类，`import` 进来的东西后面敲 `.`
+/// 一片空白。有了它，`import a.b; b.` 和 `import a.b -> Star; Star.` 的候选来自
+/// 目标文件——这正是「语言服务器理解模块系统」和「跳得进文件」的区别。
+pub struct Imports<'a> {
+    /// 当前文档，用来算 `import` 是**从哪个文件**发起（解析规则可能需要）。
+    pub uri: &'a Url,
+    /// 模块解析规则，和 `sun build` 用的是同一份。
+    pub resolver: &'a dyn ModuleResolver,
+}
+
 /// 光标处的补全候选。
 ///
 /// 三种情况：成员位置（`.` / `:` 之后）、裸名字（作用域可见 + Lua 标准库 + 关键字）。
-pub fn completion(analysis: &Analysis, src: &str, at: usize) -> Vec<CompletionItem> {
+pub fn completion(
+    analysis: &Analysis,
+    src: &str,
+    at: usize,
+    imports: Option<Imports<'_>>,
+) -> Vec<CompletionItem> {
     let toks = &analysis.toks;
     let index = &analysis.index;
 
@@ -77,10 +112,30 @@ pub fn completion(analysis: &Analysis, src: &str, at: usize) -> Vec<CompletionIt
     let mut items: Vec<CompletionItem> = Vec::new();
 
     if member {
-        let receiver = before
-            .and_then(|i| i.checked_sub(1))
-            .map(|i| toks[i].text(src))
-            .unwrap_or("");
+        let receiver_at = before.and_then(|i| i.checked_sub(1));
+        let receiver = receiver_at.map(|i| toks[i].text(src)).unwrap_or("");
+
+        // 跨文件：接收者是 `import` 进来的东西，成员在**别的文件**里。
+        // `import a.b;` → `b.` 要的是模块顶层；`import a.b -> Star;` → `Star.`
+        // 要的是那个类的成员。这一支要排在「本文件成员」前面：本文件里既没有
+        // 那个模块也没有那个类，落下去只会把无关的名字全列出来。
+        if let (Some(ctx), Some(i)) = (imports, receiver_at) {
+            if receiver != "self" && receiver != "this" {
+                if let Some(decl) = index.resolve(receiver, toks[i].span.0) {
+                    if let Some(module) = &decl.origin {
+                        let inner = if decl.kind == DeclKind::Module {
+                            None
+                        } else {
+                            Some(decl.name.as_str())
+                        };
+                        let found =
+                            imports::module_members(ctx.uri, module, inner, ctx.resolver);
+                        return refine(module_items(found), &prefix);
+                    }
+                }
+            }
+        }
+
         let owner = if receiver == "self" || receiver == "this" {
             index.enclosing_class(at)
         } else if index.class_span(receiver).is_some() {
@@ -265,7 +320,14 @@ pub fn definition(
     // import 进来的名字：优先跳到那个文件里的定义。找法完全交给 `resolver`，
     // 这样「点得进去」和「编得过」是同一套规则。
     if let Some(module) = &decl.origin {
-        if let Some(location) = imports::module_location(uri, module, Some(&decl.name), resolver) {
+        // `import a.b;` 绑的是**模块本身**（`a.b` 这个名字在目标文件里根本不存在），
+        // 所以跳文件开头；`import a.b -> Star` 绑的是导出项，跳那一项。
+        let inner = if decl.kind == DeclKind::Module {
+            None
+        } else {
+            Some(decl.name.as_str())
+        };
+        if let Some(location) = imports::module_location(uri, module, inner, resolver) {
             return Some(GotoDefinitionResponse::Scalar(location));
         }
     }

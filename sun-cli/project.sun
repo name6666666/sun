@@ -1,5 +1,6 @@
 const config = {
     input = "src",
+    entry = "src/main.sun",
     output = "dist",
     varAttrs = false,
     inject = true,

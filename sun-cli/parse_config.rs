@@ -5,6 +5,7 @@ use crate::run_lua;
 
 pub struct ProjectConfig {
     pub input: String,
+    pub entry: String,
     pub output: String,
     pub var_attrs: bool,
     pub inject: bool,
@@ -34,12 +35,17 @@ impl FromLua for ProjectConfig {
 
         let input: String = table.get("input")?;
         let output: String = table.get("output")?;
-        let require_paths: String = table.get("requirePaths")?;
+        // `requirePaths` 默认就是 `package.path`：里面带着可执行文件所在目录，
+        // 在中文目录下是 GBK 字节，不是 UTF-8。强转 `String` 会失败，lossy 才有得谈。
+        let require_paths: String = table
+            .get::<mlua::LuaString>("requirePaths")?
+            .to_string_lossy();
         let var_attrs: bool = table.get("varAttrs")?;
         let inject: bool = table.get("inject")?;
         let traceback: bool = table.get("traceback")?;
         let rawlen: bool = table.get("rawlen")?;
         let map: bool = table.get("map")?;
+        let entry: String = table.get("entry")?;
 
         let _ = lua;
         Ok(ProjectConfig {
@@ -51,6 +57,7 @@ impl FromLua for ProjectConfig {
             rawlen,
             require_paths,
             map,
+            entry
         })
     }
 }

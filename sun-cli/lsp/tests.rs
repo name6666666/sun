@@ -227,9 +227,18 @@ fn completion_after_dot_offers_members() {
 
 /// 补全总是发生在「源码还没写完」的时刻，所以统一走容错分析。
 fn complete(text: &str, at: usize) -> Vec<CompletionItem> {
+    complete_in(text, at, None)
+}
+
+/// 同上，但带上跨文件信息（模块解析规则 + 当前文档）。
+fn complete_in(
+    text: &str,
+    at: usize,
+    imports: Option<features::Imports<'_>>,
+) -> Vec<CompletionItem> {
     let doc = analyze(text);
     let analysis = analysis::for_cursor(text, &doc, at);
-    features::completion(&analysis, text, at)
+    features::completion(&analysis, text, at, imports)
 }
 
 #[test]
@@ -240,8 +249,207 @@ fn completion_survives_a_half_typed_line() {
     assert!(doc.issue.is_some(), "这份源码本来就是坏的");
     let at = text.find("s.\n").unwrap() + 2;
     let analysis = analysis::for_cursor(text, &doc, at);
-    let labels = labels(features::completion(&analysis, text, at));
+    let labels = labels(features::completion(&analysis, text, at, None));
     assert!(labels.contains(&"hp".to_string()), "{labels:?}");
+}
+
+// ---------------------------------------------------------------------------
+// 跨文件：按 requirePaths 理解模块系统
+// ---------------------------------------------------------------------------
+
+use crate::project::{ModuleResolver, RequirePath};
+
+/// 一个最小的工程目录：`src/a/b.sun` 就是模块 `a.b`。
+fn cross_file_project(name: &str, module_src: &str) -> (std::path::PathBuf, RequirePath) {
+    let dir = std::env::temp_dir().join("sun-lsp-require").join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src/a")).unwrap();
+    std::fs::write(dir.join("src/a/b.sun"), module_src).unwrap();
+    // `package.path` 的常见形状：源码放在输入目录，`a.b` → `a/b.lua` → `a/b.sun`
+    let resolver = RequirePath::new(dir.join("src"), "./?.lua;./?/init.lua");
+    (dir, resolver)
+}
+
+#[test]
+fn require_path_finds_the_source_before_the_artifact() {
+    let (_dir, resolver) = cross_file_project("order", "function f() {}\n");
+    let paths = resolver.paths_for("a.b");
+    assert_eq!(
+        paths,
+        vec![
+            // 先源码：编辑器该跳的地方
+            std::env::temp_dir()
+                .join("sun-lsp-require/order/src/a/b.sun"),
+            std::env::temp_dir().join("sun-lsp-require/order/src/a/b.lua"),
+            std::env::temp_dir()
+                .join("sun-lsp-require/order/src/a/b/init.sun"),
+            std::env::temp_dir().join("sun-lsp-require/order/src/a/b/init.lua"),
+        ]
+    );
+}
+
+#[test]
+fn require_path_is_the_inverse_of_the_module_name() {
+    let dir = std::env::temp_dir().join("sun-lsp-require/inverse");
+    let resolver = RequirePath::new(&dir, "./?.lua;./?/init.lua");
+    assert_eq!(
+        resolver
+            .module_name(&dir.join("a/b.sun"))
+            .as_deref(),
+        Some("a.b")
+    );
+    assert_eq!(
+        resolver
+            .module_name(&dir.join("a/b/init.lua"))
+            .as_deref(),
+        Some("a.b")
+    );
+    assert_eq!(resolver.module_name(&dir.join("elsewhere/x.ini")), None);
+}
+
+#[test]
+fn completion_reads_members_from_the_imported_module() {
+    let (dir, resolver) = cross_file_project(
+        "members",
+        "class Star {\n    hp = 0;\n    hit() { return 1; }\n}\nfunction make() {\n    return 1;\n}\n",
+    );
+    let main = "import a.b;\nb.\n";
+    let file = dir.join("main.sun");
+    std::fs::write(&file, main).unwrap();
+    let uri = Url::from_file_path(&file).unwrap();
+
+    let items = labels(complete_in(
+        main,
+        main.find("b.\n").unwrap() + 2,
+        Some(features::Imports {
+            uri: &uri,
+            resolver: &resolver,
+        }),
+    ));
+    assert!(items.contains(&"Star".to_string()), "{items:?}");
+    assert!(items.contains(&"make".to_string()), "{items:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn completion_reads_members_of_an_imported_class() {
+    let (dir, resolver) = cross_file_project(
+        "class-members",
+        "class Star {\n    hp = 0;\n    hit() { return 1; }\n}\n",
+    );
+    let main = "import a.b -> Star;\nStar.\n";
+    let file = dir.join("main.sun");
+    std::fs::write(&file, main).unwrap();
+    let uri = Url::from_file_path(&file).unwrap();
+
+    let items = labels(complete_in(
+        main,
+        main.find("Star.\n").unwrap() + 5,
+        Some(features::Imports {
+            uri: &uri,
+            resolver: &resolver,
+        }),
+    ));
+    assert!(items.contains(&"hp".to_string()), "{items:?}");
+    assert!(items.contains(&"hit".to_string()), "{items:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 解析不到模块时给空，**不要**退回「本文件所有成员」：那会把无关名字全倒出来。
+#[test]
+fn completion_of_an_unknown_module_is_empty() {
+    let resolver = RequirePath::new(std::env::temp_dir().join("nowhere"), "./?.lua");
+    let main = "import a.b;\nb.\n";
+    let items = labels(complete_in(
+        main,
+        main.find("b.\n").unwrap() + 2,
+        Some(features::Imports {
+            uri: &uri(),
+            resolver: &resolver,
+        }),
+    ));
+    assert!(items.is_empty(), "{items:?}");
+}
+
+/// 文件末尾的 `return { … }` 才是导出表：没进表的东西是模块私有的，不该出现。
+#[test]
+fn completion_uses_the_export_table() {
+    let (dir, resolver) = cross_file_project(
+        "exports",
+        "class Star {\n    hp = 0;\n}\nfunction helper() {\n    return 1;\n}\nfunction secret() {\n    return 2;\n}\nreturn { Star = Star, helper = helper };\n",
+    );
+    let main = "import a.b;\nb.\n";
+    let file = dir.join("main.sun");
+    std::fs::write(&file, main).unwrap();
+    let uri = Url::from_file_path(&file).unwrap();
+
+    let items = labels(complete_in(
+        main,
+        main.find("b.\n").unwrap() + 2,
+        Some(features::Imports {
+            uri: &uri,
+            resolver: &resolver,
+        }),
+    ));
+    assert!(items.contains(&"Star".to_string()), "{items:?}");
+    assert!(items.contains(&"helper".to_string()), "{items:?}");
+    assert!(!items.contains(&"secret".to_string()), "{items:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 导出可以改名：`return { S = Star }` 之后 `S.` 要给 `Star` 的成员。
+#[test]
+fn completion_follows_a_renamed_export() {
+    let (dir, resolver) = cross_file_project(
+        "renamed",
+        "class Star {\n    hp = 0;\n    hit() {\n        return 1;\n    }\n}\nreturn { S = Star };\n",
+    );
+    let main = "import a.b -> S;\nS.\n";
+    let file = dir.join("main.sun");
+    std::fs::write(&file, main).unwrap();
+    let uri = Url::from_file_path(&file).unwrap();
+
+    let items = labels(complete_in(
+        main,
+        main.find("S.\n").unwrap() + 2,
+        Some(features::Imports {
+            uri: &uri,
+            resolver: &resolver,
+        }),
+    ));
+    assert!(items.contains(&"hp".to_string()), "{items:?}");
+    assert!(items.contains(&"hit".to_string()), "{items:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `import a.b -> x` 的 `x` 点进去要落到**源码**文件（`.sun`），不是产物。
+#[test]
+fn definition_follows_the_require_path() {
+    let (dir, resolver) = cross_file_project(
+        "jump",
+        "function helper() {\n    return 1;\n}\nreturn { helper = helper };\n",
+    );
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let main = "import a.b -> helper;\nprint(helper());\n";
+    std::fs::write(dir.join("src/main.sun"), main).unwrap();
+
+    let uri = Url::from_file_path(dir.join("src/main.sun")).unwrap();
+    let at = offset_of(main, "helper()", 0);
+    let Some(GotoDefinitionResponse::Scalar(location)) =
+        features::definition(&analyzed(main), main, at, &uri, &resolver)
+    else {
+        panic!("应该跳到 a/b.sun");
+    };
+    assert!(location.uri.path().ends_with("a/b.sun"), "{}", location.uri);
+    // 落点是那个函数的**名字**，不是文件开头
+    assert_eq!(location.range.start.line, 0);
+    assert_eq!(location.range.start.character, 9);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------------------

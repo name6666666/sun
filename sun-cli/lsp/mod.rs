@@ -1,4 +1,4 @@
-//! 此模块（不包含子模块）由AI负责
+//! 此模块及其子模块由AI负责
 //! Sun 语言的语言服务器。
 //!
 //! 传输层用 [`tower_lsp`]（JSON-RPC 分帧、请求取消、能力协商、退出码都是它的活）。
@@ -22,9 +22,11 @@
 //! * **染色** `textDocument/semanticTokens/full`：关键字、字符串/模板、注释、
 //!   数字，以及每个标识符是变量 / 形参 / 函数 / 类 / 成员；
 //! * **补全** `textDocument/completion`：作用域内可见的名字、类成员（`.` / `:`
-//!   之后）、关键字、Lua 标准库；
+//!   之后）、关键字、Lua 标准库；`import` 进来的东西还会去**目标文件**取候选
+//!   （谁的导出表见 [`crate::lsp::imports`]）；
 //! * **跳转** `textDocument/definition`：局部变量、形参、类/枚举、成员，以及
-//!   跨文件的 `import`（规则由 [`crate::project::ModuleResolver`] 决定）；
+//!   跨文件的 `import`（规则由 [`crate::project::ModuleResolver`] 决定——
+//!   `project.sun` 的 `requirePaths`，也就是 Lua 的 `package.path`）；
 //! * **重构** `textDocument/rename` + `prepareRename`：按作用域改，同名遮蔽的
 //!   变量不会被误改；`textDocument/references` 顺带给了；
 //! * 诊断（`publishDiagnostics`）、大纲（`documentSymbol`）、hover。
@@ -53,10 +55,7 @@ mod tokens;
 #[cfg(test)]
 mod tests;
 
-// `sun lsp` 还没接上，这些名字目前没有 crate 内的调用方；
-// 子命令一落地就删掉这行 `allow`。
-#[allow(unused_imports)]
-pub use server::{Backend, capabilities, run_stdio, run_stdio_with};
+pub use server::{run_stdio, run_stdio_with};
 
 /// 服务端自报的名字（`initialize` 的 `serverInfo.name`）。
 pub const SERVER_NAME: &str = "sun";
