@@ -6,7 +6,7 @@ Sun 语言的 VS Code 支持。语言服务由 `sun lsp` 提供（Rust + tower-l
 
 - **语义染色**：区分变量、形参、函数、类、成员、关键字、字符串、注释；模板插值的 `$` 单独上色，字符串里的**转义**（`\n`、`\\`……）也单独上色；**常量**（`let const x = 1`、`_VERSION`）带 `readonly` 修饰符，主题会按 `variable.readonly` 配成常量色
 - **补全**：作用域内的名字、`.` / `:` 之后的类成员、关键字、Lua 标准库；行首刚敲完 `--` 时提示一条 `---`（文档注释）
-- **跳转**：局部变量、形参、类/枚举、成员，以及跨文件的 `import a.b`。跨文件的落点由**工程的模块规则**决定（`sun` 从清单里读出来交给服务器），编辑器这边不另算一套——否则迟早出现「编得过、点不进去」
+- **跳转**：局部变量、形参、类/枚举、成员，以及跨文件的 `import a.b`。跨文件的落点由**工程的模块规则**决定（`sun lsp` 从 `project.sun` 的 `requirePaths` 读出来，和 `sun build` 用的是同一份），编辑器这边不另算一套——否则迟早出现「编得过、点不进去」。改了 `project.sun` 不用重启编辑器：服务器每次请求前都会看一眼清单有没有变
 - **重命名**：按作用域改，同名遮蔽的变量不会被误改；`#foo` 这种转义标识符也能改；`F2` 就地改，`Ctrl+.` 快速修复
 - **诊断**：语法/语义错误直接压到编辑器里
 - **大纲**、**hover**：签名直接用源码里的定义头，下面挂 `---` 文档注释、所属类、来源模块
@@ -26,10 +26,9 @@ sun lsp     # 从 stdin 读 JSON-RPC，往 stdout 写
 ## 在仓库里开发
 
 语言服务器在 `sun` 二进制包里（`sun-cli/lsp`，由 `sun lsp` 拉起），库里只有编译器。
-过渡期还没接上子命令时，入口是一个 example：
 
 ```bash
-cargo build --example lsp            # 产出 target/debug/examples/lsp（Windows 上是 lsp.exe）
+cargo build --bin sun                # 产出 target/debug/sun（Windows 上是 sun.exe）
 cd vs-code-extension
 npm install
 npm run compile                      # esbuild 打包 + tsc 类型检查
@@ -39,9 +38,10 @@ npm run compile                      # esbuild 打包 + tsc 类型检查
 
 1. 设置 `sun.server.command`（命令名或可执行文件路径）
 2. `PATH` 上的 `sun`
-3. 开发期回退：仓库里的 `target/<profile>/examples/lsp`
+3. 仓库里的构建产物：`target/<profile>/sun`（`debug` 优先，其次 `release`）
 
-> 第 3 条是过渡脚手架。CLI 重写完成、`sun lsp` 能用之后，把 `cargo install` 的那份放进 `PATH` 就行，example 可以删。**不**回退 `target/<profile>/sun`：在 `lsp` 子命令落地之前那是个 `todo!()`，拉起来必崩。
+> 第 3 条是为了「克隆下来按 F5 就能用」。正常安装走第 2 条：`cargo install --path .`
+> 或者把 `target/<profile>/sun` 放进 `PATH`。
 
 ## 打包
 
@@ -61,7 +61,7 @@ code --install-extension target/vsix/sun.vsix
 
 | 设置项 | 说明 |
 | --- | --- |
-| `sun.server.command` | 启动语言服务的命令。留空 = 用 `PATH` 上的 `sun`；可填命令名或可执行文件路径，支持 `${workspaceFolder}` 与 `~`。 |
+| `sun.server.command` | 启动语言服务的命令。留空 = `PATH` 上的 `sun`（找不到就用仓库里的 `target/<profile>/sun`）；可填命令名或可执行文件路径，支持 `${workspaceFolder}` 与 `~`。 |
 | `sun.server.args` | 传给命令的参数，默认 `["lsp"]`，也就是 `sun lsp`。 |
 
 ## 为什么服务端是 Rust

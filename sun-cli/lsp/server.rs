@@ -38,11 +38,11 @@ pub struct Backend {
     docs: DocumentStore,
     /// 工作区根目录：没递解析器时，跨文件跳转按「当前文件目录 + 这里」猜。
     root: RwLock<Option<PathBuf>>,
-    /// 跨文件模块解析规则。由起服务的人递进来（构建系统读工程清单后构造），
-    /// 和 `sun build` 用的是同一个实例，编辑器和编译器不会再各说各话。
+    /// 跨文件模块解析规则。由起服务的人递进来（`sun lsp` 递的是
+    /// [`crate::project::LiveRequirePath`]：它自己盯着 `project.sun`，改了当场重建），
+    /// 和 `sun build` 用的是同一份规则，编辑器和编译器不会再各说各话。
     ///
-    /// 这里只管**持有**：规则要不要热更新（改完清单不重启）是实现者的事——
-    /// 在 `candidates` 里自己读 `RwLock` 即可，服务端不掺和。
+    /// 这里只管**持有**：要不要跟着清单热更新是实现者的事，服务端不掺和。
     resolver: RwLock<Option<Arc<dyn ModuleResolver>>>,
 }
 
@@ -163,7 +163,16 @@ impl LanguageServer for Backend {
                     .and_then(|folders| folders.first())
                     .and_then(|folder| folder.uri.to_file_path().ok())
             });
-        *self.root.write().expect("根目录锁被毒化") = root;
+        *self.root.write().expect("根目录锁被毒化") = root.clone();
+
+        // 工作区根也交给解析规则：清单缺失时它要靠根兜底（见 `LiveRequirePath`）。
+        // 没递解析器就什么都不用做——`resolver()` 每次都会用刚存下的根现建一份。
+        if let Some(root) = &root {
+            let resolver = self.resolver.read().expect("解析规则锁被毒化").clone();
+            if let Some(resolver) = resolver {
+                resolver.set_root(root);
+            }
+        }
 
         Ok(InitializeResult {
             capabilities: capabilities(),
@@ -345,8 +354,10 @@ fn is_manifest_uri(uri: &Url) -> bool {
 
 /// 起一个 stdio 服务（客户端直接拉起进程，从 stdin 读 JSON-RPC）。
 ///
-/// 跨文件跳转用默认规则：当前文件目录 → 工作区根。工程有自己的一套模块规则时，
-/// 用 [`run_stdio_with`]。
+/// 跨文件跳转用默认规则：当前文件目录 → 工作区根。正式的 `sun lsp` 走
+/// [`run_stdio_with`]——它要带上跟着 `project.sun` 走的规则；这个口子留给
+/// 过渡入口 `examples/lsp`、以及没有清单的场合。
+#[allow(dead_code)]
 pub async fn run_stdio() {
     serve(None).await;
 }

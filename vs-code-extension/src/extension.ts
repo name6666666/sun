@@ -3,7 +3,7 @@
 // 这里刻意只做**传输层**：找命令、启动/停止、配置变了重启。染色、补全、跳转、
 // 重命名全在 Rust 那边实现，TS 侧不再重复一遍语言逻辑。
 //
-// 语言服务器**不再随扩展打包**：它已经是 `sun` 这一个可执行文件里的一个子命令，
+// 语言服务器**不随扩展打包**：它已经是 `sun` 这一个可执行文件里的一个子命令，
 // 扩展只是它的客户端。好处很实际——不再需要为每个平台各打一个 vsix，也不会出现
 // 「扩展里那份二进制比编译器旧」这种最难查的问题。
 
@@ -76,8 +76,9 @@ async function start(context: vscode.ExtensionContext, target: Target): Promise<
     args: target.args,
     transport: TransportKind.stdio,
     options: {
-      // 工作区根当 cwd：`sun lsp` 的默认规则（当前文件目录 / 工作区根）
-      // 于是和用户在终端里手跑的行为一致。
+      // 工作区根当 cwd：`sun lsp` 是在**当前目录**里找 `project.sun` 的
+      // （`requirePaths` / `input` 都相对它），这样编辑器和终端里手跑
+      // `sun build` 看到的是同一个工程。
       cwd: firstWorkspaceFolder() ?? process.cwd(),
     },
   };
@@ -92,9 +93,10 @@ async function start(context: vscode.ExtensionContext, target: Target): Promise<
     outputChannelName: CLIENT_NAME,
     synchronize: {
       // 跨文件 `import` 要靠文件系统通知：新建/改动别的 .sun 文件后跳转才准。
-      // Sun.toml 也要盯——改了 `[modules] roots`，跳转规则当场就得换。
+      // 工程清单 `project.sun` 本身就是 `.sun`，也在这个模式里——不过它是
+      // **服务器自己**盯的（每次请求前看一眼，见 `LiveRequirePath`），不靠这里。
       // watcher 每次 start 新建一个，stop 里统一 dispose，不跟着 client 一起活。
-      fileEvents: (watcher = vscode.workspace.createFileSystemWatcher('**/{*.sun,Sun.toml}')),
+      fileEvents: (watcher = vscode.workspace.createFileSystemWatcher('**/*.sun')),
     },
   };
 
@@ -124,16 +126,15 @@ async function stop(): Promise<void> {
   }
 }
 
-/// 开发期过渡入口：`cargo build --example lsp` 的产物。
+/// 开发期回退：这个仓库里刚构建出来的 `sun`。
 ///
-/// 这是过渡脚手架，CLI 落地后可以删。**不**回退 `target/<profile>/sun`：
-/// 在 `lsp` 子命令落地之前那是个 `todo!()`，拉起来必崩，指过去只会得到一句
-/// 看不懂的「服务器意外退出」。
-function devExample(context: vscode.ExtensionContext): string | undefined {
+/// `sun lsp` 已经能用，所以直接指 `target/<profile>/sun`（`cargo build --bin sun`
+/// 的产物）。装好工具链、`sun` 已经在 PATH 上的机器永远走不到这一条。
+function devBinary(context: vscode.ExtensionContext): string | undefined {
   const repo = path.resolve(context.extensionPath, '..');
-  const bin = process.platform === 'win32' ? 'lsp.exe' : 'lsp';
+  const bin = process.platform === 'win32' ? 'sun.exe' : 'sun';
   for (const profile of ['debug', 'release']) {
-    const candidate = path.join(repo, 'target', profile, 'examples', bin);
+    const candidate = path.join(repo, 'target', profile, bin);
     if (isFile(candidate)) {
       return candidate;
     }
@@ -141,7 +142,7 @@ function devExample(context: vscode.ExtensionContext): string | undefined {
   return undefined;
 }
 
-/// 找 `sun` 命令：设置 > PATH > 开发期过渡入口。
+/// 找 `sun` 命令：设置 > PATH > 仓库里的构建产物。
 function resolveTarget(context: vscode.ExtensionContext): Target | undefined {
   const config = vscode.workspace.getConfiguration('sun');
   const args = config.get<string[]>('server.args') ?? ['lsp'];
@@ -157,9 +158,8 @@ function resolveTarget(context: vscode.ExtensionContext): Target | undefined {
     return { command: 'sun', args, source: 'PATH' };
   }
 
-  const example = devExample(context);
-  // example 不解析参数，传了也无害；不带更干净
-  return example ? { command: example, args: [], source: '开发期过渡入口' } : undefined;
+  const binary = devBinary(context);
+  return binary ? { command: binary, args, source: '仓库构建产物' } : undefined;
 }
 
 /// 设置里可以写命令名（走 PATH），也可以写路径（可执行文件本身）。
@@ -198,9 +198,9 @@ function isFile(p: string): boolean {
 
 async function reportMissing(context: vscode.ExtensionContext): Promise<void> {
   const settings = '打开设置';
-  const hint = devExample(context)
+  const hint = devBinary(context)
     ? ''
-    : '在仓库里开发时先跑 `cargo build --example lsp`。';
+    : '在仓库里开发时先跑 `cargo build --bin sun`。';
   const picked = await vscode.window.showErrorMessage(
     '找不到 sun 命令。装好工具链并确认 `sun` 在 PATH 上，或用 `sun.server.command` 指定它的路径。' +
       hint,
@@ -218,11 +218,11 @@ async function reportStartFailure(
 ): Promise<void> {
   const settings = '打开设置';
   const commandLine = [target.command, ...target.args].join(' ');
-  // PATH 上那份 sun 可能还没 `lsp`（CLI 重写中）。这时明确给出开发期入口，
-  // 比让用户自己去翻 target/ 强。
-  const example = target.source === 'PATH' ? devExample(context) : undefined;
-  const hint = example
-    ? ` 也可以先把 \`sun.server.command\` 设成 ${example}（开发期过渡入口）。`
+  // PATH 上那份 sun 可能太旧（没有 `lsp` 子命令）。这时明确给出仓库里刚构建的
+  // 那一份，比让用户自己去翻 target/ 强。
+  const binary = target.source === 'PATH' ? devBinary(context) : undefined;
+  const hint = binary
+    ? ` 也可以先把 \`sun.server.command\` 设成 ${binary}（仓库里刚构建的）。`
     : '';
   const picked = await vscode.window.showErrorMessage(
     `Sun 语言服务启动失败（${target.source}：${commandLine}）。可能这份 sun 还没有 lsp 子命令。` +

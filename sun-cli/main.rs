@@ -9,7 +9,7 @@ use sun::{VERSION, semantics::emit_with, semantics::Options};
 use clap::{Parser, Subcommand};
 use sun_runner::run_lua;
 use parse_config::ProjectConfig;
-use project::{ModuleResolver, RequirePath};
+use project::{CONFIG_FILE, LiveRequirePath, ModuleResolver, RequirePath};
 
 
 #[derive(Parser, Debug)]
@@ -120,30 +120,17 @@ impl Cli {
                 }
             },
             CliSub::Lsp => {
-                // 模块解析规则只该有一份：`sun build` 按 `project.sun` 的
-                // `requirePaths` 组织产物，编辑器就得按同一份规则找源码，
-                // 否则「编得过」和「点得进去」迟早不一致。
-                //
-                // 读不到 `project.sun`（单文件、或者不在工程目录里起服务）就
-                // **什么都不递**，让服务端按「当前文件目录 → 工作区根」自己猜：
-                // 猜得好过没有，也好过递一个空规则进去。
-                let resolver: Option<Arc<dyn ModuleResolver>> = match ProjectConfig::from_sun() {
-                    Ok(config) => Some(Arc::new(require_path_of(&config))),
-                    Err(e) => {
-                        if PathBuf::from("project.sun").exists() {
-                            eprintln!("读取 project.sun 失败，模块跳转退回默认规则：{}", e);
-                        }
-                        None
-                    }
-                };
+                /* lsp命令AI负责 */
+                let resolver: Arc<dyn ModuleResolver> = Arc::new(LiveRequirePath::new(
+                    CONFIG_FILE,
+                    || ProjectConfig::from_sun().map(|config| require_path_of(&config)),
+                ));
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .expect("Creating tokio runtime failed.");
-                match resolver {
-                    Some(resolver) => rt.block_on(lsp::run_stdio_with(resolver)),
-                    None => rt.block_on(lsp::run_stdio()),
-                }
+                rt.block_on(lsp::run_stdio_with(resolver));
+                /* 结束 */
             },
             CliSub::Comp {
                 file, output, map, no_inject, no_var_attrs, no_rawlen, no_traceback
@@ -167,7 +154,7 @@ impl Cli {
                     eprintln!("Can not initialize non-empty directory.");
                     return ExitCode::FAILURE;
                 }
-                if fs::write("project.sun", include_str!("project.sun")).is_err() {
+                if fs::write(CONFIG_FILE, include_str!("project.sun")).is_err() {
                     eprintln!("Initialization failed.");
                     return ExitCode::FAILURE;
                 }

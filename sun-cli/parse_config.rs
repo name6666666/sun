@@ -1,6 +1,7 @@
 use mlua::prelude::*;
 use sun::semantics::Options;
 use crate::run_lua;
+use crate::project::CONFIG_FILE;
 
 
 pub struct ProjectConfig {
@@ -17,7 +18,7 @@ pub struct ProjectConfig {
 
 impl ProjectConfig {
     pub fn from_sun() -> Result<Self, String> {
-        run_lua::<Self>("project.sun", Options {
+        run_lua::<Self>(CONFIG_FILE, Options {
             var_attrs: false,
             rawlen: true,
             inject: true,

@@ -70,10 +70,6 @@ fn inject_cli(lua: &Lua) {
     lua.globals().set("sunEmit", emit).unwrap();
 
     let package: LuaTable = lua.globals().get("package").unwrap();
-    // `package.path` 里带着**可执行文件所在目录**，而 Lua 5.1 拼这个路径用的是
-    // ANSI 代码页：工程只要放在中文目录下（`…\projects合集2\…`），这里就是一串
-    // GBK 字节，强转 `String` 会直接 panic。这些模板要的是「有哪些形状」，
-    // 不是路径本身，lossy 转换足够——何况非法的部分只会出现在前缀里。
     let path: String = package.get::<mlua::LuaString>("path").unwrap().to_string_lossy();
     let mut paths = path
         .split(";")

@@ -9,20 +9,30 @@
 //! * [`ModuleLayout`]：没有清单时的朴素猜法（目录 × 模板）。只在单文件工程、
 //!   或服务起在工程目录外面时用到。
 //!
-//! 这一层本身**不读任何配置文件**：谁起构建/起服务，谁把清单读成规则，
-//! 再把同一个实例递过来。
+//! 这一层本身**不解析任何配置格式**：谁起构建/起服务，谁把清单读成规则，
+//! 再把同一个实例递过来。唯一的例外是 [`LiveRequirePath`]——它知道清单的
+//! **位置**，但内容仍由调用方给的 loader 解析。
 //!
 //! 为什么值得单独抽一层：早先 `sun build` 按输入目录找模块，编辑器按
 //! 「当前文件目录 + 工作区根」找，于是 `src/game/main.sun` 里的
 //! `import framework.core.app` **编得过、Ctrl+Click 却点不进去**。两套规则都"对"，
 //! 只是不一样。规则只有一份之后，这种不一致从设计上就不成立。
 
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::SystemTime;
 
 /// 工程清单的文件名。放这里是为了「谁提 Sun.toml 都取同一个常量」，
 /// 免得一处写 `Sun.toml`、一处写 `sun.toml`，在大小写不敏感的盘上还能跑、
 /// 到 Linux 上就找不到。
 pub const MANIFEST_FILE: &str = "Sun.toml";
+
+/// 工程的配置文件名（`sun init` 生成的那份，本身就是一段 Sun 源码）。
+///
+/// 和上面的 [`MANIFEST_FILE`] 分开：那个是早期的 TOML 清单，只剩补全还在认；
+/// 这个才是 `sun build` / `sun lsp` 真正读的文件。
+pub const CONFIG_FILE: &str = "project.sun";
 
 /// 模块名 → 候选文件路径（按优先级从高到低）。
 ///
@@ -44,6 +54,13 @@ pub trait ModuleResolver: Send + Sync {
         let _ = path;
         None
     }
+
+    /// 工作区根，`initialize` 时给一次。
+    ///
+    /// 只有「没有清单、要靠工作区根兜底」的实现才用得上（比如
+    /// [`LiveRequirePath`] 在清单缺失时的退路）；规则已经确定下来的
+    /// （[`RequirePath`]）直接忽略。
+    fn set_root(&self, _root: &Path) {}
 }
 
 /// 任何 `Fn(&Path, &str) -> Vec<PathBuf>` 都能当解析器用，
@@ -286,6 +303,149 @@ impl RequirePath {
     }
 }
 
+/// 跟着清单文件走的模块规则：清单改了就重建，**不用重启语言服务器**。
+///
+/// 语言服务器是长命进程，`project.sun` 却随时会被改（换了 `requirePaths`、
+/// 挪了 `input`）。启动时读一次就冻住，等于「改完要重启编辑器」——而这恰恰是
+/// 最容易被忘掉的一步：表现是编辑器照着旧规则跳，跳过去的文件还真的存在，
+/// 于是没人察觉规则已经过期，只觉得「这个 import 怎么跳得莫名其妙」。
+///
+/// 这里**不做文件监听**：每次取规则前 `stat` 一次清单（一次 `metadata`，
+/// 比解析源码便宜得多），指纹变了才重读。好处是不依赖客户端实现
+/// `didChangeWatchedFiles`——任何编辑器、甚至只是保存一下，下一次请求就生效。
+///
+/// 三个刻意的取舍：
+///
+/// * 指纹是「修改时间 + 文件大小」。文件系统的时间戳精度可能只有秒级，
+///   同一秒改两次会漏，加上长度能把绝大多数漏网之鱼挡掉；
+/// * 清单**不存在**时静默退回兜底规则（[`ModuleLayout`]，有工作区根就用），
+///   不当成错误——单文件工程本来就没有清单；
+/// * 清单**存在但读坏了**时沿用上一次成功的规则，只往 stderr 报一次。
+///   写一半保存、括号还没闭合的瞬间不该让整个跳转全废。
+pub struct LiveRequirePath {
+    manifest: PathBuf,
+    /// 怎么把清单变成规则。由调用方给——这一层不认识 `project.sun` 的格式。
+    reload: Box<dyn Fn() -> Result<RequirePath, String> + Send + Sync>,
+    state: RwLock<LiveState>,
+}
+
+struct LiveState {
+    /// 上次看到的清单指纹（`None` = 还没查过）。
+    stamp: Option<Stamp>,
+    /// 上次解析成功的规则。
+    rule: Option<RequirePath>,
+    /// 上次失败的原因：同一句话只打一遍，别把 stderr 刷满。
+    error: Option<String>,
+    /// 工作区根，兜底规则要用（`initialize` 给的）。
+    root: Option<PathBuf>,
+}
+
+/// 清单的「指纹」：不存在，或者「修改时间 + 大小」。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stamp {
+    Missing,
+    File { mtime: Option<SystemTime>, len: u64 },
+}
+
+fn stamp_of(path: &Path) -> Stamp {
+    match fs::metadata(path) {
+        Ok(meta) => Stamp::File {
+            mtime: meta.modified().ok(),
+            len: meta.len(),
+        },
+        Err(_) => Stamp::Missing,
+    }
+}
+
+impl LiveRequirePath {
+    /// `manifest` 是清单路径（相对路径按进程的当前目录算，也就是 `sun lsp`
+    /// 的工作目录）；`reload` 每被调一次就重新读一遍清单。
+    pub fn new<F>(manifest: impl Into<PathBuf>, reload: F) -> Self
+    where
+        F: Fn() -> Result<RequirePath, String> + Send + Sync + 'static,
+    {
+        LiveRequirePath {
+            manifest: manifest.into(),
+            reload: Box::new(reload),
+            state: RwLock::new(LiveState {
+                stamp: None,
+                rule: None,
+                error: None,
+                root: None,
+            }),
+        }
+    }
+
+    /// 本次请求该用的规则。
+    fn current(&self) -> Arc<dyn ModuleResolver> {
+        let now = stamp_of(&self.manifest);
+        {
+            // 绝大多数请求走这条：清单没动，读锁拿上次的结果就走
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            if state.stamp == Some(now) {
+                return materialize(&state);
+            }
+        }
+        // 写锁里再确认一次：几个请求同时发现清单变了，只该解析一次
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if state.stamp == Some(now) {
+            return materialize(&state);
+        }
+        state.stamp = Some(now);
+        if now == Stamp::Missing {
+            // 清单被删了：别再拿旧规则跳，退回兜底
+            state.rule = None;
+            state.error = None;
+        } else {
+            match (self.reload)() {
+                Ok(rule) => {
+                    state.rule = Some(rule);
+                    state.error = None;
+                }
+                Err(message) => {
+                    if state.error.as_deref() != Some(message.as_str()) {
+                        eprintln!(
+                            "[sun] {} 解析失败，继续用上一次的模块规则：{}",
+                            self.manifest.display(),
+                            message
+                        );
+                        state.error = Some(message);
+                    }
+                }
+            }
+        }
+        materialize(&state)
+    }
+}
+
+/// 当前的规则，或者兜底规则。每次请求新建一个 `Arc`——里面就几个 `PathBuf`，
+/// 跳转本来也不是热路径。
+fn materialize(state: &LiveState) -> Arc<dyn ModuleResolver> {
+    if let Some(rule) = &state.rule {
+        return Arc::new(rule.clone());
+    }
+    let mut layout = ModuleLayout::new();
+    if let Some(root) = &state.root {
+        layout = layout.with_workspace(root);
+    }
+    Arc::new(layout)
+}
+
+impl ModuleResolver for LiveRequirePath {
+    fn candidates(&self, from: &Path, module: &str) -> Vec<PathBuf> {
+        self.current().candidates(from, module)
+    }
+
+    fn module_name(&self, path: &Path) -> Option<String> {
+        self.current().module_name(path)
+    }
+
+    fn set_root(&self, root: &Path) {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.root = Some(root.to_path_buf());
+    }
+}
+
 /// `package.path` 串 → 模板表。
 ///
 /// 只做两件事：按 `;` 切、把开头的 `./` / `.\` 去掉（去掉之后「相对」的含义不变，
@@ -482,6 +642,98 @@ mod tests {
         assert_eq!(
             resolver.candidates(Path::new("/f.sun"), "a.b"),
             vec![PathBuf::from("/x/a.b.sun")]
+        );
+    }
+
+    /// 改完清单不用重启：下一次请求就该按新规则走。
+    ///
+    /// 长度也算进指纹，所以这里故意让两次内容长度不同——否则同一秒内的两次写
+    /// 在秒级时间戳上分不出来。
+    #[test]
+    fn live_rule_follows_the_manifest() {
+        let dir = std::env::temp_dir().join("sun-project-layout").join("live");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let manifest = dir.join(CONFIG_FILE);
+        std::fs::write(&manifest, "?.lua").unwrap();
+
+        let src = dir.join("src");
+        let manifest_for_load = manifest.clone();
+        let live = LiveRequirePath::new(&manifest, move || {
+            let text = std::fs::read_to_string(&manifest_for_load).map_err(|e| e.to_string())?;
+            Ok(RequirePath::new(&src, &text))
+        });
+
+        let from = dir.join("src/main.sun");
+        let before = live.candidates(&from, "a.b");
+        assert!(
+            before.iter().any(|p| p.ends_with("a/b.sun")),
+            "{before:?}"
+        );
+
+        // 换成目录式模块：`a.b` 该落到 `a/b/init.sun`
+        std::fs::write(&manifest, "?/init.lua").unwrap();
+        let after = live.candidates(&from, "a.b");
+        assert!(
+            after.iter().any(|p| p.ends_with("a/b/init.sun")),
+            "{after:?}"
+        );
+        assert!(
+            !after.iter().any(|p| p.ends_with("a/b.sun")),
+            "旧规则还在：{after:?}"
+        );
+    }
+
+    /// 清单写坏了要沿用上一次的规则：保存到一半不该让跳转全废。
+    #[test]
+    fn live_rule_survives_a_broken_manifest() {
+        let dir = std::env::temp_dir().join("sun-project-layout").join("live-broken");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let manifest = dir.join(CONFIG_FILE);
+        std::fs::write(&manifest, "?.lua").unwrap();
+
+        let src = dir.join("src");
+        let manifest_for_load = manifest.clone();
+        let live = LiveRequirePath::new(&manifest, move || {
+            let text = std::fs::read_to_string(&manifest_for_load).map_err(|e| e.to_string())?;
+            if text.contains("boom") {
+                return Err("坏掉的清单".to_string());
+            }
+            Ok(RequirePath::new(&src, &text))
+        });
+
+        let from = dir.join("src/main.sun");
+        assert!(live.candidates(&from, "a.b").iter().any(|p| p.ends_with("a/b.sun")));
+
+        // 坏内容（长度也不同，指纹一定变）→ 仍然按上一次的规则
+        std::fs::write(&manifest, "boom; !!!").unwrap();
+        let kept = live.candidates(&from, "a.b");
+        assert!(
+            kept.iter().any(|p| p.ends_with("a/b.sun")),
+            "坏清单把规则冲掉了：{kept:?}"
+        );
+    }
+
+    /// 没有清单不是错误：退回兜底规则（当前文件目录 → 工作区根）。
+    #[test]
+    fn live_rule_without_a_manifest_falls_back() {
+        let dir = std::env::temp_dir().join("sun-project-layout").join("live-none");
+        std::fs::create_dir_all(dir.join("src/game")).unwrap();
+
+        let live = LiveRequirePath::new(dir.join("no-such.sun"), || {
+            panic!("清单不存在时不该去读它")
+        });
+        live.set_root(&dir);
+
+        let paths = live.candidates(&dir.join("src/game/main.sun"), "a.b");
+        // 兜底 = ModuleLayout：先当前文件目录，再工作区根
+        assert_eq!(
+            paths,
+            vec![
+                dir.join("src/game/a/b.sun"),
+                dir.join("src/game/a/b.lua"),
+                dir.join("a/b.sun"),
+                dir.join("a/b.lua"),
+            ]
         );
     }
 }

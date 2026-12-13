@@ -1,5 +1,18 @@
 # Change Log
 
+## [0.2.1]
+
+`sun lsp` 的子命令已经能用了，扩展这边去掉过渡脚手架。
+
+- 开发期回退从 `target/<profile>/examples/lsp` 改成 **`target/<profile>/sun`**
+  （`cargo build --bin sun` 的产物），启动参数照旧 `["lsp"]`，也就是 `sun lsp`。
+  查找顺序还是：设置 `sun.server.command` → `PATH` 上的 `sun` → 仓库里的构建产物。
+- 文件监视收回到 `**/*.sun`：工程清单现在是 `project.sun`（本身就是 `.sun`），
+  不再有 `Sun.toml` 要单独盯。
+- 模块规则**跟着清单热更新**：服务器每次请求前看一眼 `project.sun`，改了
+  `requirePaths` / `input` 不用重启编辑器（实现见 `LiveRequirePath`）。扩展这边
+  不需要发任何通知。
+
 ## [0.2.0]
 
 **破坏性变更**：语言服务器不再随扩展打包。

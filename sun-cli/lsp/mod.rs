@@ -26,7 +26,9 @@
 //!   （谁的导出表见 [`crate::lsp::imports`]）；
 //! * **跳转** `textDocument/definition`：局部变量、形参、类/枚举、成员，以及
 //!   跨文件的 `import`（规则由 [`crate::project::ModuleResolver`] 决定——
-//!   `project.sun` 的 `requirePaths`，也就是 Lua 的 `package.path`）；
+//!   `project.sun` 的 `requirePaths`，也就是 Lua 的 `package.path`）。规则是
+//!   **跟着清单走的**：清单改了下一次请求就生效，不用重启服务器
+//!   （见 [`crate::project::LiveRequirePath`]）；
 //! * **重构** `textDocument/rename` + `prepareRename`：按作用域改，同名遮蔽的
 //!   变量不会被误改；`textDocument/references` 顺带给了；
 //! * 诊断（`publishDiagnostics`）、大纲（`documentSymbol`）、hover。
@@ -55,6 +57,9 @@ mod tokens;
 #[cfg(test)]
 mod tests;
 
+// `run_stdio` 只剩过渡入口 `examples/lsp` 在用：正式的 `sun lsp` 一律走
+// `run_stdio_with`（它要带上跟着清单走的解析规则）。
+#[allow(unused_imports)]
 pub use server::{run_stdio, run_stdio_with};
 
 /// 服务端自报的名字（`initialize` 的 `serverInfo.name`）。
