@@ -4,6 +4,7 @@ use clap::Parser;
 use std::process::ExitCode;
 use std::fs;
 use sun::semantics::{emit_with, Options};
+use std::env::set_current_dir;
 
 fn module_options() -> Options {
     Options {
@@ -33,6 +34,14 @@ fn inject_cli(lua: &Lua) {
         Ok(())
     }).unwrap();
     lua.globals().set("sunCli", func).unwrap();
+
+    let set_dir = lua.create_function(|_, path: LuaString| {
+        let path = path.to_string_lossy();
+        set_current_dir(&path).map_err(|error| {
+            LuaError::RuntimeError(format!("Failed to set current directory '{}': {}", path, error))
+        })
+    }).unwrap();
+    lua.globals().set("setCurrentDir", set_dir).unwrap();
 
     let emit = lua.create_function(|lua, args: LuaMultiValue| {
         let mut values = args.iter();

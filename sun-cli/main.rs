@@ -4,7 +4,7 @@ mod project;
 mod parse_config;
 mod sun_runner;
 
-use std::{fs, path::PathBuf, process::ExitCode, sync::Arc};
+use std::{fs, path::{self, PathBuf}, process::ExitCode, sync::Arc};
 use sun::{VERSION, semantics::emit_with, semantics::Options};
 use clap::{Parser, Subcommand};
 use sun_runner::run_lua;
@@ -115,7 +115,12 @@ impl Cli {
     pub fn run(&self) -> ExitCode {
         match &self.clisub {
             CliSub::Run { file, no_inject, no_rawlen, no_traceback } => {
-                if let Err(e) = run_lua::<mlua::Value>(file, Options {
+                let p = path::Path::new(file);
+                let file: String = match p.extension() {
+                    Some(_) => file.to_string(),
+                    None => if p.is_file() {file.to_string()} else {file.clone() + ".sun"}
+                };
+                if let Err(e) = run_lua::<mlua::Value>(&file, Options {
                     var_attrs: false, rawlen: !*no_rawlen, inject: !*no_inject, traceback: !*no_traceback
                 }) {
                     eprintln!("{}", e);
@@ -161,7 +166,9 @@ impl Cli {
                     eprintln!("Initialization failed.");
                     return ExitCode::FAILURE;
                 }
-                if fs::write(".gitignore", "/dist").is_err() {
+                if fs::write(".gitignore", "/dist").is_err()
+                || fs::create_dir("src").is_err()
+                || fs::write("src/main.sun", "").is_err() {
                     eprintln!("Initialization terminated.");
                     return ExitCode::FAILURE;
                 }
