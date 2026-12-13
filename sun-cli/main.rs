@@ -12,7 +12,7 @@ use mlua::prelude::*;
 #[command(name = "sun", version = VERSION, about)]
 /// Sun programming language's toolset within one cli app.
 /// 
-/// Including sun compiler, sun package manager, sun language server.
+/// Including sun compiler, sun runner, sun building system, sun language server.
 pub struct Cli {
     #[command(subcommand)]
     clisub: CliSub,
@@ -31,8 +31,8 @@ enum CliSub {
         #[arg(long)]
         no_traceback: bool
     },
-    /// Build a sun file into lua file with the output and map file you specified.
-    Build {
+    /// Compile a sun file into lua file with the output and map file you specified.
+    Comp {
         file: String,
         #[arg(short)]
         output: String,
@@ -49,24 +49,34 @@ enum CliSub {
     },
     /// Open the sun language server.
     Lsp,
-    /// Sun package manager.
-    Spm {
-        #[command(subcommand)]
-        sub: SpmSub
-    },
+    /// Initialize a sun project at current work directory.
+    Init,
 }
 
-#[derive(Subcommand, Debug)]
-#[command(name = "spm", version, about)]
-enum SpmSub {
-    /// Initialize a sun package at current work directory.
-    Init,
+fn inject_cli(x: &Lua) {
+    let func = x.create_function(|_, (cmd,): (LuaTable,)| {
+        let mut cmd_vec: Vec<String> = vec![];
+        let mut index = 0;
+        loop {
+            let result = cmd.get::<String>(index);
+            let content = match result {
+                Err(_) => break,
+                Ok(ok) => ok
+            };
+            cmd_vec.push(content);
+            index += 1;
+        }
+        if Cli::parse_from(cmd_vec).run() != ExitCode::SUCCESS {
+            return Err(LuaError::RuntimeError("Sun cli exit with failure code".into()));
+        }
+        Ok(())
+    }).unwrap();
+    x.globals().set("sunCli", func).unwrap();
 }
 
 pub fn run_lua<T: FromLuaMulti>(
     file: &str,
     Options { var_attrs, rawlen, inject, traceback }: Options,
-    hook: Option<Box<dyn Fn(&Lua) -> ()>>
 ) -> Result<T, String> {
     let lua = unsafe {
         Lua::unsafe_new_with(
@@ -74,9 +84,7 @@ pub fn run_lua<T: FromLuaMulti>(
             LuaOptions::default(),
         )
     };
-    if let Some(hook) = hook {
-        hook(&lua);
-    }
+    inject_cli(&lua);
     let Ok(src) = fs::read_to_string(file) else {
         return Err(format!("Can not open the file {}. Compilation terminated.", file));
     };
@@ -150,7 +158,7 @@ impl Cli {
             CliSub::Run { file, no_inject, no_rawlen, no_traceback } => {
                 if let Err(e) = run_lua::<mlua::Value>(file, Options {
                     var_attrs: false, rawlen: !*no_rawlen, inject: !*no_inject, traceback: !*no_traceback
-                }, None) {
+                }) {
                     eprintln!("{}", e);
                     return ExitCode::FAILURE;
                 }
@@ -162,7 +170,7 @@ impl Cli {
                     .expect("Creating tokio runtime failed.");
                 rt.block_on(lsp::run_stdio());
             },
-            CliSub::Build {
+            CliSub::Comp {
                 file, output, map, no_inject, no_var_attrs, no_rawlen, no_traceback
             } => {
                 if let Err(e) = build(file, output, map, Options {
@@ -172,8 +180,7 @@ impl Cli {
                     return ExitCode::FAILURE;
                 }
             },
-            CliSub::Spm { sub } => match sub {
-                SpmSub::Init => {
+            CliSub::Init => {
                     let is_exist = match fs::read_dir(".") {
                         Ok(mut dir) => dir.next().is_some(),
                         Err(e) => {
@@ -185,12 +192,11 @@ impl Cli {
                         eprintln!("Can not initialize non-empty directory.");
                         return ExitCode::FAILURE;
                     }
-                    if fs::write("package.sun", include_str!("package.sun")).is_err() {
+                    if fs::write("project.sun", include_str!("project.sun")).is_err() {
                         eprintln!("Initialize failed.");
                         return ExitCode::FAILURE;
                     }
                 }
-            }
         }
         ExitCode::SUCCESS
     }

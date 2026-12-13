@@ -1,0 +1,10 @@
+const config = {
+    input = "src",
+    output = "dist",
+    beforeBuild = function() {
+        /* Your customize logic */
+    },
+    requirePaths = package.path,
+};
+
+return config;
