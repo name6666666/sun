@@ -1,11 +1,12 @@
 mod lsp;
 mod project;
 mod parse_config;
+mod sun_runner;
 
 use std::{fs, process::ExitCode};
 use sun::{VERSION, semantics::emit_with, semantics::Options};
 use clap::{Parser, Subcommand};
-use mlua::prelude::*;
+use sun_runner::run_lua;
 
 
 #[derive(Parser, Debug)]
@@ -51,70 +52,8 @@ enum CliSub {
     Lsp,
     /// Initialize a sun project at current work directory.
     Init,
-}
-
-fn inject_cli(x: &Lua) {
-    let func = x.create_function(|_, (cmd,): (LuaTable,)| {
-        let mut cmd_vec: Vec<String> = vec![];
-        let mut index = 0;
-        loop {
-            let result = cmd.get::<String>(index);
-            let content = match result {
-                Err(_) => break,
-                Ok(ok) => ok
-            };
-            cmd_vec.push(content);
-            index += 1;
-        }
-        if Cli::parse_from(cmd_vec).run() != ExitCode::SUCCESS {
-            return Err(LuaError::RuntimeError("Sun cli exit with failure code".into()));
-        }
-        Ok(())
-    }).unwrap();
-    x.globals().set("sunCli", func).unwrap();
-}
-
-pub fn run_lua<T: FromLuaMulti>(
-    file: &str,
-    Options { var_attrs, rawlen, inject, traceback }: Options,
-) -> Result<T, String> {
-    let lua = unsafe {
-        Lua::unsafe_new_with(
-            mlua::StdLib::ALL_SAFE | mlua::StdLib::DEBUG,
-            LuaOptions::default(),
-        )
-    };
-    inject_cli(&lua);
-    let Ok(src) = fs::read_to_string(file) else {
-        return Err(format!("Can not open the file {}. Compilation terminated.", file));
-    };
-    let code = match emit_with(
-        &src,
-        file,
-        &Options {
-            var_attrs,
-            rawlen,
-            inject,
-            traceback
-        }
-    ) {
-        Ok(code) => code.code,
-        Err(e) => {
-            return Err(format!("{}", e));
-        },
-    };
-    match lua.load(code).set_name(format!("@{}", file)).eval::<T>() {
-        Err(e) => {
-            let msg = e.to_string();
-            if (!traceback) || !msg.starts_with("runtime error: ") {
-                return Err(msg);
-            }
-            return Err(String::new());
-        },
-        Ok(v) => {
-            return Ok(v);
-        }
-    }
+    /// Build current sun project based on the project.sun configuration file.
+    Build,
 }
 
 fn build(
@@ -181,22 +120,29 @@ impl Cli {
                 }
             },
             CliSub::Init => {
-                    let is_exist = match fs::read_dir(".") {
-                        Ok(mut dir) => dir.next().is_some(),
-                        Err(e) => {
-                            eprintln!("{}", e);
-                            return ExitCode::FAILURE;
-                        }
-                    };
-                    if is_exist {
-                        eprintln!("Can not initialize non-empty directory.");
+                let is_exist = match fs::read_dir(".") {
+                    Ok(mut dir) => dir.next().is_some(),
+                    Err(e) => {
+                        eprintln!("{}", e);
                         return ExitCode::FAILURE;
                     }
-                    if fs::write("project.sun", include_str!("project.sun")).is_err() {
-                        eprintln!("Initialize failed.");
-                        return ExitCode::FAILURE;
-                    }
+                };
+                if is_exist {
+                    eprintln!("Can not initialize non-empty directory.");
+                    return ExitCode::FAILURE;
                 }
+                if fs::write("project.sun", include_str!("project.sun")).is_err() {
+                    eprintln!("Initialization failed.");
+                    return ExitCode::FAILURE;
+                }
+                if fs::write(".gitignore", "/dist").is_err() {
+                    eprintln!("Initialization terminated.");
+                    return ExitCode::FAILURE;
+                }
+            },
+            CliSub::Build => {
+                
+            }
         }
         ExitCode::SUCCESS
     }

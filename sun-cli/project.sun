@@ -1,9 +1,11 @@
 const config = {
     input = "src",
     output = "dist",
-    beforeBuild = function() {
-        /* Your customize logic */
-    },
+    varAttrs = false,
+    inject = true,
+    rawlen = true,
+    traceback = true,
+    map = false,
     requirePaths = package.path,
 };
 
