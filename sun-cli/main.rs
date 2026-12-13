@@ -52,7 +52,10 @@ enum CliSub {
         no_traceback: bool
     },
     /// Open the sun language server.
-    Lsp,
+    Lsp {
+        #[arg(long, hide = true)]
+        stdio: bool,
+    },
     /// Initialize a sun project at current work directory.
     Init,
     /// Build current sun project based on the project.sun configuration file.
@@ -119,7 +122,7 @@ impl Cli {
                     return ExitCode::FAILURE;
                 }
             },
-            CliSub::Lsp => {
+            CliSub::Lsp { stdio: _ } => {
                 /* lsp命令AI负责 */
                 let resolver: Arc<dyn ModuleResolver> = Arc::new(LiveRequirePath::new(
                     CONFIG_FILE,
