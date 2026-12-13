@@ -5,7 +5,7 @@
 //! * **类型标注一律丢掉**（`let x: T`、`-> T`、`a: T`）——Lua 没有类型。
 //! * **语法糖就地展开**：`!` → `not`、`oneofnonnegativeintborderorstrlenof` → `#`、
 //!   `**` → `^`、`//` → `//`、`&&` → `and`、`+=` → `x = x + ...`、
-//!   `[...]` → 0 基 + `_G._SunArray` 元表、模板字符串 → 一串 `..`
+//!   `[...]` → 1 基 + `_G._SunArray` 元表、模板字符串 → 一串 `..`
 //!   （插值过 `_G.tostring`，见 [`Lowerer::template`]）。
 //! * **`raw` 是「绕过元方法」前缀，一律落成 C 函数调用**：
 //!   `a raw == b` → `_G.rawequal(a, b)`、`k raw in t` → `_G.rawget(t, k) ~= nil`、
@@ -1648,16 +1648,16 @@ impl Lowerer {
                 }
             }
 
-            // `[a, b, c]`：只匹配 **_SunArray 实例**，按位置绑定前 n 个元素（0 基）。
+            // `[a, b, c]`：只匹配 **_SunArray 实例**，按位置绑定前 n 个元素（1 基）。
             //
-            // 判定用 `getmetatable(目标) == _G._SunArray`，而不是「是表 + 有 0..n 的键」：
-            // 普通表 `{[0] = 1, [1] = 2}` 长得像，但它没有 `push` / `len` / `iter`，
+            // 判定用 `getmetatable(目标) == _G._SunArray`，而不是「是表 + 有 1..n 的键」：
+            // 普通表 `{[1] = 1, [2] = 2}` 长得像，但它没有 `push` / `len` / `iter`，
             // 长度也不由 `__sun_len` 记账——放进来当下标用，只会在后面莫名地炸。
             // 空 `[]` 同样要求是 _SunArray；元素比模式多不影响匹配。
             ast::Pattern::Array(names) => {
                 conds.push(is_sun_array(subject, span));
                 for (i, name) in names.iter().enumerate() {
-                    let got = rawget(subject, ir::Expr::int(i as i64, span), span);
+                    let got = rawget(subject, ir::Expr::int(i as i64 + 1, span), span);
                     conds.push(ir::Expr::bin(
                         ir::BinOp::Ne,
                         got.clone(),
@@ -2141,10 +2141,11 @@ impl Lowerer {
 
             // Sun 的 `[1, 2]` 就是 Lua 的位置字段表
             ast::Expr::Array(items) => {
-                // 数组字面量从 0 开始计数，并挂上全局 `_SunArray` 元表：
-                //   `[a, b]` → `_G.setmetatable({[0] = a, [1] = b, __sun_len = 2}, _G._SunArray)`
-                // `__sun_len` 是 _SunArray 的 `len()` / `push()` 用的长度（Lua 的 `#`
-                // 对 0 基表不可靠）。`_G.` 前缀防止用户声明同名局部变量遮蔽。
+                // 数组字面量**从 1 开始**计数，并挂上全局 `_SunArray` 元表：
+                //   `[a, b]` → `_G.setmetatable({[1] = a, [2] = b, __sun_len = 2}, _G._SunArray)`
+                // 下标和 Lua 自己的表对齐，`#a` 与 `a[1]` 都是直觉里的意思；`__sun_len`
+                // 仍单独记一份，因为它要管得住 `push` / `proxy` 写出来的空洞。
+                // `_G.` 前缀防止用户声明同名局部变量遮蔽。
                 // （`_SunArray` 类无条件注入到每个编译产物的第 1 行，这里不用再登记。）
                 let mut fields = Vec::with_capacity(items.len() + 1);
                 for (i, item) in items.iter().enumerate() {
@@ -2152,7 +2153,7 @@ impl Lowerer {
                     let field_span = sp(item.span);
                     fields.push(ir::Field {
                         kind: ir::FieldKind::Computed {
-                            key: ir::Expr::int(i as i64, field_span),
+                            key: ir::Expr::int(i as i64 + 1, field_span),
                             value,
                         },
                         span: field_span,

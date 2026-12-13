@@ -16,14 +16,14 @@ do {
 
 let result2 = '';
 do {
-    const arr = [1, 1]; -- 从零开始索引
+    const arr = [1, 1]; -- 1 基：arr[1] 是第一个元素
     let counter = 0;
     do {
-        arr:push(arr[arr:len() - 1] + arr[arr:len() - 2]);
+        arr:push(arr[arr:len()] + arr[arr:len() - 1]);
         counter += 1;
     } until counter == 998;
     for i, v in arr:iter() {
-        result2 ..= `$i + 1$: $v$\n`;
+        result2 ..= `$i$: $v$\n`;
     }
 }
 

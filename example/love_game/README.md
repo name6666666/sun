@@ -16,7 +16,7 @@
 
 ```bash
 # 1. 编译（LÖVE 跑在 LuaJIT 上：没有 <const>/<close>，也没有 rawlen）
-sun main.sun -o main.lua --no-var-attrs --no-rawlen
+sun comp main.sun -o main.lua --no-var-attrs --no-rawlen
 
 # 2. 运行（在本目录里）
 love .
@@ -45,7 +45,7 @@ love .
 
 ### 为什么不用数组字面量 `[ … ]`
 
-`[a, b]` 会降级成 0 基的 `_SunArray`，`a:push(v)` / `a:len()` 这些方法靠它。
+`[a, b]` 会降级成 1 基的 `_SunArray`（`arr[1]` 是第一个元素，和 Lua 表对齐），`a:push(v)` / `a:len()` 这些方法靠它。
 这个类**每个编译产物都会注入**（不写数组也带，跨文件传过来的数组才不会落到裸表上），
 而且整段压在第 1 行——所以用它不会让产物变长多少，用户代码还是从第 2 行开始。
 本示例刻意只用手写列表（`{ n = 0 }` + 数字下标），纯粹是为了读起来和手写 Lua 一样——

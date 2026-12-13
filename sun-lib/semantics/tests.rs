@@ -118,11 +118,11 @@ fn in_is_a_membership_test() {
         lua("if k in t { print(1); }"),
         "if t[k] ~= nil then\n    print(1)\nend\n"
     );
-    // 数组字面量是 0 基：`[10, 20]` 的 1 号是第二个元素
+    // 数组字面量是 1 基：`[10, 20]` 的 1 号就是第一个元素
     // （表构造当左操作数时 printer 会自动补括号：`{...}[1]` 在 Lua 里是语法错误）
     assert_eq!(
         lua("let r = 1 in [10, 20];"),
-        "local r = _G.setmetatable({[0] = 10, [1] = 20, __sun_len = 2}, _G._SunArray)[1] ~= nil\n"
+        "local r = _G.setmetatable({[1] = 10, [2] = 20, __sun_len = 2}, _G._SunArray)[1] ~= nil\n"
     );
 }
 
@@ -130,7 +130,7 @@ fn in_is_a_membership_test() {
 fn in_runs() {
     let src = r#"
 let t = [10, 20];
-print(0 in t, 1 in t, 2 in t);
+print(1 in t, 2 in t, 3 in t);
 let u = {a = 1};
 print("a" in u, "b" in u);
 "#;
@@ -354,7 +354,7 @@ match t {
     }
 }
 
-/// 数组模式按位置绑定（0 基），元素比模式多不影响匹配。
+/// 数组模式按位置绑定（1 基），元素比模式多不影响匹配。
 #[test]
 fn match_array_pattern_binds_zero_based_positions() {
     let src = r#"
@@ -374,7 +374,7 @@ match arr {
 fn match_array_pattern_requires_a_sun_array() {
     let src = r#"
 let arr = [10, 20];
-let plain = { [0] = 10, [1] = 20, __sun_len = 2 };
+let plain = { [1] = 10, [2] = 20, __sun_len = 2 };
 match plain {
     [x, y] { print("plain-as-array", x, y); }
     other { print("plain", type(other)); }
@@ -1119,10 +1119,10 @@ fn decorator_statement_maps_to_the_at_line() {
 
 #[test]
 fn literals_and_containers() {
-    // Sun 的 `[...]` 是数组字面量：0 基、挂 `_G._SunArray` 元表、带 `__sun_len`
+    // Sun 的 `[...]` 是数组字面量：1 基、挂 `_G._SunArray` 元表、带 `__sun_len`
     assert_eq!(
         lua("let a = [1, 2];"),
-        "local a = _G.setmetatable({[0] = 1, [1] = 2, __sun_len = 2}, _G._SunArray)\n"
+        "local a = _G.setmetatable({[1] = 1, [2] = 2, __sun_len = 2}, _G._SunArray)\n"
     );
     assert_eq!(
         lua("let a = [];"),
@@ -1140,21 +1140,43 @@ fn literals_and_containers() {
     assert_eq!(lua("let a = 1.5;"), "local a = 1.5\n");
 }
 
-/// 数组：0 基、`push` 追加、`len` 取 `__sun_len`、下标只能改不能增。
+/// 数组：1 基、`push` 追加、`len` 取 `__sun_len`、下标只能改不能增。
 #[test]
-fn arrays_are_zero_based_with_array_metatable() {
+fn arrays_are_one_based_with_array_metatable() {
     let src = r#"
 let a = [10, 20];
-print(a[0], a[1], a:len());
-a[0] = 11;
-print(a[0]);
+print(a[1], a[2], a:len());
+a[1] = 11;
+print(a[1]);
 a:push(30);
-print(a[2], a:len());
+print(a[3], a:len());
 a.name = "x";
 print(a.name);
 "#;
     if let Some(out) = run(src) {
         assert_eq!(out, "10\t20\t2\n11\n30\t3\nx");
+    }
+}
+
+/// 视图按下标写值**不做任何检查**：越界顺带把数组拉长，`0` 这种也照写不误。
+///
+/// 数组本身只允许改已有下标（新增必须 `push`），代理就是那个「我知道自己在干什么」
+/// 的口子——批量灌值、按位置填洞时用。`0` 这类写进去的键长度和迭代都看不见，
+/// 只有 `a[0]` 读得到，属于使用者自己的责任。
+#[test]
+fn proxy_writes_by_index_without_checks() {
+    let src = r#"
+let a = [1, 2];
+let v = a:proxy();
+v[3] = 30;
+print(a:len(), a[3]);
+v[2] = 20;
+print(a:join(","));
+v[0] = 0;
+print(a:len(), a[0]);
+"#;
+    if let Some(out) = run(src) {
+        assert_eq!(out, "3\t30\n1,20,30\n3\t0");
     }
 }
 
@@ -1194,7 +1216,7 @@ print(a:shift(), a:join(","));
     if let Some(out) = run(src) {
         assert_eq!(
             out,
-            "1,2,3,4,5\t5\n5\t4\t3\n0,-1,1,2,3\n0,-1,99,1,2,3\n99\t0,-1,1,2,3\n0,x,2,3\t-1,1\n0\tx,2,3"
+            "1,2,3,4,5\t5\n5\t4\t3\n0,-1,1,2,3\n0,99,-1,1,2,3\n99\t0,-1,1,2,3\nx,1,2,3\t0,-1\nx\t1,2,3"
         );
     }
 }
@@ -1231,12 +1253,12 @@ print(a:join(","));
 2,4
 15
 15
-4\t3
+4\t4
 true\ttrue
-1,0,0,4,5
-2,3\t4,5
+0,0,3,4,5
+1,2\t4,5
 1,2,3,4,5,7,8,9
-2\t4\tfalse
+3\t5\tfalse
 5,4,3,2,1
 1,2,3,4,5
 5,4,3,2,1"
@@ -1263,15 +1285,16 @@ print(e:pop(), e:shift(), e:remove(), e:first(), e:last(), e:join("-"), e:isEmpt
     if let Some(out) = run(src) {
         assert_eq!(
             out,
-            "0:10 1:20\n10\t20\n_SunArray(2)\n0\ttrue\nnil\tnil\tnil\tnil\tnil\t\ttrue"
+            "1:10 2:20\n10\t20\n_SunArray(2)\n0\ttrue\nnil\tnil\tnil\tnil\tnil\t\ttrue"
         );
     }
 }
 
 /// 视图上调方法：`self` 换成原数组、且**不多传**。
 ///
-/// 两个坑连在一起：不换 `self` 的话 0 基方法会整体错一位；换了但没吞掉传进来的
-/// 视图，`sort` 会把视图当 `cmp`、`push` 会把视图当成一个元素塞进数组。
+/// 两个坑连在一起：不换 `self` 的话视图没有 `__sun_len`（方法会读到 `nil`）；
+/// 换了但没吞掉传进来的视图，`sort` 会把视图当 `cmp`、`push` 会把视图当成一个元素
+/// 塞进数组。
 #[test]
 fn array_proxy_method_calls_swallow_self() {
     let src = r#"
@@ -1304,7 +1327,7 @@ print(a:len());
 /// `each` 与 `swapRemove`：遍历只给值；无序删除把末尾挪过来。
 ///
 /// 这两个是 `_SunArray` 能完全替掉「手写 1 基表 + 计数」的关键——
-/// 前者免掉 `for i = 1 -> a:len() { a[i - 1] }`，后者免掉手写 swap-remove。
+/// 前者免掉 `for i = 1 -> a:len() { a[i] }`，后者免掉手写 swap-remove。
 #[test]
 fn array_each_and_swap_remove() {
     let src = r#"
@@ -1315,8 +1338,8 @@ print(acc);
 let e = [];
 for v in e:each() { print("不该进来"); }
 print(e:len());
--- swapRemove：删中间那个，末尾 30 挪到 1 号位
-let gone = a:swapRemove(1);
+-- swapRemove：删中间那个，末尾 30 挪到 2 号位
+let gone = a:swapRemove(2);
 print(gone, a:join(","));
 -- 默认删最后一个
 print(a:swapRemove(), a:join(","));
@@ -1644,10 +1667,9 @@ fn unary_ops() {
 
 /// 彩蛋关键字是逃生舱：原样透传成 Lua 的 `#`，**不做任何修正**。
 ///
-/// 所以它对字符串是长度（唯一正确的场景），对 `_SunArray` 是 `n-1`
-/// （Lua 的 `#` 只看数组部分，0 基的下标 0 不算；LuaJIT 又没有 `__len`）。
-/// 这条断言就是为了把这个「已知的错」钉死，免得以后有人拿它算数组长度
-/// 以为是编译器坏了 —— 数组请用 `a:len()`。
+/// 对字符串是长度（唯一正确的场景），对 `_SunArray` 恰好也对：数组是 1 基连续表，
+/// `#` 数得出来。但 `proxy` 按下标灌值会留下空洞，那时候 `#` 就不作数了，
+/// 所以数组长度还是请用 `a:len()`——这一条钉的是「编译器不改写 `#`」。
 #[test]
 fn len_operator_passes_through_unchanged() {
     let src = r#"
@@ -1657,7 +1679,7 @@ print(oneofnonnegativeintborderorstrlenof s);
 print(oneofnonnegativeintborderorstrlenof a);
 "#;
     if let Some(out) = run(src) {
-        assert_eq!(out, "3\n1");
+        assert_eq!(out, "3\n2");
     }
 }
 

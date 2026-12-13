@@ -16,19 +16,8 @@ fn module_options() -> Options {
 }
 
 fn inject_cli(lua: &Lua) {
-    let func = lua.create_function(|_, (cmd,): (LuaTable,)| {
-        let mut cmd_vec: Vec<String> = vec![];
-        let mut index = 0;
-        loop {
-            let result = cmd.get::<String>(index);
-            let content = match result {
-                Err(_) => break,
-                Ok(ok) => ok
-            };
-            cmd_vec.push(content);
-            index += 1;
-        }
-        if Cli::parse_from(cmd_vec).run() != ExitCode::SUCCESS {
+    let func = lua.create_function(|_, (cmd,): (Vec<String>,)| {
+        if Cli::parse_from(cmd).run() != ExitCode::SUCCESS {
             return Err(LuaError::RuntimeError("Sun cli exit with failure code".into()));
         }
         Ok(())

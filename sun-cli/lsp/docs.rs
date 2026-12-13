@@ -70,7 +70,7 @@ pub const KEYWORDS: &[Keyword] = &[
                `try` 的受保护块会被包进闭包（`pcall` 只吃函数），里面的 `return` 因此回不到\n\
                外层函数——编译器把它改写成「存值 + 置标记 + 退出闭包」，由 `try` 语句后面的\n\
                收尾代码真正返回。写代码时不用管这层，`try` 里照常 `return` 就行。",
-        example: "function min_max(list) {\n    if list:len() == 0 {\n        return nil, nil;\n    }\n    return list[0], list[list:len() - 1];\n}",
+        example: "function min_max(list) {\n    if list:len() == 0 {\n        return nil, nil;\n    }\n    return list[1], list[list:len()];\n}",
     },
     Keyword {
         name: "let",
@@ -120,8 +120,8 @@ pub const KEYWORDS: &[Keyword] = &[
                  `__index`（和 `t[k]` 的读语义一致）；想绕开元方法用 `键 raw in 表`。\n\
                  注意求值顺序：生成代码先算 `表` 再算 `键`，和书写顺序相反\n\
                  （为了不包一层闭包，这层代价是有意接受的）。\n\
-                 `[...]` 数组是 0 基的：`0 in arr` 是第一项，`arr:len() in arr` 是 `false`。",
-        example: "for key, value in pairs(config) {\n    print(key, value);\n}\n\nif \"name\" in config {\n    print(config.name);\n}\n\nif 0 in list {\n    print(list[0]);\n}",
+                 `[...]` 数组是 1 基的：`1 in arr` 是第一项，`arr:len() + 1 in arr` 是 `false`。",
+        example: "for key, value in pairs(config) {\n    print(key, value);\n}\n\nif \"name\" in config {\n    print(config.name);\n}\n\nif 1 in list {\n    print(list[1]);\n}",
     },
     Keyword {
         name: "do",
@@ -188,9 +188,9 @@ pub const KEYWORDS: &[Keyword] = &[
         syntax: "oneofnonnegativeintborderorstrlenof 值       （raw 版：raw oneof… 值）",
         body: "取长度的前缀运算符，原样对应 Lua 的 `#值`。名字长得离谱是有意的：这个位置\n\
                想留给真正好记的关键字，所以先把 Lua 的 `#` 语义搬过来。\n\
-               ⚠️ 对 `[...]` 数组**不要用它**：数组是 0 基、长度记在 `__sun_len` 上，`#`\n\
-               落到 `__len` 元方法上，而 LuaJIT / Lua 5.1 不认 `__len`——三个元素的数组\n\
-               `#arr` 可能得到 0 或 2 这种无意义的值。数组统一写 `arr:len()`。\n\
+               ⚠️ 对 `[...]` 数组**别依赖它**：数组是 1 基连续表，`#` 通常数得对，\n\
+               但 `proxy` 按下标灌值会留空洞，而 LuaJIT / Lua 5.1 又不认 `__len`\n\
+               （`#arr` 只能靠数组部分的连续性）。长度统一写 `arr:len()`。\n\
                `raw` 前缀版走 `rawlen`（`--no-rawlen` 时退化成 `#`），只对「需要绕开\n\
                `__len` 的普通表」有意义。",
         example: "let n = oneofnonnegativeintborderorstrlenof list;\nprint(n);\n\nprint(arr:len());",
@@ -205,7 +205,7 @@ pub const KEYWORDS: &[Keyword] = &[
                  `by -1`。步长可以是小数（`by 0.25`），步长 0 是死循环。\n\
                  降级成 Lua 的 `for i = 起, 止, 步`；起点、终点、步长按这个顺序各求值一次。\n\
                * **迭代**：`for k, v in pairs(t) { … }`，右边可以给多个表达式（三元组）。\n\
-                 数组写 `for i, v in arr:iter() { … }`——`iter` 给的是 0 基下标和值。\n\
+                 数组写 `for i, v in arr:iter() { … }`——`iter` 给的是 1 基下标和值。\n\
                循环变量都是**新的局部变量**，循环结束后不可见，也不会改到外面的同名变量。\n\
                可以加 `label 名字:` 前缀，供 `break` / `continue` 指定层。",
         example: "for i = 0 -> 9 by 2 {\n    print(i);\n}\n\nfor i = 10 -> 0 by -1 {\n    print(i);\n}\n\nfor index, item in ipairs(items) {\n    print(index, item.name);\n}\n\nfor i, v in arr:iter() {\n    print(i, v);\n}",
@@ -504,8 +504,8 @@ pub const KEYWORDS: &[Keyword] = &[
                * `raw == 值` —— `rawequal`，不看 `__eq`，和 `raw ==` 运算符同一套；\n\
                * `isof 类` —— 沿元表链判断，子类实例对父类也成立（同 `isof` 运算符）；\n\
                * `{ 键 = 名, 名, [表达式] = 名 }` —— **表模式**，只做绑定；\n\
-               * `[名, 名, …]` —— **数组模式**，按位置绑定（0 基），**只匹配 `_SunArray`\n\
-                 实例**（数组字面量那种）；普通表哪怕有 `[0]`/`[1]` 也不算数组；\n\
+               * `[名, 名, …]` —— **数组模式**，按位置绑定（1 基），**只匹配 `_SunArray`\n\
+                 实例**（数组字面量那种）；普通表哪怕有 `[1]`/`[2]` 也不算数组；\n\
                * `名字` —— **变量模式**，无条件匹配并绑定整个目标，通常放最后当兜底；\n\
                * 空模式 `{}` / `[]` —— 表模式只校验「是个表」，数组模式只校验「是数组」。\n\
                \n\
@@ -577,50 +577,51 @@ pub const GLOBALS: &[Global] = &[
     Global {
         name: "_SunArray",
         signature: "class _SunArray  -- 数组字面量 [ ... ] 的元表",
-        body: "编译器注入的数组类，**0 基**，长度记在 `__sun_len` 上（Lua 的 `#` 对 0 基\n\
-               表不可靠，LuaJIT 还不认 `__len`，所以取长度一律用 `a:len()`）。`[a, b]`\n\
-               降级成挂了这个元表的表。\n\n\
-               只能通过 `push` / `insert` / `splice` 增加元素：`a[5] = v` 这种「新下标」\n\
-               会撞上 `__newindex` 报错（已存在的下标可以正常赋值）；非数字键\n\
-               （`a.name = v`）允许。删元素用 `remove`，别赋 `nil`。\n\
+        body: "编译器注入的数组类，**1 基**（和 Lua 自己的表对齐），长度记在 `__sun_len`\n\
+               上（代理按下标灌值会留空洞，LuaJIT 又不认 `__len`，所以取长度一律用\n\
+               `a:len()`）。`[a, b]` 降级成挂了这个元表的表，`a[1]` 就是第一个元素。\n\n\
+               只能通过 `push` / `insert` / `splice` 增加元素：`a[len + 1] = v` 这种\n\
+               「新下标」会撞上 `__newindex` 报错（已存在的下标可以正常赋值）；非数字键\n\
+               （`a.name = v`）允许。删元素用 `remove`，别赋 `nil`。要无检查地按下标写，\n\
+               用 `proxy()`。\n\
                方法（全部）：\n\
                `push` / `pop` / `shift` / `unshift` / `append` / `insert` / `remove` /\n\
                `swapRemove` / `splice` / `slice` / `concat` / `join` / `reverse` / `sort` /\n\
                `fill` / `copy` / `clear` / `toTable` / `len` / `isEmpty` / `first` /\n\
-               `last` / `iter`（给泛型 `for` 用的 0 基迭代器，`for i, v in a:iter()`）/\n\
+               `last` / `iter`（给泛型 `for` 用的迭代器，`for i, v in a:iter()`）/\n\
                `each`（只给值的迭代器，`for v in a:each()`）/ `forEach` / `map` /\n\
                `filter` / `reduce` / `every` / `some` / `find` / `findIndex` / `indexOf` /\n\
-               `lastIndexOf` / `includes`。\n\
+               `lastIndexOf` / `includes` / `proxy`。\n\
                删元素用 `remove`（保序，`O(n)` 搬移）或 `swapRemove`（把末尾挪过来，\n\
                `O(1)`，会打乱顺序）；两者都支持负下标。`shift` / `unshift` / `insert` /\n\
-               `splice` 的负下标同样从末尾算。\n\
-               下标一律 0 基，`slice` / `splice` 支持负下标（从末尾倒数）。\n\
-               要和只认 1 基表的库（`table.sort`、`love.graphics.polygon`）打交道时，\n\
-               用 `toTable()` 拿一份 1 基副本，或用 `proxy()` 拿一个跟着变的 1 基视图\n\
-               （见 `_SunArrayProxy`）。\n\
+               `splice` / `slice` 的负下标同样从末尾算（`-1` 是最后一个）。\n\
+               下标、回调收到的 `index`、`indexOf` 的返回值一律 1 基（找不到是 `-1`）。\n\
+               要交给只认原生表的 Lua 库时，用 `toTable()` 拿一份副本（下标不变），\n\
+               或用 `proxy()` 拿一个跟着变的视图（见 `_SunArrayProxy`）。\n\
                注入段整段压在生成代码的第 1 行，`_G._SunArray` 已有值就跳过，不覆盖\n\
                使用者自己的实现。",
-        example: "let list = [1, 2, 3];\nprint(list:len());\nlist:push(4);\nprint(list[1]);\nlist[1] = 20;\nfor i, v in list:iter() {\n    print(i, v);\n}",
+        example: "let list = [1, 2, 3];\nprint(list:len());\nlist:push(4);\nprint(list[2]);\nlist[2] = 20;\nprint(list:indexOf(20));\nfor i, v in list:iter() {\n    print(i, v);\n}",
     },
     Global {
         name: "_SunArrayProxy",
-        signature: "class _SunArrayProxy  -- _SunArray 的 1 基视图",
-        body: "`数组:proxy()` 返回的东西：一个**1 基**的表，读写和长度都转发到原来的\n\
-               `_SunArray` 上，不复制元素。给只认 1 基的 Lua 库用（`table.sort`、\n\
-               `table.concat`、`unpack`、`love.graphics.polygon` 之类）。\n\n\
-               * `view[1]` 就是 `array[0]`；`view[i] = v` 直接写回 `array[i - 1]`；\n\
-               * 写到 `len` 之外会自动把数组拉长（中间空位仍是 `nil`）；下标 `<= 0` 报错；\n\
+        signature: "class _SunArrayProxy  -- _SunArray 的无检查视图",
+        body: "`数组:proxy()` 返回的东西：一个**不复制元素**的视图，下标和数组本身一样是\n\
+               1 基（`view[1]` 就是 `array[1]`）。\n\n\
+               它存在的理由是**没有任何检查**：\n\
+               * 数组的 `a[k] = v` 只允许改已有下标，新增要 `push`；视图上直接 `rawset`，\n\
+                 越界写会把 `__sun_len` 拉到 `k`（中间空位仍是 `nil`）；\n\
+               * 连 `0` / 负数这种怪下标也照写不误——写进去的键长度和迭代都看不见，\n\
+                 属于使用者自己的责任；\n\
+               * 数组变了视图跟着变（视图里没有缓存），`array:push(v)` 之后\n\
+                 `view[view:len()]` 立刻是新元素；\n\
+               * 数组的方法照样能用（`view:sort()`、`view:len()`、`view:toTable()`）：\n\
+                 视图会把 `self` 换回原来的 `_SunArray` 再调，所以 `view:sort()` 排的\n\
+                 就是数组本身；\n\
                * `view:len()` 到处都能用；`#view` 需要宿主支持表的 `__len`（Lua 5.2+）。\n\
                  **Lua 5.1 / LuaJIT 上 `#view` 恒为 0**，`pairs` 也走不到元方法——\n\
                  这两个宿主要么用 `view:len()` + 显式下标，要么改用 `toTable()`；\n\
-               * 数组变了视图跟着变（视图里没有缓存），所以 `array:push(v)` 之后\n\
-                 `view[view:len()]` 立刻是新元素；\n\
-             * 数组的方法照样能用（`view:sort()`、`view:len()`、`view:toTable()`）：\n\
-               视图会把 `self` 换回原来的 `_SunArray` 再调，因为那些方法内部是 0 基\n\
-               读写，直接拿视图当 `self` 会整体错一位。所以 `view:sort()` 排的\n\
-               就是数组本身，视图跟着变；\n\
-             * 判定用 `getmetatable(x) == _SunArrayProxy`，别靠字段名嗅探。",
-        example: "let list = [3, 1, 2];\nlet view = list:proxy();\nprint(view[1], view:len());\nview[2] = 20;\nprint(list[1]);\nlist:sort();\nprint(view[1], view:len());\nprint(view:toTable():len());",
+               * 判定用 `getmetatable(x) == _SunArrayProxy`，别靠字段名嗅探。",
+        example: "let list = [3, 1, 2];\nlet view = list:proxy();\nprint(view[1], view:len());\nview[1] = 30;\nprint(list[1]);\nview[4] = 0;\nprint(list:len(), list[4]);\nlist:sort();\nprint(view[1], view:len());",
     },
     Global {
         name: "_SunIsof",

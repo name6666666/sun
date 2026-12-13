@@ -28,30 +28,33 @@
 //! `Enum.A isof Enum` 成立、`match` 的 `isof` 模式认得出、`tostring(Enum.A)` 就是
 //! `"Enum.A"`。序号仍在编译期算好（详见 [`lower`]）。
 //!
-//! 数组字面量 `[...]` 是 **0 基**表，元表指向全局 `_SunArray`，长度记在 `__sun_len`
-//! 上（Lua 的 `#` 只看数组部分，对 0 基表不可靠）：`[a, b]` 降级成
-//! `_G.setmetatable({[0] = a, [1] = b, __sun_len = 2}, _G._SunArray)`。真编译（给了
+//! 数组字面量 `[...]` 是 **1 基**表，元表指向全局 `_SunArray`，长度记在 `__sun_len`
+//! 上（LuaJIT 不认 `__len`，代理写出来的空洞也让 `#` 不可靠）：`[a, b]` 降级成
+//! `_G.setmetatable({[1] = a, [2] = b, __sun_len = 2}, _G._SunArray)`。真编译（给了
 //! 源文件路径）时 [`emit`] **无条件**注入 `_SunArray` 类——跨文件传来的数组、别的模块
 //! 造出来的表都可能落到这里；`_G._SunArray` 已经有值就整段跳过，不覆盖使用者自己的实现。
 //! 源码在 `src/ir/runtime/array.lua`，构建期压成一行常量（见 `ir/emit.rs`）。
 //!
-//! `_SunArray` 的接口按 JS 数组设计（下标从 0 开始，越界返回 `nil` 而不是抛错）：
+//! `_SunArray` 的接口按 JS 数组设计，但下标**从 1 开始**（越界返回 `nil` 而不是抛错），
+//! 和 Lua、和 `table.sort` / `unpack` / `love.graphics.*` 这些只认 1 基的库对齐：
 //!
 //! * 长度：`len` / `isEmpty`；
 //! * 增删：`push`（可变参数）/ `pop` / `shift` / `unshift` / `insert(i, v)` /
 //!   `remove([i])`（保序，`O(n)`）/ `swapRemove([i])`（把末尾挪过来，`O(1)`，乱序）/
 //!   `splice(start, deleteCount, …)` / `clear`；
 //! * 取片段：`slice(from, to)` / `concat(…)` / `append(…)`（就地） / `copy` /
-//!   `toTable`（转成 1 基普通表，方便交给 Lua 函数）；
+//!   `toTable`（转成普通表，下标不变——现在只是复制）；
 //! * 查找：`indexOf` / `lastIndexOf` / `includes` / `find` / `findIndex`；
 //! * 遍历与变换：`map` / `filter` / `reduce` / `forEach` / `some` / `every` /
 //!   `reverse` / `sort([cmp])` / `fill` / `iter`（`for i, v in a:iter()`）/
 //!   `each`（`for v in a:each()`，只要值）；
-//! * `first` / `last` / `join(sep)` / `__tostring`（`_SunArray(3)`）/ `__len`。
+//! * `first` / `last` / `join(sep)` / `__tostring`（`_SunArray(3)`）/ `__len`；
+//! * `proxy()`：一个**不做检查**的视图——`view[k] = v` 直接 `rawset`（数组本身
+//!   只允许改已有下标，新增必须 `push`），给「按下标批量灌值」的场合用。
 //!
-//! 回调统一收到 `(value, index, self)`，下标是 **0 基**；`slice` / `splice` /
-//! `insert` / `remove` 的负下标从末尾算（`-1` 是最后一个）。`shift` / `unshift` /
-//! `insert` / `remove` / `splice` 是 `O(n)` 搬移，长数组上频繁用要自己换 deque。
+//! 回调统一收到 `(value, index, self)`，下标是 **1 基**；`slice` / `splice` /
+//! `insert` / `remove` 也按 1 基算，负下标从末尾数（`-1` 是最后一个）。`shift` /
+//! `unshift` / `insert` / `remove` / `splice` 是 `O(n)` 搬移，长数组上频繁用要自己换 deque。
 //!
 //! 三种字符串字面量：`"…"` / `'…'`（认转义）、`raw "…"` / `raw '…'`（原始串，`raw`
 //! 是关键字，内容里的反斜杠原样保留）、`` `…` ``（模板串，原始版是 `raw` 加反引号）。
