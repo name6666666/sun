@@ -3,15 +3,15 @@ mod lsp;
 mod project;
 mod parse_config;
 mod sun_runner;
+mod sun_interact;
 
-use std::{fs, io::{self, Write}, path::{self, PathBuf}, process::ExitCode, sync::Arc};
+use std::{fs, path::{self, PathBuf}, process::ExitCode, sync::Arc};
 use sun::{VERSION, semantics::emit_with, semantics::Options};
 use clap::{Parser, Subcommand};
 use sun_runner::run_lua;
 use parse_config::ProjectConfig;
 use project::{CONFIG_FILE, LiveRequirePath, ModuleResolver, RequirePath};
-use mlua::prelude::*;
-use crate::sun_runner::inject_cli;
+use crate::sun_interact::interact;
 
 
 #[derive(Parser, Debug)]
@@ -219,43 +219,7 @@ impl Cli {
                 /* 结束 */
             },
             CliSub::Interact => {
-                let lua = unsafe {
-                    Lua::unsafe_new_with(
-                        mlua::StdLib::ALL_SAFE | mlua::StdLib::DEBUG,
-                        LuaOptions::default(),
-                    )
-                };
-                inject_cli(&lua);
-                let env = lua.create_table().unwrap();
-                lua.load(emit_with("", "virtual-file.sun", &Options {
-                    var_attrs: false, rawlen: true, inject: true, traceback: true
-                }).unwrap().code).set_name("@virtual-file.sun").exec().unwrap();
-                loop {
-                    let mut input = String::new();
-                    print!("> ");
-                    io::stdout().flush().unwrap();
-                    io::stdin().read_line(&mut input).unwrap();
-                    let code = match emit_with(&input, "virtual-file.sun", &Options {
-                        var_attrs: false, rawlen: true, inject: false, traceback: true
-                    }) {
-                        Ok(ok) => ok.code,
-                        Err(e) => {
-                            eprintln!("{}", e);
-                            continue;
-                        },
-                    };
-                    match lua.load(code).set_environment(env.clone()).set_name("@virtual-file.sun").exec() {
-                        Err(e) => {
-                            let msg = e.to_string();
-                            if !msg.starts_with("runtime error: ") {
-                                eprintln!("{}", msg);
-                            }
-                        },
-                        Ok(_) => {}
-                    }
-                    io::stderr().flush().unwrap();
-                    io::stdout().flush().unwrap();
-                }
+                return interact();
             }
         }
         ExitCode::SUCCESS
