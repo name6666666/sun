@@ -87,12 +87,6 @@ pub fn interact() -> ExitCode {
         },
     };
 
-    println!(
-        "sun {} 交互模式：输入 exit 退出。`let` / `const` / `function` 是会话局部的，\
-         变量存在 {} 里，不写 _G。",
-        VERSION, REPL_TABLE
-    );
-
     /* Ctrl+D 在真终端上不再退出，只清掉当前这段输入；退出走 exit。
        但管道/重定向里 EOF 就是「输入结束」，不退会无限刷提示符。 */
     let tty = io::stdin().is_terminal();
